@@ -275,7 +275,12 @@ int main(void)
             printf("기압계: %s (칩 0x%02X) 주소 0x%02X OK\n", s_sens.bmp.chip_id == BME280_CHIP_ID ? "BME280" : "BMP280",
                    s_sens.bmp.chip_id, s_sens.bmp.addr);
         } else {
+#if BOARD_HAS_BARO
             printf("기압계: BMP280 %s — J_BME 모듈 확인 (1분마다 다시 찾음)\n", e == SENS_E_ID ? "다른 칩이 답함" : "응답 없음");
+#else
+            (void)e;
+            printf("기압계: 이 판엔 없음 — 기압은 해수면 값(101325 Pa)으로 계산\n");
+#endif
         }
     }
     /* PCB3_3 센서: SDP810(I2C3 0x25) · DS18B20(PB13) — 판에 자리가 없으면(board.h) 안 건드림, 보고 24 · 26 번은 0x8000 */
@@ -368,6 +373,7 @@ int main(void)
     lte_board_init(&g_lte_uart);
     lte_init(&s_lte, &g_lte_uart.io);
     app_set_lte(&s_app, &s_lte);
+    s_app.no_baro = !BOARD_HAS_BARO;
 #ifdef LTE_TEST_AT_BOOT
     printf("LTE 시험: %s\n", app_lte_test(&s_app) ? "시작" : "안 함");
 #endif

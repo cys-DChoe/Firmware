@@ -150,6 +150,7 @@ typedef struct {
     uint32_t off_since, next_batt_check_s;
     bool read_ok;               /* 마지막 센서 읽기가 쓸 만했나 */
     bool baro_held;             /* 마지막 읽기에서 기압을 못 재 마지막 값으로 씀 */
+    bool no_baro;               /* 판에 기압계 자리가 없음(PCB3_2) → 기압 못 잼을 LED 센서 문제로 안 침. 보고 비트는 그대로 */
     bool baro_held_min;         /* 이번 분에 그런 때가 있었음 → 보고 비트 BARO_HELD */
     double sdp_sum, probe_sum;  /* 이번 분 SDP810 차압 · DS18B20 온도 합 (보고 v2 24 · 26 번 = 평균) */
     uint32_t zero_hits_said;    /* 영점 따라가기 한도 닿음을 로그로 알린 횟수 (meter.zero_limit_hits 와 비교) */

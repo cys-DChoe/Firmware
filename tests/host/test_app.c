@@ -766,6 +766,12 @@ int main(int argc, char **argv)
         run_ack(60);
         ok("그 분 보고에 BARO_HELD 비트", last_report(&r) && (r.flags & REPORT_F_BARO_HELD));
         ok("LED 빨강 2번 (센서 문제)", B.led_red2 > 0 && B.led_green == 0);
+        A.no_baro = true;                           /* 기압계 자리가 없는 판(PCB3_2) */
+        led_zero();
+        run_ack(60);
+        ok("기압계 없는 판: 보고 비트는 그대로 · LED 는 빨강 2번 아님(초록)",
+           last_report(&r) && (r.flags & REPORT_F_BARO_HELD) && B.led_red2 == 0 && B.led_green > 0);
+        A.no_baro = false;
         B.s.patm_held = false;
         run_ack(70);
         led_zero();

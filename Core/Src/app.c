@@ -966,7 +966,7 @@ static void led_tick(app_t *a, uint32_t now)
     const bool lora_bad = !a->settings.keys_set || a->rak == NULL || !a->lora_ready || !a->rak->joined || a->tx_failed;
     a->led_state = a->board_bad                    ? APP_LED_BOARD
                    : a->store_failed               ? APP_LED_STORE
-                   : (!a->read_ok || a->baro_held) ? APP_LED_SENSOR
+                   : (!a->read_ok || (a->baro_held && !a->no_baro)) ? APP_LED_SENSOR
                    : lora_bad                      ? APP_LED_LORA
                                                    : APP_LED_OK;
     if (a->hw.led != NULL) {
