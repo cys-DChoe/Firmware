@@ -72,6 +72,7 @@
 #define APP_JOIN_RETRY_S     600u
 #define APP_JOIN_BUSY_RETRY_S 60u     /* AT+JOIN 이 AT_BUSY_ERROR(모듈이 앞 가입 · 송신 중) 이면 10분 말고 1분 뒤 다시 */
 #define APP_ZERO_SAMPLES     16u     /* 영점 = 최근 16번 읽은 차압 평균 */
+#define APP_BOOT_ZERO_MAX_PA 50.0    /* 켤 때 영점: 평균이 ±이 값을 넘으면 압력이 걸린 것으로 보고 안 잡음 (벤치 펌웨어 HSC_ZERO_MAX_PA 와 같음) */
 #define APP_LORA_BAUD        9600u   /* 잠 중에도 받는 속도 (설계서 결정 ⑦) */
 #define APP_LORA_BAUD_OLD    115200u /* 모듈 공장값 */
 #define APP_TIMESYNC_S       86400u  /* 하루에 한 번 망 시각으로 다시 맞춤 */
@@ -154,6 +155,7 @@ typedef struct {
     bool baro_held_min;         /* 이번 분에 그런 때가 있었음 → 보고 비트 BARO_HELD */
     double sdp_sum, probe_sum;  /* 이번 분 SDP810 차압 · DS18B20 온도 합 (보고 v2 24 · 26 번 = 평균) */
     uint32_t zero_hits_said;    /* 영점 따라가기 한도 닿음을 로그로 알린 횟수 (meter.zero_limit_hits 와 비교) */
+    bool boot_zero_done;        /* 켤 때 영점을 이번 켜짐에서 이미 해 봄 (잡았든 거절했든 한 번만) */
     uint8_t probe_state;        /* DS18B20: 0 아직 모름 · 1 있음 · 2 없음 — 바뀐 순간에 로그 한 줄 (설계서 PCB3_3 5번) */
     uint16_t sdp_n, probe_n;
     bool store_failed;          /* 마지막 1분 기록 · 누적 저장이 실패함 (다음 성공까지) */
@@ -204,7 +206,10 @@ void app_init(app_t *a, const app_hw_t *hw, ring_t *ring, nvlog_t *nv_set, nvlog
 rak_err_t app_lora_start(app_t *a);
 /* 한 번 깸. 다음에 깰 때까지 ms 를 돌려줌. */
 uint32_t app_step(app_t *a);
-/* 버튼 길게: 지금 차압 평균을 영점으로 · 저장 */
+/* 버튼 길게: 지금 차압 평균을 영점으로 · 저장.
+ * 켤 때 영점(11/30, 벤치 펌웨어와 같은 규칙): 저장된 영점이 없으면 켠 뒤 처음 APP_ZERO_SAMPLES 번 읽은 평균을
+ * app_step 이 알아서 이 함수로 잡아 저장함 — 설치 때 버튼을 안 눌러도 가짜 유량이 안 쌓이게. 흐름이 없는 상태로 켜야 함.
+ * 평균이 ±APP_BOOT_ZERO_MAX_PA 를 넘으면 안 잡음(버튼으로). 영점이 이미 있으면 안 건드림 — 조리 중에 다시 켜져도 흐름을 영점으로 삼지 않게. */
 bool app_zero(app_t *a);
 /* 키 넣기 (처음 설치 때 · secrets.h 에서) — 저장 뒤 다시 설정 · 가입 */
 /* 켠 까닭: abnormal = 워치독 · 오류로 재시작함 → 첫 기록에 REPORT_F_FAULT_RESET */

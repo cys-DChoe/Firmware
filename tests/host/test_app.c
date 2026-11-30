@@ -37,6 +37,7 @@ typedef struct {
     uint16_t batt;
     int flash_on_calls;
     char last_log[96];
+    char zero_log[96];      /* '영점' 이 든 마지막 로그 (1분 로그에 밀리지 않게 따로) */
     int minute_logs;            /* "1분 #" 로 시작하는 로그 수 */
     int probe_logs;             /* "DS18B20:" 로 시작하는 로그 수 */
     char probe_log[160];
@@ -73,6 +74,9 @@ static void b_log(void *ctx, const char *m)
 {
     board_t *b = ctx;
     snprintf(b->last_log, sizeof(b->last_log), "%s", m);
+    if (strstr(m, "켤 때 영점") != NULL) {
+        snprintf(b->zero_log, sizeof(b->zero_log), "%s", m);
+    }
     if (strncmp(m, "1분 #", strlen("1분 #")) == 0) {
         b->minute_logs++;
         snprintf(b->minute_log, sizeof(b->minute_log), "%s", m);
@@ -275,8 +279,17 @@ int main(int argc, char **argv)
     run_for(3 * 60 + 10);
     ok("3분 → 1분 보고 3개가 링에 쌓임", A.reports == 3 && RING.next_seq == 3);
     report_t r;
-    ok("보고: 영점 없음 · 시계 안 맞춤 비트", last_report(&r) && (r.flags & REPORT_F_ZERO_UNSET) &&
-                                                (r.flags & REPORT_F_TIME_UNSYNCED));
+    {
+        /* 켤 때 영점(11/30): 영점이 없으면 처음 16번(쉴 때 10 s 마다 → 160 s) 읽은 평균으로 알아서 잡음.
+         * 그래서 첫 보고(1분)는 '영점 없음', 3분째 보고는 영점 있음 */
+        ring_rec_t recz;
+        report_t rz;
+        ok("첫 보고: 영점 없음 비트", t_ring_read(0, &recz) == RING_OK && report_decode(recz.report, RING_REPORT_SIZE, &rz) &&
+                                          (rz.flags & REPORT_F_ZERO_UNSET));
+    }
+    ok("보고: 켤 때 영점이 잡혀 '영점 없음' 꺼짐 · 시계 안 맞춤 비트", last_report(&r) && !(r.flags & REPORT_F_ZERO_UNSET) &&
+                                                                          (r.flags & REPORT_F_TIME_UNSYNCED));
+    ok("켤 때 영점: 차압 0 → 영점 0 Pa 저장", A.settings.zero_set && fabs(A.settings.zero_pa) < 1e-9 && A.boot_zero_done);
     ok("보고: 정압 600 Pa · 온도 25 °C · 대기압 101000 Pa", r.pg_pa == 600.0 && fabs(r.t_c - 25.0) < 0.05 &&
                                                                 r.patm_pa == 101000.0);
     ok("가스 안 쓸 땐 10초마다 깸", app_step(&A) == 10000u);
@@ -1275,6 +1288,52 @@ int main(int argc, char **argv)
         boot();
         ok("다시 켜도 0 (링의 옛 기록으로 되살아나지 않음)", A.meter.total_nm3 == 0.0 && A.meter.depletions == 0u &&
                                                               A.meter.leaks == 0u && A.counter.report_seq == seq0);
+    }
+
+    printf("켤 때 영점 (11/30, 벤치 펌웨어와 같은 규칙 — 저장된 영점이 없을 때만)\n");
+    {
+        /* 새 보드: 차압 센서가 3.75 Pa 로 치우쳐 있음 (PCB3_2 0004 실물 값). 버튼을 안 눌러도 켜면 알아서 잡아야 함 */
+        chip_new();
+        fresh();
+        idle_gas();
+        B.s.dp_raw_pa = 3.75;
+        boot();
+        ok("켠 직후엔 영점 없음", !A.settings.zero_set && !A.boot_zero_done);
+        run_for(10);
+        ok("16번 읽기 전엔 아직 안 잡음", !A.settings.zero_set);
+        run_for(200);
+        ok("16번 읽은 뒤 3.75 Pa 로 잡고 저장", A.settings.zero_set && fabs(A.settings.zero_pa - 3.75) < 1e-9 &&
+                                                    fabs(A.meter.zero_pa - 3.75) < 1e-9);
+        ok("로그로 알림", strstr(B.zero_log, "켤 때 영점: 저장된") != NULL);
+        const double tot0 = A.meter.total_nm3;
+        run_for(5 * 60);
+        report_t rb;
+        ok("그 뒤로는 유량 0 · 누적 안 늘어남 · '영점 없음' 비트 꺼짐", last_report(&rb) && rb.flow_nm3h == 0.0 &&
+                                                                         A.meter.total_nm3 == tot0 && !(rb.flags & REPORT_F_ZERO_UNSET));
+
+        /* 조리 중(차압 30 Pa)에 다시 켜짐: 저장된 영점이 있으니 다시 안 잡음 — 흐름을 영점으로 삼으면 안 됨 */
+        B.s.dp_raw_pa = 33.75;
+        boot();
+        run_for(200);
+        ok("영점이 이미 있으면 다시 켜도 그대로 (조리 중 재시작)", fabs(A.settings.zero_pa - 3.75) < 1e-9 &&
+                                                                    fabs(A.meter.zero_pa - 3.75) < 1e-9 && !A.boot_zero_done);
+        ok("그래서 조리 유량은 그대로 잡힘", last_report(&rb) && rb.flow_nm3h > 0.0 && fabs(rb.dp_pa - 30.0) < 0.05);
+
+        /* 새 보드인데 켤 때 압력이 걸려 있음(평균 60 Pa): 안 잡고, 이번 켜짐에서는 다시 해 보지도 않음 */
+        chip_new();
+        fresh();
+        idle_gas();
+        B.s.dp_raw_pa = 60.0;
+        boot();
+        run_for(200);
+        ok("±50 Pa 넘으면 거절 · 영점 없음 그대로", !A.settings.zero_set && A.boot_zero_done && A.meter.zero_pa == 0.0);
+        ok("거절을 로그로 알림 (평균값 포함)", strstr(B.zero_log, "거절") != NULL && strstr(B.zero_log, "60.00") != NULL);
+        B.s.dp_raw_pa = 2.0;
+        run_for(200);
+        ok("한 번 거절하면 값이 내려와도 알아서 안 잡음 (버튼으로)", !A.settings.zero_set);
+        ok("버튼은 그대로 됨", app_zero(&A) && fabs(A.settings.zero_pa - 2.0) < 1e-9);
+        boot();
+        ok("다시 켜면 버튼 영점 그대로", A.settings.zero_set && fabs(A.settings.zero_pa - 2.0) < 1e-9);
     }
 
     printf("\n%d / %d 통과\n", checks - fails, checks);

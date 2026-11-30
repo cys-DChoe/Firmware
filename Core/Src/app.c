@@ -4,6 +4,8 @@
 #include "app.h"
 #include "lowpower.h"
 
+static void boot_zero(app_t *a);
+
 static void say(app_t *a, const char *m)
 {
     if (a->hw.log != NULL) {
@@ -1034,6 +1036,7 @@ uint32_t app_step(app_t *a)
         if (a->dp_n < APP_ZERO_SAMPLES) {
             a->dp_n++;
         }
+        boot_zero(a);
     }
 
     if (got && s.dp2_ok && a->sdp_n < UINT16_MAX) {
@@ -1070,6 +1073,28 @@ uint32_t app_step(app_t *a)
         return 1000u;                       /* LTE 단계는 1 s 마다 */
     }
     return a->batt_off ? APP_OFF_TICK_MS : lp_tick_ms(meter_is_flowing(&a->meter));
+}
+
+/* 켤 때 영점 — app.h 의 app_zero 설명. 차압을 한 번 읽을 때마다 부름 */
+static void boot_zero(app_t *a)
+{
+    if (a->boot_zero_done || a->settings.zero_set || a->batt_off || a->dp_n < APP_ZERO_SAMPLES) {
+        return;
+    }
+    a->boot_zero_done = true;
+    double sum = 0.0;
+    for (uint16_t i = 0; i < a->dp_n; i++) {
+        sum += a->dp_hist[i];
+    }
+    const double z = sum / a->dp_n;
+    char m[96];
+    if (z > APP_BOOT_ZERO_MAX_PA || z < -APP_BOOT_ZERO_MAX_PA) {
+        snprintf(m, sizeof(m), "켤 때 영점 거절: 평균 %.2f Pa (±%.0f Pa 넘음) — 흐름 없을 때 버튼 3초", z, APP_BOOT_ZERO_MAX_PA);
+        say(a, m);
+        return;
+    }
+    say(a, "켤 때 영점: 저장된 영점이 없어 지금 차압 평균으로 잡음");
+    (void)app_zero(a);
 }
 
 bool app_zero(app_t *a)
