@@ -11,6 +11,7 @@ tests/host/run.sh 가 C 가 묶은 값을 이걸로 풀어 맞는지 확인함.
     python3 tools/report_decode.py --selftest FILE # 시험 벡터 대조
     python3 tools/report_decode.py --counts 01...  # 포트 3 횟수 보고 풀기
     python3 tools/report_decode.py --cal 01...     # 포트 4 교정값 보고 풀기 (11/24)
+    python3 tools/report_decode.py --live 01...    # 포트 5 빠른 보고 풀기 (11/30, 벤치 빌드)
 """
 import struct
 import sys
@@ -84,6 +85,23 @@ def decode_counts(buf: bytes) -> dict:
     if ver != 1:
         raise ValueError(f"모르는 형식 버전 {ver}")
     return {"seq": seq, "cooking": cooking, "depletions": depl, "vent_minutes": vent, "leaks": leaks}
+
+
+LIVE_FMT = ">BHhhHIhBB"   # 형식 · 순번 · 차압 0.05 Pa · 정압 1 Pa · 유량 0.001 Nm³/h · 누적 0.1 L · 온도 0.1 °C · 상태 · 읽은 수
+LIVE_LEN = struct.calcsize(LIVE_FMT)
+
+
+def decode_live(buf: bytes) -> dict:
+    """포트 5 빠른 보고 (17 B, 벤치 빌드 옵션 LIVE_REPORT_S — Core/Inc/app.h APP_LIVE_PORT).
+    N 초 동안 읽은 값의 평균 + 그때 누적. 링에 안 남고 다시 안 보냄."""
+    if len(buf) != LIVE_LEN:
+        raise ValueError(f"길이가 {len(buf)} 바이트임 ({LIVE_LEN} 여야 함)")
+    ver, seq, dp, pg, flow, total, t, st, n = struct.unpack(LIVE_FMT, buf)
+    if ver != 1:
+        raise ValueError(f"모르는 형식 버전 {ver}")
+    return {"live_seq": seq, "dp_pa": dp / 20.0, "pg_pa": float(pg), "flow_nm3h": flow / 1000.0,
+            "total_nm3": total / 10000.0, "t_c": t / 10.0, "state": st, "flowing": bool(st & 1),
+            "zero_unset": bool(st & 2), "read_miss": bool(st & 4), "n": n}
 
 
 CAL_LEN = 34
@@ -160,6 +178,10 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--cal":
         for k, v in decode_cal(bytes.fromhex(sys.argv[2])).items():
             print(f"{k:12s} {v}")
+        sys.exit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == "--live":
+        for k, v in decode_live(bytes.fromhex(sys.argv[2])).items():
+            print(f"{k:12} {v}")
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--counts":
         for k, v in decode_counts(bytes.fromhex(sys.argv[2])).items():

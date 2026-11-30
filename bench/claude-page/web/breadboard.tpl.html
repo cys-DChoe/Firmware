@@ -983,7 +983,7 @@
   const LORA_FLAG = { FLOWING: ["흐름 있음", "ok"], VENTING: ["방출 중", "warn"], DEPLETED: ["고갈", "warn"], LEAK_B: ["누설 의심", "bad"], OUT_OF_RANGE: ["센서 범위 밖", "bad"],
     BATT_WARN: ["배터리 낮음", "warn"], BATT_QUALITY: ["배터리 매우 낮음", "bad"], ZERO_UNSET: ["영점 안 잡음", "warn"], TIME_UNSYNCED: ["시각 안 맞춤", "warn"], RESENT: ["다시 보낸 기록", ""],
     CLIPPED: ["잘린 값 있음", "warn"], INCOMPLETE: ["측정 시간 모자람", ""], BOOT: ["켠 뒤 첫 보고", ""], FAULT_RESET: ["오류로 재시작", "bad"], BATT_OFF: ["배터리 낮아 멈춤", "bad"], BARO_HELD: ["기압 고정값", ""] };
-  let lora = null, loraPubRx = 0, loraPubOff = false;
+  let lora = null, loraPubRx = 0, loraPubAt = 0, loraPubOff = false;
   /* {devices: {devEui: {name, last, recent}}} 에서 가장 최근에 보고한 기기 하나를 고름 */
   function loraPick(src) {
     const devs = src && src.devices && typeof src.devices === "object" ? src.devices : null;
@@ -991,7 +991,8 @@
     let best = null;
     for (const [eui, d] of Object.entries(devs)) {
       if (!d || !d.last || typeof d.last.rx_ms !== "number") continue;
-      if (!best || d.last.rx_ms > best.last.rx_ms) best = { eui, name: String(d.name || eui), last: d.last, recent: Array.isArray(d.recent) ? d.recent.filter((r) => r && typeof r.rx_ms === "number") : [] };
+      if (!best || d.last.rx_ms > best.last.rx_ms) best = { eui, name: String(d.name || eui), last: d.last, recent: Array.isArray(d.recent) ? d.recent.filter((r) => r && typeof r.rx_ms === "number") : [],
+        live: Array.isArray(d.live) ? d.live.filter((r) => r && typeof r.rx_ms === "number") : [] };
     }
     if (best) best.n = Object.keys(devs).length;
     return best;
@@ -1034,10 +1035,12 @@
   /* ── 위쪽 채널 · 그래프에 LoRa 보고 넣기 ──
      벤치 보드(Nucleo)에서 줄이 안 올 때는 계량기 보드의 LoRa 1분 보고를 같은 채널에 1분 점으로 그림.
      벤치 줄이 다시 오면 벤치로 돌아감. 유량은 계량기가 계산한 표준상태 값(Nm³/h)이라 단위 글자를 바꿈. 구간 적산 타이머에는 안 넣음. */
-  const LORA_CH = { abp2: { eyebrow: "ABP2 · 정압 · 계량기 LoRa 1분 보고" }, hsc: { eyebrow: "HSC · 차압 · 계량기 LoRa 1분 보고" }, sdp: { eyebrow: "SDP810 · 차압 · 계량기 LoRa 1분 보고" },
+  const LORA_CH = { abp2: { eyebrow: "ABP2 · 정압 · 계량기 LoRa 보고" }, hsc: { eyebrow: "HSC · 차압 · 계량기 LoRa 보고" }, sdp: { eyebrow: "SDP810 · 차압 · 계량기 LoRa 보고" },
     fhsc: { eyebrow: "유량 · 계량기가 계산한 값 · 표준상태", unit: "Nm³/h" }, fsdp: { eyebrow: "유량 · SDP810 · LoRa 보고에는 없음" },
-    patm: { eyebrow: "대기압 · 계량기 LoRa 1분 보고" }, tgas: { eyebrow: "DS18B20 가스 온도 · 계량기 LoRa 1분 보고" } };
+    patm: { eyebrow: "대기압 · 계량기 LoRa 보고" }, tgas: { eyebrow: "DS18B20 가스 온도 · 계량기 LoRa 보고" } };
   const LORA_SPANS = [[600000, "10분"], [1800000, "30분"], [3600000, "1시간"], [10800000, "3시간"]];
+  const LIVE_SPANS = [[60000, "1분"], [180000, "3분"], [600000, "10분"], [1800000, "30분"]]; /* 빠른 보고(5초) 볼 때 */
+  const LIVE_FRESH_MS = 120000; /* 빠른 보고가 이 안에 왔으면 위쪽은 빠른 보고로 그림 */
   const CH_BENCH = Object.fromEntries(KEYS.map((k) => [k, { eyebrow: CH[k].eyebrow, unit: CH[k].unit }]));
   let loraFedT = 0, benchSpans = null, benchHistNote = "", benchSub = "";
   /* LoRa 보고 한 개 → 벤치 측정 줄과 같은 모양 */
@@ -1052,22 +1055,33 @@
       ds: n(r.ds18b20_c) ? { ok: true, state: "LoRa 보고", c: r.ds18b20_c } : null,
       flow: { hsc: { m3h: q, nm3h: q }, sdp: null, rho: null, t: null, p_atm: n(r.patm_pa) ? { pa: r.patm_pa, src: held ? "fixed" : "bme" } : null } };
   }
+  /* 빠른 보고(포트 5, 벤치 빌드 LIVE_REPORT_S) 한 개 → 벤치 측정 줄 모양. 기압 · 배터리는 없음 */
+  function liveRow(r) {
+    const n = (v) => typeof v === "number" && isFinite(v);
+    const sen = (pa, c) => ({ ok: n(pa), state: n(pa) ? "LoRa 5초 보고" : "값 없음", pa: n(pa) ? pa : null, c: n(c) ? c : null });
+    const q = n(r.flow_nm3h) ? r.flow_nm3h : null;
+    return { t: r.rx_ms, seq: r.live_seq, period_ms: 5000, lora: true, live: true, total_nm3: n(r.total_nm3) ? r.total_nm3 : null,
+      abp2: sen(r.pg_pa, r.t_c), hsc: sen(r.dp_pa, r.t_c), sdp: null, bme: null, ds: null,
+      flow: { hsc: { m3h: q, nm3h: q }, sdp: null, rho: null, t: null, p_atm: null } };
+  }
   const benchLive = () => (state.viewer ? !!(state.shared && sharedFresh(state.shared)) : !!(state.benchT && Date.now() - state.benchT < 30000));
-  function loraEnter() {
-    state.srcLora = true; loraFedT = 0;
+  function loraEnter(live) {
+    const first = !state.srcLora;
+    state.srcLora = true; state.loraLive = live; loraFedT = 0;
     state.series = emptySeries(); state.hist = []; state.last = null; state.pubQueue.length = 0;
     for (const k of KEYS) Object.assign(CH[k], LORA_CH[k]);
     const bs = [...document.querySelectorAll("#view-ranges button")];
-    benchSpans = bs.map((b) => [b.dataset.span, b.textContent]);
-    LORA_SPANS.forEach(([sp, txt], i) => { if (bs[i]) { bs[i].dataset.span = String(sp); bs[i].textContent = txt; } });
-    state.view = { follow: true, span: 1800000 }; state.hover = null;
+    if (first) benchSpans = bs.map((b) => [b.dataset.span, b.textContent]);
+    (live ? LIVE_SPANS : LORA_SPANS).forEach(([sp, txt], i) => { if (bs[i]) { bs[i].dataset.span = String(sp); bs[i].textContent = txt; } });
+    state.view = { follow: true, span: live ? 180000 : 1800000 }; state.hover = null;
+    if (!first) return;
     benchSub = $("src-sub").textContent; $("src-sub").textContent = "계량기 보드 LoRa 1분 보고 · 벤치 보드(NUCLEO)는 꺼져 있음";
     benchHistNote = $("hist-note").textContent;
     $("hist-note").textContent = "벤치 보드가 꺼져 있어 계량기 LoRa 1분 보고를 보여 줌 (최근 것부터). 유량 칸은 계량기가 계산한 표준상태 값(Nm³/h).";
   }
   function loraLeave() {
     if (!state.srcLora) return;
-    state.srcLora = false;
+    state.srcLora = false; state.loraLive = false;
     state.series = emptySeries(); state.hist = []; state.last = null; state.viewLastT = 0; state.pubQueue.length = 0;
     for (const k of KEYS) Object.assign(CH[k], CH_BENCH[k]);
     if (benchSpans) [...document.querySelectorAll("#view-ranges button")].forEach((b, i) => { if (benchSpans[i]) { b.dataset.span = benchSpans[i][0]; b.textContent = benchSpans[i][1]; } });
@@ -1078,14 +1092,20 @@
   /* LoRa 값을 위쪽에 보여 주는 중이면 true (연결 표시 · 안내 띠도 여기서 맞춤) */
   function loraTop() {
     if (!lora || benchLive()) return false;
-    if (!state.srcLora) loraEnter();
-    for (const r of lora.recent) { if (r.rx_ms <= loraFedT) continue; loraFedT = r.rx_ms; addSample(loraRow(r)); }
+    const lv = lora.live || [];
+    const live = lv.length > 0 && Date.now() - lv[lv.length - 1].rx_ms < LIVE_FRESH_MS;
+    if (!state.srcLora || state.loraLive !== live) loraEnter(live);
+    const src = live ? lv : lora.recent, mk = live ? liveRow : loraRow;
+    for (const r of src) { if (r.rx_ms <= loraFedT) continue; loraFedT = r.rx_ms; addSample(mk(r)); }
     state.pubQueue.length = 0; /* LoRa 줄은 벤치 공유 문서(live/latest)로 안 올림. 다른 기기는 live/lora 를 봄 */
-    state.last = Object.assign(loraRow(lora.last), { raw: "" });
-    $("src-sub").textContent = "계량기 보드 " + lora.name + " · LoRa 1분 보고 · 벤치 보드(NUCLEO)는 꺼져 있음";
-    const stale = Date.now() - lora.last.rx_ms > LORA_STALE_MS;
+    state.last = Object.assign(live ? liveRow(lv[lv.length - 1]) : loraRow(lora.last), { raw: "" });
+    const lastT = live ? lv[lv.length - 1].rx_ms : lora.last.rx_ms;
+    $("src-sub").textContent = "계량기 보드 " + lora.name + (live ? " · LoRa 5초 빠른 보고 (시험 빌드)" : " · LoRa 1분 보고") + " · 벤치 보드(NUCLEO)는 꺼져 있음";
+    $("hist-note").textContent = live ? "벤치 보드가 꺼져 있어 계량기 LoRa 5초 빠른 보고(시험 빌드)를 보여 줌 (최근 것부터). 값은 5초 평균, 유량은 계량기가 계산한 표준상태 값(Nm³/h)."
+      : "벤치 보드가 꺼져 있어 계량기 LoRa 1분 보고를 보여 줌 (최근 것부터). 유량 칸은 계량기가 계산한 표준상태 값(Nm³/h).";
+    const stale = Date.now() - lastT > (live ? 30000 : LORA_STALE_MS);
     $("banner").hidden = true;
-    setConn(stale ? "stale" : "live", (stale ? "LoRa 멈춤 · 마지막 " : "LoRa 보고 ") + fmtTime(lora.last.rx_ms));
+    setConn(stale ? "stale" : "live", (stale ? "LoRa 멈춤 · 마지막 " : live ? "LoRa 5초 " : "LoRa 보고 ") + fmtTime(lastT));
     return true;
   }
 
@@ -1094,16 +1114,18 @@
     const d = loraPick(src);
     if (!d) return;
     lora = d; renderLora();
-    if (!state.db || !state.canWrite || loraPubOff || d.last.rx_ms === loraPubRx) return;
-    loraPubRx = d.last.rx_ms;
-    state.db.doc(LORA_DOC).set({ pub: Date.now(), devices: { [d.eui]: { name: d.name, last: d.last, recent: d.recent.slice(-LORA_ROWS) } } })
+    const newest = Math.max(d.last.rx_ms, d.live.length ? d.live[d.live.length - 1].rx_ms : 0);
+    if (!state.db || !state.canWrite || loraPubOff || newest === loraPubRx || (d.live.length && Date.now() - loraPubAt < 10000)) return; /* 빠른 보고 중엔 10초에 한 번 */
+    loraPubRx = newest; loraPubAt = Date.now();
+    state.db.doc(LORA_DOC).set({ pub: Date.now(), devices: { [d.eui]: { name: d.name, last: d.last, recent: d.recent.slice(-LORA_ROWS), live: d.live.slice(-60) } } })
       .catch((e) => { const code = e && e.code; if (code === "invalid_argument" || code === "revoked" || code === "not_granted") loraPubOff = true; });
   }
   /* 다른 기기 쪽(그리고 서버가 아직 lora 칸을 안 주는 옛 판일 때): 공유 문서를 받아 그림 */
   function subscribeLora() {
     state.db.doc(LORA_DOC).onSnapshot((snap) => {
       const d = snap.exists ? loraPick(snap.data()) : null;
-      if (d && (!lora || d.last.rx_ms > lora.last.rx_ms)) { lora = d; renderLora(); if (state.viewer && loraTop()) renderAll(); }
+      const nt = (x) => Math.max(x.last.rx_ms, x.live.length ? x.live[x.live.length - 1].rx_ms : 0);
+      if (d && (!lora || nt(d) > nt(lora))) { lora = d; renderLora(); if (state.viewer && loraTop()) renderAll(); }
     }, () => { /* 무시 */ });
   }
 

@@ -356,6 +356,10 @@ int main(void)
     /* 벤치: -DRESET_TOTALS=ON 으로 한 번 구워 켜면 누적 · 횟수를 0 으로. 끝나면 OFF 로 다시 구울 것 (켤 때마다 지움) */
     (void)app_reset_totals(&s_app);
 #endif
+#if defined(LIVE_REPORT_S) && (LIVE_REPORT_S > 0)
+    /* 벤치: -DLIVE_REPORT_S=5 로 빌드하면 5초마다 빠른 보고(포트 5) + 늘 1 s 측정. 배터리를 많이 써서 끝나면 0 으로 다시 빌드 */
+    app_set_live(&s_app, LIVE_REPORT_S);
+#endif
 #if defined(BATT_CAL_ACTUAL_MV) && (BATT_CAL_ACTUAL_MV > 0)
     /* 셀 보정 (보드 오면 4단계): -DBATT_CAL_ACTUAL_MV=멀티미터 값(mV) 로 빌드해 한 번 켜면 저장됨. 끝나면 0 으로 다시 빌드 */
     (void)app_batt_cal_once(&s_app, (uint16_t)BATT_CAL_ACTUAL_MV);

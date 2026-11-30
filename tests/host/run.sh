@@ -47,6 +47,18 @@ cc $CFLAGS -Itests/host -o "$OUT/test_app" Core/Src/app.c Core/Src/meter.c Core/
    tests/host/fake_w25q.c tests/host/fake_rak.c tests/host/fake_lte.c tests/host/test_app.c -lm
 "$OUT/test_app" "$OUT/cal_vectors.txt"
 python3 tools/report_decode.py --selftest "$OUT/cal_vectors.txt"
+python3 - <<'PY'
+import sys
+sys.path.insert(0, "tools")
+import report_decode as d
+# test_app.c '묶기: 정해진 바이트' 와 같은 값 — C 로 묶은 바이트를 파이썬으로 풀어 맞대 봄
+v = d.decode_live(bytes([1, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F, 0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05]))
+want = {"live_seq": 0x1234, "dp_pa": -1.25, "pg_pa": 1279.0, "flow_nm3h": 0.095, "total_nm3": 0.0736, "t_c": 26.9,
+        "flowing": True, "zero_unset": True, "read_miss": False, "n": 5}
+bad = [k for k, w in want.items() if abs(v[k] - w) > 1e-9]
+print("  빠른 보고 파이썬 풀기 대조:", "통과" if not bad else f"다름 {bad}")
+sys.exit(1 if bad else 0)
+PY
 if command -v node >/dev/null; then
   node tools/codec_selftest.js bench/nucleo_lora/chirpstack_codec.js "$OUT/cal_vectors.txt"
 else

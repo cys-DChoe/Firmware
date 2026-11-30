@@ -508,6 +508,9 @@ def _logger_state(totals) -> dict:
 
 LORA_LATEST = os.path.join(LOG_DIR, "lora", "latest.json")  # LoRa 보고 수신기(server/lora_rx.py)가 씀
 LORA_RECENT = 30  # 페이지로 넘기는 최근 보고 수 (get_history 는 1초마다 불려서 작게)
+LORA_LIVE_RECENT = 60  # 빠른 보고(포트 5, 5초마다) 넘기는 수 = 5분
+LORA_LIVE_KEYS = ("rx_ms", "fcnt", "live_seq", "dp_pa", "pg_pa", "flow_nm3h", "total_nm3", "t_c", "state", "flowing", "zero_unset",
+                  "read_miss", "n", "rssi", "snr")
 LORA_KEYS = ("rx_ms", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c", "patm_pa", "batt_mv",
              "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr")
 _lora_cache = {"mtime": None, "data": None}
@@ -534,6 +537,7 @@ def _lora():
                 continue
             devs[eui] = {"name": v.get("name"), "last": slim(v.get("last")),
                          "recent": [slim(r) for r in (v.get("recent") or [])[-LORA_RECENT:]],
+                         "live": [{k: r.get(k) for k in LORA_LIVE_KEYS} for r in (v.get("live") or [])[-LORA_LIVE_RECENT:] if isinstance(r, dict)],
                          "counts": v.get("counts"), "cal": v.get("cal"), "joined_ms": v.get("joined_ms"), "rx_total": v.get("rx_total")}
         _lora_cache.update(mtime=m, data={"updated_ms": d.get("updated_ms"), "devices": devs})
     return _lora_cache["data"]

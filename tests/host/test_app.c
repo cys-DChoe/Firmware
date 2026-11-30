@@ -1336,6 +1336,80 @@ int main(int argc, char **argv)
         ok("다시 켜면 버튼 영점 그대로", A.settings.zero_set && fabs(A.settings.zero_pa - 2.0) < 1e-9);
     }
 
+    printf("빠른 보고 (벤치 빌드 옵션 LIVE_REPORT_S, 11/30)\n");
+    {
+        chip_new();
+        fresh();
+        idle_gas();
+        boot();
+        ok("키 · 가입", app_set_keys(&A, DEV_EUI, APP_EUI, APP_KEY) && app_lora_start(&A) == RAK_OK);
+        push(&F, "+EVT:JOINED\r\n");
+        F.joined = true;
+        run_ack(200);                                   /* 가입 · 켤 때 영점 · 첫 보고까지 */
+        ok("꺼져 있으면 빠른 보고 없음 · 쉴 때 10 s 측정", A.live_sent == 0u && app_step(&A) == 10000u);
+
+        app_set_live(&A, 3u);
+        ok("5초보다 짧게 주면 5초로", A.live_s == 5u);
+        ok("켜면 늘 1 s 측정", app_step(&A) == 1000u);
+        const uint32_t l0 = A.live_sent, rep0 = A.reports;
+        run_ack(120);
+        const uint32_t nl = A.live_sent - l0;
+        ok("2분에 빠른 보고 약 24번 (5 s 마다, 1분 보고가 끼면 조금 덜)", nl >= 18u && nl <= 25u);
+        uint32_t useq;
+        ok("1분 보고는 그대로 나가고 링에 보냄 표시", A.reports >= rep0 + 2u && t_find_unsent(5, &useq) == RING_E_MISSING);
+
+        /* 흐름: 차압 40 Pa → 빠른 보고의 차압 · 흐름 비트 */
+        B.s.dp_raw_pa = 40.0;
+        F.nlog = 0;
+        run_ack(20);
+        int found = 0;
+        uint8_t lb[APP_LIVE_LEN];
+        for (int i = F.nlog - 1; i >= 0 && !found; i--) {
+            const char *pfx = "AT+SEND=5:";
+            if (strncmp(F.log[i], pfx, strlen(pfx)) == 0 && strlen(F.log[i]) == strlen(pfx) + 2u * APP_LIVE_LEN) {
+                for (unsigned k = 0; k < APP_LIVE_LEN; k++) {
+                    unsigned v;
+                    sscanf(F.log[i] + strlen(pfx) + 2u * k, "%2x", &v);
+                    lb[k] = (uint8_t)v;
+                }
+                found = 1;
+            }
+        }
+        const int dp20 = (int16_t)((lb[3] << 8) | lb[4]);
+        ok("포트 5 · 17 바이트로 보냄", found);
+        ok("빠른 보고: 차압 40 Pa · 흐름 비트 · 유량 > 0 · 읽은 수 4–6", found && abs(dp20 - 800) <= 1 && (lb[15] & 1u) &&
+                                                                          ((lb[7] << 8) | lb[8]) > 0 && lb[16] >= 4u && lb[16] <= 6u);
+
+        /* 빠른 보고가 실패해도 빨강(송신 실패) 표시 · 다시 보내기 없음 */
+        B.s.dp_raw_pa = 0.0;
+        run_ack(30);
+        const uint32_t sf0 = A.send_fail, r0 = A.resends, ls0 = A.live_sent;
+        bool failed_one = false;
+        const uint32_t until = B.now + 15u;
+        while (B.now < until) {
+            const uint32_t ms = app_step(&A);
+            if (R.tx_pending) {
+                push(&F, (!failed_one && A.tx_is_live) ? "+EVT:SEND_CONFIRMED_FAILED(4)\r\n" : "+EVT:TX_DONE\r\n");
+                if (A.tx_is_live) {
+                    failed_one = true;
+                }
+            }
+            B.now += ms / 1000u;
+            F.clock += ms;
+        }
+        ok("빠른 보고 실패는 송신 실패로 안 셈 · 다시 안 보냄", failed_one && A.send_fail == sf0 && !A.tx_failed &&
+                                                                 A.resends == r0 && A.live_sent >= ls0 + 1u);
+
+        uint8_t v[APP_LIVE_LEN];
+        app_live_encode(v, 0x1234u, -1.25, 1279.0, 0.095, 0.0736, 26.9, 0x03u, 5u);
+        static const uint8_t want[APP_LIVE_LEN] = {1, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F,
+                                                   0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05};
+        ok("묶기: 정해진 바이트와 같음 (서버 풀기 대조용)", memcmp(v, want, APP_LIVE_LEN) == 0);
+
+        app_set_live(&A, 0u);
+        ok("끄면 쉴 때 다시 10 s", A.live_s == 0u && app_step(&A) == 10000u);
+    }
+
     printf("\n%d / %d 통과\n", checks - fails, checks);
     if (g_vec != NULL) {
         fclose(g_vec);

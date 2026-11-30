@@ -36,6 +36,7 @@ BIND = os.environ.get("LORA_RX_BIND", "0.0.0.0")
 LOG_DIR = os.path.join(os.environ.get("BENCH_LOG_DIR", os.path.join(_HERE, "logs")), "lora")
 LATEST = os.path.join(LOG_DIR, "latest.json")
 RECENT_MAX = 240          # 기기마다 쌓아 두는 최근 보고 수 (1분 보고면 4시간)
+LIVE_MAX = 720            # 빠른 보고(포트 5, 벤치 빌드) 쌓아 두는 수 (5초면 1시간)
 BODY_MAX = 64 * 1024      # 이보다 큰 요청은 버림
 CSV_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c",
             "patm_pa", "batt_mv", "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "hex"]
@@ -76,6 +77,24 @@ def _csv(row, eui, name):
                     row.get("pg_pa"), row.get("dp_pa"), row.get("t_c"), row.get("patm_pa"), row.get("batt_mv"), row.get("flags"),
                     " ".join(row.get("flag_names") or []), row.get("sdp810_pa"), row.get("ds18b20_c"), row.get("dr"),
                     row.get("rssi"), row.get("snr"), row.get("hex")])
+
+
+LIVE_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "live_seq", "dp_pa", "pg_pa", "flow_nm3h", "total_nm3", "t_c", "state", "n",
+             "rssi", "snr", "hex"]
+
+
+def _csv_live(row, eui, name):
+    """빠른 보고는 따로 lora/live-YYYY-MM-DD.csv 에"""
+    os.makedirs(LOG_DIR, exist_ok=True)
+    path = os.path.join(LOG_DIR, "live-" + time.strftime("%Y-%m-%d", time.localtime(row["rx_ms"] / 1000)) + ".csv")
+    new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(LIVE_HEAD)
+        t = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(row["rx_ms"] / 1000)) + ".%03d" % (row["rx_ms"] % 1000)
+        w.writerow([t, eui, name, row.get("fcnt"), row.get("live_seq"), row.get("dp_pa"), row.get("pg_pa"), row.get("flow_nm3h"),
+                    row.get("total_nm3"), row.get("t_c"), row.get("state"), row.get("n"), row.get("rssi"), row.get("snr"), row.get("hex")])
 
 
 def _pick(d, *names):
@@ -127,6 +146,16 @@ def handle_event(event, body, now_ms=None):
             del dev["recent"][:-RECENT_MAX]
             _csv(row, eui, name)
             what = f"{name} 보고 #{row['seq']}"
+        elif port == 5:
+            if dev.get("live_dup") == [row["fcnt"], row["hex"]]:
+                return None  # 다시 보낸 것
+            row.update(report_decode.decode_live(raw))
+            live = dev.setdefault("live", [])
+            live.append(row)
+            del live[:-LIVE_MAX]
+            dev["live_dup"] = [row["fcnt"], row["hex"]]
+            _csv_live(row, eui, name)
+            what = None  # 5초마다라 화면 로그는 안 찍음
         elif port == 3:
             dev["counts"] = dict(report_decode.decode_counts(raw), rx_ms=now_ms)
             what = f"{name} 횟수 보고"

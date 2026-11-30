@@ -5,6 +5,8 @@
 #include "lowpower.h"
 
 static void boot_zero(app_t *a);
+static void live_take(app_t *a, bool got, const meter_sample_t *s);
+static bool live_work(app_t *a, uint32_t now);
 
 static void say(app_t *a, const char *m)
 {
@@ -649,6 +651,7 @@ static bool send_seq(app_t *a, uint32_t seq, bool resend)
     a->tx_is_lte = false;
     a->tx_is_cnt = false;
     a->tx_is_cal = false;
+    a->tx_is_live = false;
     a->tx_seq = seq;
     a->tx_start_s = a->hw.now_s(a->hw.ctx);
     return true;
@@ -784,9 +787,11 @@ static void lora_work(app_t *a, uint32_t now)
         const bool was_lte = a->tx_is_lte;
         const bool was_cnt = a->tx_is_cnt;
         const bool was_cal = a->tx_is_cal;
+        const bool was_live = a->tx_is_live;
         a->tx_is_lte = false;
         a->tx_is_cnt = false;
         a->tx_is_cal = false;
+        a->tx_is_live = false;
         if (a->rak->last_tx == RAK_EV_TX_DONE || a->rak->last_tx == RAK_EV_CONFIRMED_OK) {
             if (was_cnt) {
                 a->cnt_sent = a->cnt_sending;
@@ -794,7 +799,10 @@ static void lora_work(app_t *a, uint32_t now)
                 a->cnt_last_s = now;
                 a->cnt_reports++;
             }
-            if (!was_lte && !was_cnt && !was_cal) {
+            if (was_live) {
+                a->live_sent++;
+            }
+            if (!was_lte && !was_cnt && !was_cal && !was_live) {
                 flash_on(a, true);
                 ring_mark_sent(a->ring, a->tx_seq);
                 flash_on(a, false);
@@ -804,10 +812,10 @@ static void lora_work(app_t *a, uint32_t now)
             a->tx_failed = false;
             time_sync(a, now);
             now = a->hw.now_s(a->hw.ctx);   /* 시계를 맞췄으면 아래 송신 시각이 낡지 않게 */
-        } else {
+        } else if (!was_live) {
             a->send_fail++;          /* 링에 "안 보냄"으로 남아 나중에 다시 보냄 */
             a->tx_failed = true;
-        }
+        }                            /* 빠른 보고가 실패하면 그냥 버림 (다음 것이 곧 감) */
     }
 
     if (!a->rak->joined) {
@@ -842,6 +850,7 @@ static void lora_work(app_t *a, uint32_t now)
             a->tx_is_lte = true;
             a->tx_is_cnt = false;
             a->tx_is_cal = false;
+            a->tx_is_live = false;
             a->tx_start_s = now;
         } else if (no_answer(se)) {
             a->lora_misses++;
@@ -858,6 +867,7 @@ static void lora_work(app_t *a, uint32_t now)
             a->tx_is_cal = true;
             a->tx_is_lte = false;
             a->tx_is_cnt = false;
+            a->tx_is_live = false;
             a->tx_start_s = now;
         } else if (no_answer(se)) {
             a->lora_misses++;
@@ -875,6 +885,7 @@ static void lora_work(app_t *a, uint32_t now)
             a->tx_is_cnt = true;
             a->tx_is_lte = false;
             a->tx_is_cal = false;
+            a->tx_is_live = false;
             a->tx_start_s = now;
         } else if (no_answer(se)) {
             a->lora_misses++;
@@ -890,6 +901,9 @@ static void lora_work(app_t *a, uint32_t now)
             a->resends++;
         }
         a->next_resend_s = now + APP_RESEND_GAP_S;
+    }
+    if (!a->tx_live && !a->rak->tx_pending) {
+        (void)live_work(a, now);
     }
 }
 
@@ -1050,6 +1064,7 @@ uint32_t app_step(app_t *a)
     if (got) {
         probe_watch(a, s.t_probe_ok);
     }
+    live_take(a, got, &s);
     a->prev_ok = got;
     a->read_ok = got;
     a->baro_held = got && s.patm_held;
@@ -1072,7 +1087,118 @@ uint32_t app_step(app_t *a)
     if (a->lte != NULL && (lte_busy(a->lte) || a->lte_want)) {
         return 1000u;                       /* LTE 단계는 1 s 마다 */
     }
-    return a->batt_off ? APP_OFF_TICK_MS : lp_tick_ms(meter_is_flowing(&a->meter));
+    if (a->batt_off) {
+        return APP_OFF_TICK_MS;
+    }
+    return a->live_s != 0u ? 1000u : lp_tick_ms(meter_is_flowing(&a->meter));   /* 빠른 보고 중엔 늘 1 s 측정 */
+}
+
+/* ── 빠른 보고 (app.h APP_LIVE_PORT) ── */
+void app_set_live(app_t *a, uint32_t secs)
+{
+    a->live_s = secs == 0u ? 0u : (secs < APP_LIVE_MIN_S ? APP_LIVE_MIN_S : secs);
+    a->live_next_s = 0u;
+    a->live_dp_sum = a->live_pg_sum = a->live_flow_sum = a->live_t_sum = 0.0;
+    a->live_n = 0u;
+    a->live_miss = false;
+    if (a->live_s != 0u) {
+        char m[64];
+        snprintf(m, sizeof(m), "빠른 보고: %lu 초마다 포트 %u (벤치 빌드)", (unsigned long)a->live_s, (unsigned)APP_LIVE_PORT);
+        say(a, m);
+    }
+}
+
+static int32_t clamp_i(double v, int32_t lo, int32_t hi)
+{
+    if (!(v == v)) {
+        return lo;                          /* NaN */
+    }
+    const double r = v >= 0.0 ? v + 0.5 : v - 0.5;
+    return r < (double)lo ? lo : r > (double)hi ? hi : (int32_t)r;
+}
+
+size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, double pg_pa, double flow_nm3h, double total_nm3,
+                       double t_c, uint8_t state, uint8_t n)
+{
+    const int32_t dp = clamp_i(dp_pa * 20.0, -32767, 32767);
+    const int32_t pg = clamp_i(pg_pa, -32767, 32767);
+    const int32_t fl = clamp_i(flow_nm3h * 1000.0, 0, 65535);
+    const int32_t tt = clamp_i(t_c * 10.0, -32767, 32767);
+    const double tl = total_nm3 * 10000.0;
+    const uint32_t tot = !(tl > 0.0) ? 0u : tl >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)(tl + 0.5);
+    o[0] = 1u;
+    o[1] = (uint8_t)(seq >> 8);
+    o[2] = (uint8_t)seq;
+    o[3] = (uint8_t)((uint16_t)dp >> 8);
+    o[4] = (uint8_t)dp;
+    o[5] = (uint8_t)((uint16_t)pg >> 8);
+    o[6] = (uint8_t)pg;
+    o[7] = (uint8_t)((uint16_t)fl >> 8);
+    o[8] = (uint8_t)fl;
+    o[9] = (uint8_t)(tot >> 24);
+    o[10] = (uint8_t)(tot >> 16);
+    o[11] = (uint8_t)(tot >> 8);
+    o[12] = (uint8_t)tot;
+    o[13] = (uint8_t)((uint16_t)tt >> 8);
+    o[14] = (uint8_t)tt;
+    o[15] = state;
+    o[16] = n;
+    return APP_LIVE_LEN;
+}
+
+/* 한 번 읽을 때마다: 다음 빠른 보고에 실을 평균을 모음 */
+static void live_take(app_t *a, bool got, const meter_sample_t *s)
+{
+    if (a->live_s == 0u) {
+        return;
+    }
+    if (!got) {
+        a->live_miss = true;
+        return;
+    }
+    if (a->live_n == UINT16_MAX) {
+        return;
+    }
+    a->live_dp_sum += s->dp_raw_pa - a->meter.zero_pa;
+    a->live_pg_sum += s->pg_pa;
+    a->live_flow_sum += a->meter.last_flow_nm3h;
+    a->live_t_sum += s->t_gas_c;
+    a->live_n++;
+}
+
+/* 보낼 때가 됐으면 보냄 (모듈이 놀 때만 부름). 보냈으면 true */
+static bool live_work(app_t *a, uint32_t now)
+{
+    if (a->live_s == 0u || a->batt_off || a->live_n == 0u || (int32_t)(now - a->live_next_s) < 0) {
+        return false;
+    }
+    const double n = (double)a->live_n;
+    uint8_t st = 0u;
+    if (meter_is_flowing(&a->meter)) st |= 0x01u;
+    if (!a->settings.zero_set) st |= 0x02u;
+    if (a->live_miss) st |= 0x04u;
+    uint8_t b[APP_LIVE_LEN];
+    (void)app_live_encode(b, a->live_seq, a->live_dp_sum / n, a->live_pg_sum / n, a->live_flow_sum / n, a->meter.total_nm3,
+                          a->live_t_sum / n, st, (uint8_t)(a->live_n > 255u ? 255u : a->live_n));
+    a->live_next_s = now + a->live_s;      /* 실패해도 다음 차례까지 기다림 */
+    const rak_err_t se = rak_send_start(a->rak, APP_LIVE_PORT, b, APP_LIVE_LEN);
+    if (se != RAK_OK) {
+        if (no_answer(se)) {
+            a->lora_misses++;
+        }
+        return false;                       /* 모은 값은 그대로 — 다음 차례에 더 긴 평균으로 */
+    }
+    a->live_seq++;
+    a->live_dp_sum = a->live_pg_sum = a->live_flow_sum = a->live_t_sum = 0.0;
+    a->live_n = 0u;
+    a->live_miss = false;
+    a->tx_live = true;
+    a->tx_is_live = true;
+    a->tx_is_lte = false;
+    a->tx_is_cnt = false;
+    a->tx_is_cal = false;
+    a->tx_start_s = now;
+    return true;
 }
 
 /* 켤 때 영점 — app.h 의 app_zero 설명. 차압을 한 번 읽을 때마다 부름 */

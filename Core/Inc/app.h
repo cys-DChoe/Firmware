@@ -61,6 +61,13 @@
  * 방출 분은 방출 중 매분 늘어서 그것만으로는 안 보냄. 켠 뒤 가입하면 한 번 (새 계량기는 첫 1분 보고 뒤).
  * 1분 보고 · LTE 결과보다 뒤, 밀린 기록 다시 보내기보다 앞 */
 #define APP_CNT_PORT         3u
+/* 빠른 보고 (벤치 빌드 옵션 LIVE_REPORT_S, 11/30): 시험 때 페이지에서 흐름을 바로 보려고 N 초마다 짧은 보고를 포트 5 로.
+ * 링에 안 남기고 다시 보내지도 않음. 1분 보고 · 다른 보고가 늘 먼저. 켜 두면 측정도 늘 1 s 마다 — 배터리를 많이 써서 평소 빌드는 끔.
+ * 17 B, 큰 쪽 먼저: 형식 1 · 순번 2 · 차압 평균 0.05 Pa(부호) 2 · 정압 평균 1 Pa(부호) 2 · 유량 평균 0.001 Nm³/h 2 ·
+ *   누적 0.1 L(표준) 4 · 온도 0.1 °C(부호) 2 · 상태 1 (비트 0 흐름 · 1 영점 없음 · 2 이 사이 못 읽음) · 읽은 수 1 */
+#define APP_LIVE_PORT        5u
+#define APP_LIVE_LEN         17u
+#define APP_LIVE_MIN_S       5u      /* 이보다 짧게는 안 보냄 — 한 번 보내면 수신 창 2개(1 s · 2 s) 동안 모듈이 묶임 */
 #define APP_CNT_GAP_S        600u
 #define APP_CNT_DAY_S        86400u
 #define APP_LTE_GUARD_S       600u    /* 시키지 않았는데 LTE 가 켜져 있는지 보는 간격 (켤 때 한 번 + 10분마다) */
@@ -170,6 +177,14 @@ typedef struct {
     bool tx_is_cal;             /* 지금 보내는 것이 교정값 보고 (링 기록 아님) */
     bool tx_is_lte;             /* 지금 보내는 것이 LTE 결과 (링 기록 아님) */
     bool tx_is_cnt;             /* 지금 보내는 것이 횟수 보고 (링 기록 아님) */
+    bool tx_is_live;            /* 지금 보내는 것이 빠른 보고 (링 기록 아님, 실패해도 다시 안 보냄) */
+    uint32_t live_s;            /* 빠른 보고 간격 (0 = 끔) — app_set_live */
+    uint32_t live_next_s;
+    uint16_t live_seq;
+    double live_dp_sum, live_pg_sum, live_flow_sum, live_t_sum;
+    uint16_t live_n;
+    bool live_miss;             /* 이 사이 센서를 못 읽은 때가 있음 */
+    uint32_t live_sent;         /* 보낸 빠른 보고 수 (시험용) */
     report_counts_t cnt_sent;   /* 마지막으로 보내진 횟수 */
     report_counts_t cnt_sending;
     bool cnt_sent_valid;        /* 켠 뒤 한 번이라도 보냄 */
@@ -206,6 +221,11 @@ void app_init(app_t *a, const app_hw_t *hw, ring_t *ring, nvlog_t *nv_set, nvlog
 rak_err_t app_lora_start(app_t *a);
 /* 한 번 깸. 다음에 깰 때까지 ms 를 돌려줌. */
 uint32_t app_step(app_t *a);
+/* 빠른 보고 켜기 (벤치 빌드 옵션 LIVE_REPORT_S): secs 초마다 (APP_LIVE_MIN_S 보다 짧으면 그 값), 0 = 끔 */
+void app_set_live(app_t *a, uint32_t secs);
+/* 빠른 보고 묶기 (시험 · 서버 풀기 대조용) — 돌려준 길이 = APP_LIVE_LEN */
+size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, double pg_pa, double flow_nm3h, double total_nm3,
+                       double t_c, uint8_t state, uint8_t n);
 /* 버튼 길게: 지금 차압 평균을 영점으로 · 저장.
  * 켤 때 영점(11/30, 벤치 펌웨어와 같은 규칙): 저장된 영점이 없으면 켠 뒤 처음 APP_ZERO_SAMPLES 번 읽은 평균을
  * app_step 이 알아서 이 함수로 잡아 저장함 — 설치 때 버튼을 안 눌러도 가짜 유량이 안 쌓이게. 흐름이 없는 상태로 켜야 함.
