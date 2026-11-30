@@ -178,7 +178,8 @@
   .cal tr.off td.sus, .cal tr.off td.bad { color: var(--muted); font-weight: 400; }
   .cal th:nth-child(2), .cal td:nth-child(2) { text-align: left; }
   .cal tfoot td { font-weight: 600; border-top: 1px solid var(--line); border-bottom: none; }
-  .cal input[type="checkbox"] { width: 16px; height: 16px; margin: 0; vertical-align: middle; accent-color: var(--accent); cursor: pointer; }
+  .cal tr.pick td { color: var(--fg); font-weight: 600; }
+  .cal input[type="radio"] { width: 16px; height: 16px; margin: 0; vertical-align: middle; accent-color: var(--accent); cursor: pointer; }
   .cal .x { font: inherit; font-size: 12px; padding: 2px 8px; border-radius: 7px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
   .cal .x[data-arm="1"] { color: var(--warn); border-color: var(--warn); }
   .cal-act { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between; }
@@ -193,12 +194,22 @@
   tr:last-child td { border-bottom: none; }
   td.pv { font-weight: 600; }
   td.empty { text-align: center; color: var(--muted); padding: 18px; }
+  /* LoRa 계량기 */
+  .lora-h { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+  .lora-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .lora-tiles .tile { background: var(--panel-2); border-radius: 12px; padding: 12px 14px; }
+  .lora-flags { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+  .lora-flags li { font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .lora-flags li[data-tone="ok"] { color: var(--ok); border-color: currentColor; }
+  .lora-flags li[data-tone="warn"] { color: var(--warn); border-color: currentColor; }
+  .lora-flags li[data-tone="bad"] { color: var(--bad); border-color: currentColor; }
+  .lora td.st { white-space: normal; min-width: 150px; color: var(--muted); }
   footer { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; align-items: center; }
   footer p { margin: 0; max-width: 820px; }
   footer code { font-family: var(--mono); font-size: 11.5px; }
   footer svg { height: 14px; width: auto; color: var(--muted); }
 
-  @media (max-width: 1000px) { .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 1000px) { .summary, .lora-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 880px) {
     .body { grid-template-columns: minmax(0, 1fr); }
     .rail ul { display: flex; overflow-x: auto; padding-bottom: 4px; scroll-snap-type: x proximity; }
@@ -207,7 +218,7 @@
     .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   }
   @media (max-width: 560px) {
-    .summary { grid-template-columns: minmax(0, 1fr); }
+    .summary, .lora-tiles { grid-template-columns: minmax(0, 1fr); }
     .big .val { font-size: 38px; }
     .chart-wrap { min-height: 250px; }
     .focus { padding: 16px 14px 14px; }
@@ -352,16 +363,35 @@
       <p class="ts num" id="b-sub">측정 번호 · 마지막 줄 기준</p>
     </div>
   </section>
-  <p class="note">Q = C·Aₜ·√(2ΔP/ρ)/√(1−β⁴). 가스 밀도는 일반 공기 기준(28.965 g/mol). 입구 16 mm, 목 4 mm(β 0.25), C는 고정값이 아니라 목 레이놀즈 수(Re)에 따른 센서별 식(가스계량기 비교 시험으로 맞춤. 지금 쓰는 식과 시험 점은 아래 '교정'). 밀도의 압력은 BME280 대기압 + ABP2 정압, 온도는 DS18B20 가스 온도(11/20 22:01부터. 그 전에는 대기압 101,325 Pa 고정 · SDP810 칩 온도). 센서가 안 읽히면 괄호로 대신 쓴 값을 표시함. 습도는 건조 공기 기준이라 계산에 안 씀. 적산은 수집기가 유량 × 측정 주기를 더한 값, <b id="tot-since">—</b> 부터. 0.5 Pa 미만 차압은 흐름 0으로 셈.</p>
+  <p class="note">Q = C·Aₜ·√(2ΔP/ρ)/√(1−β⁴). 가스 밀도는 일반 공기 기준(28.965 g/mol). 입구 16 mm, 목 4 mm(β 0.25), C는 센서별 교정값(가스계량기 비교 시험 한 점으로 정함. 지금 쓰는 값과 시험 점은 아래 '교정'). 밀도의 압력은 BME280 대기압 + ABP2 정압, 온도는 DS18B20 가스 온도(11/20 22:01부터. 그 전에는 대기압 101,325 Pa 고정 · SDP810 칩 온도). 센서가 안 읽히면 괄호로 대신 쓴 값을 표시함. 습도는 건조 공기 기준이라 계산에 안 씀. 적산은 수집기가 유량 × 측정 주기를 더한 값, <b id="tot-since">—</b> 부터. 0.5 Pa 미만 차압은 흐름 0으로 셈.</p>
 
-  <section class="hist cal" id="cal" aria-label="교정">
-    <h2>교정 · 계량기 비교 시험으로 유출계수 맞추기</h2>
-    <p class="cal-now num" id="cal-now">지금 식 —</p>
-    <p class="hist-note">구간 적산 타이머로 잰 뒤 '계량기 실제'를 넣고 '교정에 넣기'를 누르면 점이 쌓임. 오차 칸은 그 시험을 그 식으로 다시 계산했을 때 센서가 계량기보다 얼마나 많이(+) · 적게(−) 나오는지. '기준 한계'는 계량기 눈금 읽기(±0.1 L 두 번)와 시작 · 끝 맞춤(±1초씩)에서 오는 그 시험 자체의 한계라, 이보다 작은 오차는 구분이 안 됨. 한계가 작은 점(오래 잰 점)일수록 식을 맞출 때 무겁게 침. 유량점마다 100 L 넘게 흘리면 한계가 약 ±0.5 % 아래로 내려감.</p>
+  <section class="hist lora" id="lora" aria-label="LoRa 계량기">
+    <div class="lora-h"><h2>LoRa 계량기 · <span id="lo-name">보고 기다리는 중</span></h2><span class="pill" id="lo-conn" data-state="offline">보고 없음</span></div>
+    <p class="hist-note">계량기 보드가 LoRa 로 1분마다 보내는 보고. 유량 · 누적은 계량기가 직접 계산한 값이라 위 벤치 값과 따로임.</p>
+    <div class="lora-tiles">
+      <div class="tile"><p class="eyebrow">누적 · 표준상태</p><div class="tv num"><span id="lo-total">—</span><small>L</small></div><p class="ts num">유량 <b id="lo-flow">—</b> L/h</p></div>
+      <div class="tile"><p class="eyebrow">차압</p><div class="tv num"><span id="lo-dp">—</span><small>Pa</small></div><p class="ts num">정압 <b id="lo-pg">—</b> Pa · 온도 <b id="lo-t">—</b> °C</p></div>
+      <div class="tile"><p class="eyebrow">배터리</p><div class="tv num"><span id="lo-batt">—</span><small>V</small></div><p class="ts num">신호 <b id="lo-rssi">—</b> dBm · SNR <b id="lo-snr">—</b> dB</p></div>
+      <div class="tile"><p class="eyebrow">보고 번호</p><div class="tv num"><span id="lo-seq">—</span></div><p class="ts num" id="lo-sub">마지막 보고 기준</p></div>
+    </div>
+    <ul class="lora-flags" id="lo-flags" aria-label="계량기 상태"></ul>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>쓰기</th><th>시험</th><th>유량 m³/h</th><th>계량기 L</th><th>기준 한계</th><th>HSC 지금 식</th><th>HSC 새 식</th><th>SDP810 지금 식</th><th>SDP810 새 식</th><th></th></tr></thead>
-        <tbody id="cal-rows"><tr><td class="empty" colspan="10">아직 교정 점이 없음</td></tr></tbody>
+        <thead><tr><th>받은 시각</th><th>번호</th><th>누적 L</th><th>유량 L/h</th><th>차압 Pa</th><th>정압 Pa</th><th>온도 °C</th><th>배터리 V</th><th>신호 dBm</th><th>상태</th></tr></thead>
+        <tbody id="lo-rows"><tr><td class="empty" colspan="10">아직 받은 보고 없음</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="hist cal" id="cal" aria-label="교정">
+    <h2>교정 · 계량기 비교 시험으로 유출계수 정하기</h2>
+    <p class="cal-now num" id="cal-now">지금 식 —</p>
+    <p class="hist-note">구간 적산 타이머로 잰 뒤 '계량기 실제'를 넣고 '교정에 넣기'를 누르면 점이 쌓임. 오차 칸은 그 시험을 그 식으로 다시 계산했을 때 센서가 계량기보다 얼마나 많이(+) · 적게(−) 나오는지. '기준 한계'는 계량기 눈금 읽기(±0.1 L 두 번)와 시작 · 끝 맞춤(±1초씩)에서 오는 그 시험 자체의 한계라, 이보다 작은 오차는 구분이 안 됨. 유량점마다 100 L 넘게 흘리면 한계가 약 ±0.5 % 아래로 내려감.</p>
+    <p class="hist-note">'고름'에서 시험 하나를 고르면 그 시험의 값이 그대로 C 가 됨. 그 유량(목 Re) 근처에서 맞고, 다른 유량에서는 '새 식' 칸의 오차만큼 벗어남. 쓰려는 유량에서, 한계가 작은(오래 잰) 시험을 고를 것.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>고름</th><th>시험</th><th>유량 m³/h</th><th>목 Re</th><th>계량기 L</th><th>기준 한계</th><th>HSC 지금 식</th><th>HSC 새 식</th><th>SDP810 지금 식</th><th>SDP810 새 식</th><th></th></tr></thead>
+        <tbody id="cal-rows"><tr><td class="empty" colspan="11">아직 교정 점이 없음</td></tr></tbody>
         <tfoot id="cal-foot"></tfoot>
       </table>
     </div>
@@ -938,6 +968,79 @@
     }
   }
 
+  /* ── LoRa 계량기: 계량기 보드(PCB3_2 …)가 LoRa 로 1분마다 보낸 보고 ──
+     길: 계량기 → 게이트웨이 ChirpStack → 이 PC 의 수신기(server/lora_rx.py) → MCP 서버 get_history 의 lora 칸 → 이 페이지.
+     보드 PC 페이지는 새 보고가 올 때마다 공유 저장소 live/lora 에 올리고, 다른 기기는 그 문서를 봄. */
+  const LORA_DOC = "live/lora", LORA_STALE_MS = 150000, LORA_ROWS = 30;
+  const LORA_FLAG = { FLOWING: ["흐름 있음", "ok"], VENTING: ["방출 중", "warn"], DEPLETED: ["고갈", "warn"], LEAK_B: ["누설 의심", "bad"], OUT_OF_RANGE: ["센서 범위 밖", "bad"],
+    BATT_WARN: ["배터리 낮음", "warn"], BATT_QUALITY: ["배터리 매우 낮음", "bad"], ZERO_UNSET: ["영점 안 잡음", "warn"], TIME_UNSYNCED: ["시각 안 맞춤", "warn"], RESENT: ["다시 보낸 기록", ""],
+    CLIPPED: ["잘린 값 있음", "warn"], INCOMPLETE: ["측정 시간 모자람", ""], BOOT: ["켠 뒤 첫 보고", ""], FAULT_RESET: ["오류로 재시작", "bad"], BATT_OFF: ["배터리 낮아 멈춤", "bad"], BARO_HELD: ["기압 고정값", ""] };
+  let lora = null, loraPubRx = 0, loraPubOff = false;
+  /* {devices: {devEui: {name, last, recent}}} 에서 가장 최근에 보고한 기기 하나를 고름 */
+  function loraPick(src) {
+    const devs = src && src.devices && typeof src.devices === "object" ? src.devices : null;
+    if (!devs) return null;
+    let best = null;
+    for (const [eui, d] of Object.entries(devs)) {
+      if (!d || !d.last || typeof d.last.rx_ms !== "number") continue;
+      if (!best || d.last.rx_ms > best.last.rx_ms) best = { eui, name: String(d.name || eui), last: d.last, recent: Array.isArray(d.recent) ? d.recent.filter((r) => r && typeof r.rx_ms === "number") : [] };
+    }
+    if (best) best.n = Object.keys(devs).length;
+    return best;
+  }
+  const loraFlags = (r) => (Array.isArray(r.flag_names) ? r.flag_names.map((f) => LORA_FLAG[f] || [String(f), ""]) : []);
+  const loraAgo = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 90 ? s + "초 전" : s < 5400 ? Math.round(s / 60) + "분 전" : Math.round(s / 3600) + "시간 전"; };
+  const loraL = (nm3, d) => (typeof nm3 === "number" ? num(nm3 * 1000, d) : "—"); /* Nm³ → L */
+  const loraV = (mv) => (typeof mv === "number" ? num(mv / 1000, 2) : "—");
+  function renderLora() {
+    const d = lora, conn = $("lo-conn");
+    if (!d) { conn.dataset.state = "offline"; conn.textContent = "보고 없음"; return; }
+    const L = d.last, age = Date.now() - L.rx_ms, stale = age > LORA_STALE_MS;
+    $("lo-name").textContent = d.name + (d.n > 1 ? " 외 " + (d.n - 1) + "대" : "");
+    conn.dataset.state = stale ? "stale" : "live";
+    conn.textContent = (stale ? "멈춤 · 마지막 " : "받는 중 · ") + fmtTime(L.rx_ms);
+    $("lo-total").textContent = loraL(L.total_nm3, 1);
+    $("lo-flow").textContent = loraL(L.flow_nm3h, 0);
+    $("lo-dp").textContent = num(L.dp_pa, 2);
+    $("lo-pg").textContent = num(L.pg_pa, 0);
+    $("lo-t").textContent = num(L.t_c, 1);
+    $("lo-batt").textContent = loraV(L.batt_mv);
+    $("lo-rssi").textContent = num(L.rssi, 0);
+    $("lo-snr").textContent = num(L.snr, 1);
+    $("lo-seq").textContent = typeof L.seq === "number" ? "#" + L.seq : "—";
+    /* 빠진 보고: 최근 보고들의 번호가 건너뛴 만큼 */
+    let miss = 0;
+    for (let i = 1; i < d.recent.length; i++) { const g = d.recent[i].seq - d.recent[i - 1].seq; if (g > 1 && g < 1000) miss += g - 1; }
+    $("lo-sub").textContent = loraAgo(age) + " · 최근 " + d.recent.length + "개 중 빠진 보고 " + miss + "개";
+    const ul = $("lo-flags"); ul.textContent = "";
+    const fl = loraFlags(L);
+    for (const [txt, tone] of fl.length ? fl : [["표시 없음", "ok"]]) { const li = document.createElement("li"); li.textContent = txt; if (tone) li.dataset.tone = tone; ul.append(li); }
+    const tb = $("lo-rows"); tb.textContent = "";
+    for (const r of d.recent.slice(-LORA_ROWS).reverse()) {
+      const tr = document.createElement("tr");
+      const cells = [[fmtTime(r.rx_ms), ""], [typeof r.seq === "number" ? String(r.seq) : "—", ""], [loraL(r.total_nm3, 1), "pv"], [loraL(r.flow_nm3h, 0), "pv"], [num(r.dp_pa, 2), "pv"], [num(r.pg_pa, 0), ""], [num(r.t_c, 1), ""], [loraV(r.batt_mv), ""], [num(r.rssi, 0), ""], [loraFlags(r).map((f) => f[0]).join(" · ") || "—", "st"]];
+      for (const [txt, cls] of cells) { const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td); }
+      tb.append(tr);
+    }
+  }
+  /* 보드 PC 쪽: MCP 서버가 준 보고를 그리고, 새 보고면 공유 저장소에 올림 (1분에 한 번꼴) */
+  function loraFromServer(src) {
+    const d = loraPick(src);
+    if (!d) return;
+    lora = d; renderLora();
+    if (!state.db || !state.canWrite || loraPubOff || d.last.rx_ms === loraPubRx) return;
+    loraPubRx = d.last.rx_ms;
+    state.db.doc(LORA_DOC).set({ pub: Date.now(), devices: { [d.eui]: { name: d.name, last: d.last, recent: d.recent.slice(-LORA_ROWS) } } })
+      .catch((e) => { const code = e && e.code; if (code === "invalid_argument" || code === "revoked" || code === "not_granted") loraPubOff = true; });
+  }
+  /* 다른 기기 쪽(그리고 서버가 아직 lora 칸을 안 주는 옛 판일 때): 공유 문서를 받아 그림 */
+  function subscribeLora() {
+    state.db.doc(LORA_DOC).onSnapshot((snap) => {
+      const d = snap.exists ? loraPick(snap.data()) : null;
+      if (d && (!lora || d.last.rx_ms > lora.last.rx_ms)) { lora = d; renderLora(); }
+    }, () => { /* 무시 */ });
+  }
+
   function renderAll() {
     const p = state.last;
     renderRail();
@@ -1329,61 +1432,65 @@
     if (!main || !(hrs > 0)) return null;
     return { id: String(tm.startT), t0: tm.startT, t1: tm.endT, meterL: meter, q: Math.round(main.m3 / hrs * 1e4) / 1e4, use: true, hsc, sdp, miss: (tm.missing || 0) + (tm.reboots || 0) };
   }
+  /* 유출계수는 고른 시험 한 점의 참 C 를 그대로 고정값으로 씀 (inv 식에 b = 0 으로 보냄).
+     고른 점은 점 목록과 같은 문서(live/cal 의 one)에 있어 다른 기기에도 같이 보임 */
+  const calOne = () => { const id = calDoc && calDoc.one; return calPts().find((x) => x.id === id) || null; };
   function calFit(k) {
-    const use = calPts().filter((x) => x.use !== false && calTrue(x, k) !== null);
-    if (use.length < 3) return { err: "쓰는 점이 " + use.length + "개 (3개부터 맞춤)" };
-    const res = use.map((x) => x[k].re), lo = Math.min(...res), hi = Math.max(...res);
-    if (hi / lo < 1.5) return { err: "유량 범위가 좁음 (큰 쪽이 작은 쪽의 1.5배는 돼야 함)" };
-    let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
-    for (const x of use) { const w = 1 / (calU(x) ** 2), X = 1 / x[k].re, Y = calTrue(x, k); sw += w; sx += w * X; sy += w * Y; sxx += w * X * X; sxy += w * X * Y; }
-    const den = sw * sxx - sx * sx;
-    if (!(den > 0)) return { err: "맞출 수 없음" };
-    const b = (sw * sxy - sx * sy) / den, a = (sy - b * sx) / sw;
-    const m = { model: "inv", a: Math.round(a * 1e5) / 1e5, b: Math.round(b * 100) / 100, re_min: Math.round(lo), n: use.length, re_hi: Math.round(hi) };
-    const c0 = cModel(m, lo);
-    if (!(m.a > 0.5 && m.a < 1.05 && c0 > 0.5 && c0 < 1.05)) return { err: "맞춘 값이 이상함 (C " + c0.toFixed(3) + " ~ " + m.a.toFixed(3) + "). 점을 확인할 것" };
-    return m;
+    const x = calOne();
+    if (!x) return { err: "아래 표에서 시험을 하나 고를 것" };
+    const c = calTrue(x, k);
+    if (c === null) return { err: "고른 시험에 이 센서 값이 없음" };
+    if (!(c > 0.5 && c < 1.05)) return { err: "값이 이상함 (C " + c.toFixed(3) + "). 시험을 확인할 것" };
+    return { model: "inv", a: Math.round(c * 1e5) / 1e5, b: 0, re_min: x[k].re };
   }
-  const calRms = (m, k) => { const v = calPts().filter((x) => x.use !== false).map((x) => calRes(m, x, k)).filter((e) => e !== null); return v.length ? Math.sqrt(v.reduce((s2, e) => s2 + e * e, 0) / v.length) : null; };
-  const calEq = (m) => (!m ? "고정 C" : m.model === "inv" ? "C = " + m.a.toFixed(4) + (m.b < 0 ? " − " : " + ") + Math.abs(m.b).toFixed(1) + " ÷ Re" : "C = " + m.a.toFixed(4) + " + " + m.b.toFixed(4) + " × log₁₀Re");
+  const calRms = (m, k) => { const v = calPts().map((x) => calRes(m, x, k)).filter((e) => e !== null); return v.length ? Math.sqrt(v.reduce((s2, e) => s2 + e * e, 0) / v.length) : null; };
+  const calEq = (m) => (!m ? "고정 C" : m.model === "inv" && m.b === 0 ? "C = " + m.a.toFixed(4) + " 고정" : m.model === "inv" ? "C = " + m.a.toFixed(4) + (m.b < 0 ? " − " : " + ") + Math.abs(m.b).toFixed(1) + " ÷ Re" : "C = " + m.a.toFixed(4) + " + " + m.b.toFixed(4) + " × log₁₀Re");
   const calSame = (x, y) => !!x && !!y && x.model === (y.model || "log") && Math.abs(x.a - y.a) < 2e-5 && Math.abs(x.b - y.b) < 0.02 && Math.abs((x.re_min || 0) - (y.re_min || 0)) < 1;
-  const pct = (e) => (e === null ? "—" : (e > 0 ? "+" : e < 0 ? "−" : "") + Math.abs(e).toFixed(2) + " %");
+  const pct = (e) => { if (e === null) return "—"; const r = Number(e.toFixed(2)); return (r > 0 ? "+" : r < 0 ? "−" : "") + Math.abs(r).toFixed(2) + " %"; };
   function calWrite(pts) {
     if (!state.db) return;
-    calDoc = { pts, pub: Date.now() }; renderCal();
+    calPut({ pts });
+  }
+  function calPut(part) {
+    if (!state.db) return;
+    calDoc = Object.assign({}, calDoc || {}, part, { pub: Date.now() }); renderCal();
     state.db.doc(CAL_DOC).set(calDoc).catch((e) => { calMsg = e && (e.code === "not_granted" || e.code === "invalid_argument") ? "이 계정은 교정 점을 고칠 권한이 없음" : "교정 점을 못 올림"; calWarn = true; renderCal(); });
   }
   function calAddFromTimer() {
     const x = calPoint();
     if (!x) return;
     const pts = calPts().filter((y) => y.id !== x.id); pts.push(x);
-    calMsg = "교정 점으로 넣음. 아래 교정 표에서 새 식을 확인하고 적용하면 됨."; calWarn = false;
-    calWrite(pts); renderTimer();
+    const first = !calOne();
+    calMsg = first ? "교정 점으로 넣고 이 시험을 고름. 아래 교정 표에서 새 식을 확인하고 적용하면 됨." : "교정 점으로 넣음. 이 시험으로 정하려면 아래 교정 표에서 고르고 적용하면 됨."; calWarn = false;
+    calPut(first ? { pts, one: x.id } : { pts }); renderTimer();
   }
   function renderCal() {
     const now = state.cal && state.cal.C_re ? state.cal.C_re : null;
     const el = $("cal-now"); el.textContent = "지금 식  ";
     for (const [k, nm] of [["hsc", "HSC"], ["sdp", "SDP810"]]) {
       const m = now && now[k], b = document.createElement("b");
-      b.textContent = nm + " " + calEq(m) + (m && m.re_min ? " (Re " + Math.round(m.re_min).toLocaleString("en-US") + " 아래는 끝 값)" : "");
+      b.textContent = nm + " " + calEq(m) + (m && m.re_min ? " (Re " + Math.round(m.re_min).toLocaleString("en-US") + (m.b === 0 ? "에서 맞춤)" : " 아래는 끝 값)") : "");
       el.append(b, k === "hsc" ? "  ·  " : "");
     }
     if (state.cal && state.cal.at) el.append("  ·  " + String(state.cal.at).replace("T", " ") + " 적용");
+    const one = calOne();
     const fits = { hsc: calFit("hsc"), sdp: calFit("sdp") };
     const tb = $("cal-rows"); tb.textContent = "";
     const pts = calPts().slice().sort((x, y) => (x.q || 0) - (y.q || 0));
-    if (!pts.length) { const tr = document.createElement("tr"), td = document.createElement("td"); td.className = "empty"; td.colSpan = 10; td.textContent = calDoc ? "아직 교정 점이 없음" : state.db ? "교정 점을 불러오는 중" : "이 화면에서는 교정 점을 못 읽음"; tr.append(td); tb.append(tr); }
+    if (!pts.length) { const tr = document.createElement("tr"), td = document.createElement("td"); td.className = "empty"; td.colSpan = 11; td.textContent = calDoc ? "아직 교정 점이 없음" : state.db ? "교정 점을 불러오는 중" : "이 화면에서는 교정 점을 못 읽음"; tr.append(td); tb.append(tr); }
     for (const x of pts) {
       const tr = document.createElement("tr"), u = calU(x) * 100;
-      if (x.use === false) tr.className = "off";
+      if (one) tr.className = one.id === x.id ? "pick" : "off";
       const cell = (txt, cls, title) => { const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; if (title) td.title = title; tr.append(td); return td; };
       const c0 = document.createElement("td"), cb = document.createElement("input");
-      cb.type = "checkbox"; cb.checked = x.use !== false; cb.disabled = !state.db; cb.setAttribute("aria-label", "이 점을 식 맞추는 데 쓰기");
-      cb.addEventListener("change", () => calWrite(calPts().map((y) => (y.id === x.id ? Object.assign({}, y, { use: cb.checked }) : y))));
+      cb.type = "radio"; cb.name = "cal-one"; cb.checked = !!one && one.id === x.id; cb.disabled = !state.db; cb.setAttribute("aria-label", "이 시험의 값으로 C 를 정함");
+      cb.addEventListener("change", () => { if (cb.checked) calPut({ one: x.id }); });
       c0.append(cb); tr.append(c0);
       const d0 = x.t0 ? new Date(x.t0) : null;
       cell(x.label || (d0 ? (d0.getMonth() + 1) + "/" + d0.getDate() + " " + z2(d0.getHours()) + ":" + z2(d0.getMinutes()) + (x.t1 ? "–" + fmtClock(x.t1).slice(0, 5) : "") : "—") + (x.miss ? " · 빠진 줄 있음" : ""), "", x.note || "");
       cell(typeof x.q === "number" ? x.q.toFixed(2) : "—", "pv");
+      const re = (x.hsc && x.hsc.re) || (x.sdp && x.sdp.re) || null;
+      cell(re ? Math.round(re).toLocaleString("en-US") : "—", "", x.hsc && x.sdp ? "HSC " + x.hsc.re + " · SDP810 " + x.sdp.re : "");
       cell(String(x.meterL));
       cell("±" + u.toFixed(1) + " %");
       for (const k of ["hsc", "sdp"]) {
@@ -1401,7 +1508,7 @@
     if (pts.length) {
       const tr = document.createElement("tr");
       const cell = (txt, span) => { const td = document.createElement("td"); td.textContent = txt; if (span) td.colSpan = span; tr.append(td); };
-      cell("쓰는 점의 오차 크기 (제곱평균)", 5);
+      cell("모든 점의 오차 크기 (제곱평균)", 6);
       for (const k of ["hsc", "sdp"]) { const r0 = calRms(now && now[k], k), r1 = fits[k].err ? null : calRms(fits[k], k); cell(r0 === null ? "—" : r0.toFixed(2) + " %"); cell(r1 === null ? "—" : r1.toFixed(2) + " %"); }
       cell(""); ft.append(tr);
     }
@@ -1409,7 +1516,7 @@
     let any = false, changed = false;
     for (const [k, nm] of [["hsc", "HSC"], ["sdp", "SDP810"]]) {
       const f = fits[k], b = document.createElement("b");
-      b.textContent = nm + " " + (f.err ? f.err : calEq(f) + " (" + f.n + "점, Re " + f.re_min.toLocaleString("en-US") + "~" + f.re_hi.toLocaleString("en-US") + ")");
+      b.textContent = nm + " " + (f.err ? f.err : calEq(f) + " (Re " + Math.round(f.re_min).toLocaleString("en-US") + " 시험)");
       b.style.fontWeight = f.err ? "400" : "600";
       nw.append(b, k === "hsc" ? "  ·  " : "");
       if (!f.err) { any = true; if (!calSame(f, now && now[k])) changed = true; }
@@ -1436,7 +1543,7 @@
       for (const k of ["hsc", "sdp"]) {
         const f = fits && fits[k];
         if (!f || f.model !== "inv" || typeof f.a !== "number" || typeof f.b !== "number" || !(f.re_min > 0)) continue;
-        const r = await state.mcp.callTool(SERVER, CAL_TOOL, { sensor: k, model: f.model, a: f.a, b: f.b, re_min: f.re_min, re_max: 0, note: "교정 표 " + (f.n || "?") + "점" });
+        const r = await state.mcp.callTool(SERVER, CAL_TOOL, { sensor: k, model: f.model, a: f.a, b: f.b, re_min: f.re_min, re_max: 0, note: "교정 표 한 점 고정" });
         if (r && r.payload && r.payload.C_re) last = r.payload;
       }
       if (last) calSetNow(last);
@@ -1620,6 +1727,7 @@
     if ("totals" in h) state.totals = h.totals;
     state.logger = h.logger || null;
     if (h.cal) calSetNow(h.cal);
+    if (h.lora) loraFromServer(h.lora);
     if (latest) {
       state.last = Object.assign({}, latest, { raw: typeof h.raw === "string" ? h.raw : "" });
       applyTiming(state.last);
@@ -1706,6 +1814,8 @@
 
     setInterval(renderTimer, 250);
     renderTimer();
+    setInterval(renderLora, 5000); /* '몇 초 전' · 멈춤 표시 갱신 */
+    renderLora();
     if (window.ResizeObserver) new ResizeObserver(() => redraw()).observe($("chart"));
     else window.addEventListener("resize", redraw);
     const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
@@ -1729,7 +1839,7 @@
     /* 공유 저장소는 누구나 구독함. 보드를 직접 읽는 건 페이지 주인만 시도함(다른 사람에게 허용 창이 뜨지 않게). */
     const [db, user] = await Promise.all([claude.use("db"), claude.use("user")]);
     state.db = db;
-    if (db) { subscribeShared(); subscribeTimer(); subscribeCal(); } else renderCal();
+    if (db) { subscribeShared(); subscribeTimer(); subscribeCal(); subscribeLora(); } else renderCal();
     let owner = true;
     if (user) { try { owner = await user.isOwner(); } catch (e) { owner = true; } }
     if (!owner) { enterViewer(); return; }
@@ -1745,3 +1855,4 @@
   boot();
 })();
 </script>
+

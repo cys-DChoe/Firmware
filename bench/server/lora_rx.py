@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""LoRa 보고 수신기 — 게이트웨이(ChirpStack)의 HTTP 연동이 보내는 보고를 받아 파일로 남김.
+
+길: 계량기(PCB3_2 …) → LoRa → 게이트웨이 ChirpStack → HTTP POST → 이 프로그램 → logs/lora/latest.json
+     → 실시간 페이지 서버(claude-page/breadboard_server.py 의 get_history 가 lora 칸으로 넘김) → 페이지.
+
+ChirpStack 쪽 설정: Applications → gasmeter → Integrations → HTTP
+    Payload encoding = JSON, Event endpoint URL = http://<이 PC 주소>:8091/
+
+남기는 것 (기록 폴더 = BENCH_LOG_DIR, 기본은 이 파일 옆 logs):
+    lora/latest.json      기기별 마지막 보고 + 최근 보고(최대 RECENT_MAX 개). 보고가 올 때마다 통째로 다시 씀
+    lora/YYYY-MM-DD.csv   1분 보고(포트 1)를 하루 한 파일에 한 줄씩
+
+환경변수: LORA_RX_PORT(8091) · LORA_RX_BIND(0.0.0.0) · BENCH_LOG_DIR
+보고 풀기는 저장소 tools/report_decode.py 를 그대로 씀(deploy_mac.sh 가 이 파일 옆으로 복사).
+외부 패키지 없이 파이썬 기본 모듈만 씀.
+"""
+import base64
+import csv
+import ipaddress
+import json
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+sys.path.insert(1, os.path.join(_HERE, "..", "..", "tools"))  # 저장소에서 바로 돌릴 때
+import report_decode  # noqa: E402
+
+PORT = int(os.environ.get("LORA_RX_PORT", "8091"))
+BIND = os.environ.get("LORA_RX_BIND", "0.0.0.0")
+LOG_DIR = os.path.join(os.environ.get("BENCH_LOG_DIR", os.path.join(_HERE, "logs")), "lora")
+LATEST = os.path.join(LOG_DIR, "latest.json")
+RECENT_MAX = 240          # 기기마다 쌓아 두는 최근 보고 수 (1분 보고면 4시간)
+BODY_MAX = 64 * 1024      # 이보다 큰 요청은 버림
+CSV_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c",
+            "patm_pa", "batt_mv", "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "hex"]
+
+_lock = threading.Lock()
+_devices = {}  # dev_eui → {name, last, recent[], counts, cal, joined_ms, rx_total}
+
+
+def _load():
+    """다시 켰을 때 앞서 받은 최근 보고를 이어 감."""
+    try:
+        with open(LATEST, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d.get("devices"), dict):
+            _devices.update(d["devices"])
+    except (OSError, ValueError):
+        pass
+
+
+def _save(now_ms):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    tmp = LATEST + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"updated_ms": now_ms, "devices": _devices}, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, LATEST)
+
+
+def _csv(row, eui, name):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    path = os.path.join(LOG_DIR, time.strftime("%Y-%m-%d", time.localtime(row["rx_ms"] / 1000)) + ".csv")
+    new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(CSV_HEAD)
+        t = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(row["rx_ms"] / 1000)) + ".%03d" % (row["rx_ms"] % 1000)
+        w.writerow([t, eui, name, row.get("fcnt"), row.get("seq"), row.get("unix_s"), row.get("total_nm3"), row.get("flow_nm3h"),
+                    row.get("pg_pa"), row.get("dp_pa"), row.get("t_c"), row.get("patm_pa"), row.get("batt_mv"), row.get("flags"),
+                    " ".join(row.get("flag_names") or []), row.get("sdp810_pa"), row.get("ds18b20_c"), row.get("dr"),
+                    row.get("rssi"), row.get("snr"), row.get("hex")])
+
+
+def _pick(d, *names):
+    for n in names:
+        if isinstance(d, dict) and n in d:
+            return d[n]
+    return None
+
+
+def _eui_ok(s):
+    return isinstance(s, str) and len(s) == 16 and all(c in "0123456789abcdefABCDEF" for c in s)
+
+
+def handle_event(event, body, now_ms=None):
+    """ChirpStack 이벤트 하나 처리. 받아들였으면 짧은 설명 글, 무시했으면 None.
+    형식이 이상하면 ValueError."""
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    info = _pick(body, "deviceInfo", "device_info") or {}
+    eui = _pick(info, "devEui", "dev_eui")
+    if not _eui_ok(eui):
+        raise ValueError("devEui 가 없음")
+    eui = eui.lower()
+    name = str(_pick(info, "deviceName", "device_name") or eui)[:64]
+    with _lock:
+        dev = _devices.setdefault(eui, {"name": name, "last": None, "recent": [], "counts": None, "cal": None, "joined_ms": None, "rx_total": 0})
+        dev["name"] = name
+        if event == "join":
+            dev["joined_ms"] = now_ms
+            _save(now_ms)
+            return f"{name} 가입"
+        if event != "up":
+            return None
+        port = _pick(body, "fPort", "f_port")
+        data = _pick(body, "data")
+        if not isinstance(port, int) or not isinstance(data, str):
+            raise ValueError("fPort · data 가 없음")
+        raw = base64.b64decode(data, validate=True)
+        rx = [r for r in (_pick(body, "rxInfo", "rx_info") or []) if isinstance(r, dict)]
+        best = max(rx, key=lambda r: r.get("rssi", -999)) if rx else {}
+        row = {"rx_ms": now_ms, "fcnt": _pick(body, "fCnt", "f_cnt"), "port": port, "dr": _pick(body, "dr"),
+               "rssi": best.get("rssi"), "snr": best.get("snr"), "hex": raw.hex()}
+        last = dev.get("last") or {}
+        if port == 1 and row["fcnt"] is not None and row["fcnt"] == last.get("fcnt") and row["hex"] == last.get("hex"):
+            return None  # ChirpStack 이 같은 보고를 다시 보낸 것 (앞서 응답이 늦었거나 실패했을 때)
+        if port == 1:
+            row.update(report_decode.decode(raw))
+            dev["last"] = row
+            dev["recent"].append(row)
+            del dev["recent"][:-RECENT_MAX]
+            _csv(row, eui, name)
+            what = f"{name} 보고 #{row['seq']}"
+        elif port == 3:
+            dev["counts"] = dict(report_decode.decode_counts(raw), rx_ms=now_ms)
+            what = f"{name} 횟수 보고"
+        elif port == 4:
+            dev["cal"] = dict(report_decode.decode_cal(raw), rx_ms=now_ms)
+            what = f"{name} 교정값 보고"
+        else:
+            what = f"{name} 포트 {port} (안 풂)"
+        dev["rx_total"] = int(dev.get("rx_total") or 0) + 1
+        _save(now_ms)
+        return what
+
+
+def _lan(addr):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "lora_rx/1"
+
+    def _reply(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # 살아 있는지 보기용
+        if not _lan(self.client_address[0]):
+            return self._reply(403, {"error": "lan only"})
+        with _lock:
+            devs = {e: {"name": d.get("name"), "last_rx_ms": (d.get("last") or {}).get("rx_ms"), "rx_total": d.get("rx_total")} for e, d in _devices.items()}
+        self._reply(200, {"ok": True, "devices": devs})
+
+    def do_POST(self):
+        if not _lan(self.client_address[0]):
+            return self._reply(403, {"error": "lan only"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n <= 0 or n > BODY_MAX:
+            return self._reply(413, {"error": "bad length"})
+        raw = self.rfile.read(n)
+        event = (parse_qs(urlparse(self.path).query).get("event") or [""])[0]
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("JSON 객체가 아님")
+            what = handle_event(event, body)
+        except Exception as e:  # 형식이 이상한 요청 하나 때문에 죽지 않게
+            print(time.strftime("%H:%M:%S"), "버림:", event, type(e).__name__, e, flush=True)
+            return self._reply(400, {"error": str(e)})
+        if what:
+            print(time.strftime("%H:%M:%S"), what, flush=True)
+        self._reply(200, {"ok": True})
+
+    def log_message(self, *a):  # 기본 접속 기록은 끔 (위에서 한 줄씩 찍음)
+        pass
+
+
+def main():
+    _load()
+    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    print(f"LoRa 보고 수신 대기 {BIND}:{PORT} → {LOG_DIR}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

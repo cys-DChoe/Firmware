@@ -10,10 +10,12 @@ DST="$HOME/bench/server"
 mkdir -p "$DST"
 rsync -a --exclude .venv --exclude logs --exclude __pycache__ --exclude .pytest_cache --exclude venturi_cal.json "$SRC/" "$DST/"
 [ -f "$DST/venturi_cal.json" ] || cp "$SRC/venturi_cal.json" "$DST/venturi_cal.json"
+cp "$SRC/../../tools/report_decode.py" "$DST/report_decode.py"   # LoRa 보고 수신기(lora_rx.py)가 보고를 풀 때 씀
 chmod 600 "$DST/credentials.txt" 2>/dev/null || true
 if [ ! -x "$DST/.venv/bin/python" ]; then
   /usr/local/bin/python3 -m venv "$DST/.venv"
   "$DST/.venv/bin/pip" install -q -r "$DST/requirements.txt"
 fi
 launchctl kickstart -k "gui/$(id -u)/com.samton.bench.collector" 2>/dev/null && echo "수집기 다시 켬" || echo "launchd 작업(com.samton.bench.collector)이 아직 없음"
+launchctl kickstart -k "gui/$(id -u)/com.samton.bench.lora" 2>/dev/null && echo "LoRa 수신기 다시 켬" || echo "launchd 작업(com.samton.bench.lora)이 아직 없음"
 echo "배포: $DST"

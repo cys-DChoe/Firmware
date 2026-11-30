@@ -35,6 +35,12 @@
 > - 상태 `launchctl print gui/$(id -u)/com.samton.bench.collector`, 멈춤 `launchctl bootout gui/$(id -u)/com.samton.bench.collector`, 다시 등록 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.samton.bench.collector.plist` (브로커도 같은 식).
 >
 > 실시간 페이지(아티팩트 https://claude.ai/artifact/YN7VeeQhmvBifBkXv9NecE): 페이지는 이 맥의 로컬 MCP 서버 `nucleo-h563zi-breadboard`(`claude-page/breadboard_server.py`)에서 값을 받음. 11/23 Claude Code 사용자 범위로 등록 — 파이썬 `~/bench/mcp/.venv`(mcp 1.x, `claude-page/requirements.txt`), 환경변수 BENCH_PORT=/dev/cu.usbmodem21503 · BENCH_LOG_DIR=~/bench/server/logs · BENCH_MQTT_CRED=~/bench/server/credentials.txt · BENCH_VENTURI_DIR=~/bench/server. 확인 `claude mcp get nucleo-h563zi-breadboard`. mcp 2.x 는 FastMCP 이름이 바뀌어 안 뜸.
+>
+> LoRa 계량기 보고를 실시간 페이지에 보이기(11/30): 계량기(PCB3_2 …) → 게이트웨이 ChirpStack → **HTTP 연동** → 이 맥의 수신기 `server/lora_rx.py`(포트 8091, launchd `com.samton.bench.lora`, 실행본 `~/bench/server`) → `~/bench/server/logs/lora/latest.json` · 날짜별 CSV → 페이지 서버 `get_history` 의 `lora` 칸 → 페이지의 "LoRa 계량기" 칸(다른 기기는 공유 문서 `live/lora`).
+> - ChirpStack 쪽: Applications → gasmeter → Integrations → HTTP, Payload encoding JSON, Event endpoint URL `http://<맥 주소>:8091/`. 맥 주소가 바뀌면 여기도 고쳐야 함.
+> - 보고 풀기는 `tools/report_decode.py` 를 그대로 씀(`deploy_mac.sh` 가 실행본 옆으로 복사). 살아 있는지 보기 `curl http://127.0.0.1:8091/`.
+> - 페이지 고치기: `claude-page/web/breadboard.tpl.html` → `~/bench/pagebuild-venv/bin/python claude-page/web/build_page.py`(fonttools · brotli, 글꼴 원본은 `web/fonts/` 에 받아 둠 · git 에는 안 올림). 템플릿은 11/30 에 올라가 있던 아티팩트 판(11/23 윈도우에서 고친 한 점 고정 교정 표)으로 맞춰 놓았음.
+> - 페이지 서버 코드를 고치면 Claude 데스크톱 앱을 완전히 껐다 켜야 새 코드가 돎.
 
 ---
 

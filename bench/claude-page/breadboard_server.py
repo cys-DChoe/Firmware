@@ -506,6 +506,39 @@ def _logger_state(totals) -> dict:
     return {"ok": False, "why": why, "text": text}
 
 
+LORA_LATEST = os.path.join(LOG_DIR, "lora", "latest.json")  # LoRa 보고 수신기(server/lora_rx.py)가 씀
+LORA_RECENT = 30  # 페이지로 넘기는 최근 보고 수 (get_history 는 1초마다 불려서 작게)
+LORA_KEYS = ("rx_ms", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c", "patm_pa", "batt_mv",
+             "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr")
+_lora_cache = {"mtime": None, "data": None}
+
+
+def _lora():
+    """LoRa 로 온 계량기 보고(게이트웨이 ChirpStack → lora_rx.py → lora/latest.json).
+    기기별 {name, last, recent(최근 LORA_RECENT 개, 오래된 것부터), counts, cal, joined_ms, rx_total}.
+    수신기가 없거나 아직 받은 게 없으면 None. 파일이 안 바뀌었으면 앞서 읽은 것을 그대로 줌."""
+    try:
+        m = os.path.getmtime(LORA_LATEST)
+    except OSError:
+        return None
+    if m != _lora_cache["mtime"]:
+        try:
+            with open(LORA_LATEST, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return _lora_cache["data"]
+        slim = lambda r: {k: r.get(k) for k in LORA_KEYS} if isinstance(r, dict) else None
+        devs = {}
+        for eui, v in (d.get("devices") or {}).items():
+            if not isinstance(v, dict):
+                continue
+            devs[eui] = {"name": v.get("name"), "last": slim(v.get("last")),
+                         "recent": [slim(r) for r in (v.get("recent") or [])[-LORA_RECENT:]],
+                         "counts": v.get("counts"), "cal": v.get("cal"), "joined_ms": v.get("joined_ms"), "rx_total": v.get("rx_total")}
+        _lora_cache.update(mtime=m, data={"updated_ms": d.get("updated_ms"), "devices": devs})
+    return _lora_cache["data"]
+
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def get_history(after_id: int = 0, limit: int = 300) -> dict:
     """측정 기록: after_id 보다 뒤에 쌓인 줄들을 오래된 것부터 돌려줌 (최대 limit 개, 최근 것 우선).
@@ -513,7 +546,8 @@ def get_history(after_id: int = 0, limit: int = 300) -> dict:
     latest_id 가 넘긴 after_id 보다 작으면 서버가 새로 켜진 것이라 처음부터 다시 줌.
     각 줄은 {id, seq, t(받은 시각 ms), period_ms, read_us, hsc, abp2, sdp, bme, ds, flow}.
     bme = BME280 {ok, state, pa(대기압), c(주변 온도), rh(습도 %)}, ds = DS18B20 {ok, state, c(가스 온도)}.
-    flow.p_atm · flow.t 는 유량 계산에 실제로 쓴 대기압 · 가스 온도와 출처."""
+    flow.p_atm · flow.t 는 유량 계산에 실제로 쓴 대기압 · 가스 온도와 출처.
+    lora = LoRa 로 온 계량기(PCB3_2 …) 1분 보고: {updated_ms, devices{devEui: {name, last, recent[], counts, cal}}}."""
     reader.touch()
     limit = max(1, min(int(limit), HIST_MAX))
     with reader.lock:
@@ -534,6 +568,7 @@ def get_history(after_id: int = 0, limit: int = 300) -> dict:
             "totals": totals,
             "logger": _logger_state(totals),
             "cal": venturi.cal_summary(_venturi_cfg()) if venturi else None,  # 지금 쓰는 유출계수 식
+            "lora": _lora(),  # LoRa 로 온 계량기 보고 (없으면 None)
             "raw": latest["raw"] if latest else None,
             "samples": [{k: v for k, v in r.items() if k != "raw"} for r in rows],
         }
