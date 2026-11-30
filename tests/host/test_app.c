@@ -549,6 +549,7 @@ int main(int argc, char **argv)
     run_for(320);
     ok("10분 뒤 리셋부터 다시 → 설정 · 가입 시작", A.lora_ready && F.resets > r0 && R.joining);
 
+
     printf("쉴 때(10초 간격) 조리가 시작되면 첫 간격은 반만 셈 (사다리꼴)\n");
     idle_gas();
     run_for(3 * 60);
@@ -1220,6 +1221,33 @@ int main(int argc, char **argv)
         ok("첫 1분 보고 전엔 안 보냄", A.cnt_reports == nn);
         run_ack(2 * 60);
         ok("첫 1분 보고 뒤 보냄 · 보고 번호 칸 0 (65535 아님)", A.cnt_reports == nn + 1u && A.cnt_sent.seq == 0u);
+    }
+
+    printf("MCU 만 다시 켜짐 · 모듈은 앞 가입을 계속하는 중 (11/30 PCB3_2)\n");
+    {
+        boot();                                     /* MCU 만 다시 켜짐 — 가짜 모듈은 그대로 */
+        F.join_busy = true;
+        const int rs0 = F.resets;
+        const uint32_t jb0 = A.joins;
+        ok("켤 때 첫 시작은 모듈도 리셋 → 바쁨 없이 바로 가입 시작",
+           app_lora_start(&A) == RAK_OK && F.resets == rs0 + 1 && A.lora_ready && R.joining && A.joins == jb0 + 1);
+        push(&F, "+EVT:JOINED\r\n");
+        run_ack(20);
+
+        printf("가입 명령에 바쁨(AT_BUSY_ERROR) → 10분 말고 1분 뒤 다시\n");
+        F.join_busy = true;
+        A.lora_ready = false;
+        rak_give_up(&R);
+        R.joined = false;                           /* 가입 전 상태로 */
+        const int rs1 = F.resets;
+        const uint32_t jb1 = A.joins;
+        ok("두 번째 시작은 모듈 리셋 안 함 · 바쁨이면 그대로 알림",
+           app_lora_start(&A) == RAK_E_BUSY && F.resets == rs1 && A.lora_ready && !R.joining);
+        F.join_busy = false;
+        run_ack(30);
+        ok("30 s 뒤엔 아직 안 함", !R.joining && A.joins == jb1 + 1);
+        run_ack(40);
+        ok("1분 지나면 다시 가입", R.joining && A.joins == jb1 + 2);
     }
 
     printf("\n%d / %d 통과\n", checks - fails, checks);

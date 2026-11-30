@@ -70,6 +70,7 @@
 #define APP_RESEND_WINDOW    60u     /* 최근 60분 기록까지 다시 보냄 */
 #define APP_RESEND_GAP_S     20u
 #define APP_JOIN_RETRY_S     600u
+#define APP_JOIN_BUSY_RETRY_S 60u     /* AT+JOIN 이 AT_BUSY_ERROR(모듈이 앞 가입 · 송신 중) 이면 10분 말고 1분 뒤 다시 */
 #define APP_ZERO_SAMPLES     16u     /* 영점 = 최근 16번 읽은 차압 평균 */
 #define APP_LORA_BAUD        9600u   /* 잠 중에도 받는 속도 (설계서 결정 ⑦) */
 #define APP_LORA_BAUD_OLD    115200u /* 모듈 공장값 */

@@ -22,6 +22,7 @@ typedef struct {
     bool baud_after_reset;     /* true: AT+BAUD 는 저장만, 리셋 뒤 바뀜 */
     int baud_switches;
     int busy_left;
+    bool join_busy;            /* 앞 가입을 계속하는 중: AT+JOIN 에 AT_BUSY_ERROR (리셋하면 풀림) */
     const char *inject;        /* 다음 답의 값 줄과 OK 사이에 끼울 줄 */
     char log[64][RAK_LINE_MAX];   /* 받은 명령 */
     int nlog;

@@ -452,7 +452,7 @@ static rak_err_t join(app_t *a, uint32_t now)
     const rak_err_t e = rak_join_start(a->rak);
     a->joins++;
     a->join_start_s = now;
-    a->next_join_s = now + APP_JOIN_RETRY_S;
+    a->next_join_s = now + (e == RAK_E_BUSY ? APP_JOIN_BUSY_RETRY_S : APP_JOIN_RETRY_S);
     if (no_answer(e)) {
         a->lora_misses++;
     }
@@ -471,6 +471,7 @@ static rak_err_t lora_start_failed(app_t *a, rak_err_t e, const char *msg)
 
 rak_err_t app_lora_start(app_t *a)
 {
+    const bool first = !a->lora_started;
     a->lora_started = true;
     a->lora_ready = false;
     a->tx_live = false;
@@ -485,6 +486,11 @@ rak_err_t app_lora_start(app_t *a)
         a->next_lora_try_s = a->hw.now_s(a->hw.ctx) + APP_JOIN_RETRY_S;
         say(a, "LoRa: 셀이 낮아 시작 안 함");
         return RAK_E_BUSY;
+    }
+    if (first) {
+        /* MCU 만 다시 켜지면(워치독 · 리셋 핀 · 굽기) 모듈은 앞에서 시킨 가입을 계속하는 중이라
+         * AT+JOIN 이 AT_BUSY_ERROR → 10분 동안 보고가 빔 (11/30 PCB3_2 실측). 켤 때 모듈도 리셋해 처음부터 같이 시작 */
+        (void)rak_hw_reset(a->rak);
     }
     bool set = false;
     rak_err_t e = rak_ensure_baud(a->rak, APP_LORA_BAUD, APP_LORA_BAUD_OLD, &set);

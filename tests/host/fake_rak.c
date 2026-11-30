@@ -113,7 +113,7 @@ static void handle(fake_t *f, const char *cmd)
             status(f, "OK");
         }
     } else if (strncmp(cmd, "AT+JOIN=", 8) == 0) {
-        status(f, "OK");
+        status(f, f->join_busy ? "AT_BUSY_ERROR" : "OK");
     } else if (strncmp(cmd, "AT+BAUD=", 8) == 0) {
         status(f, "OK");
         f->saved_baud = (uint32_t)strtoul(cmd + 8, NULL, 10);
@@ -180,6 +180,7 @@ void fk_rst(void *ctx, bool level)
         f->rst_low_ms = f->clock - f->rst_low_ms;
         f->resets++;
         f->asleep = false;
+        f->join_busy = false;
         f->mod_baud = f->saved_baud;
         if (f->mod_baud == f->mcu_baud) {
             banner(f);
