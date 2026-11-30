@@ -678,6 +678,19 @@ static void do_minute(app_t *a, uint32_t now)
     }
     uint8_t bytes[REPORT_LEN];
     report_encode(&r, bytes);
+    if (a->lte_link_set && (a->live_paths & APP_PATH_LTE) != 0u && a->lte != NULL) {
+        /* 1분 보고도 LTE 로 (11/30): 같은 바이트를 보고 연결에 실음 — LoRa 첫 송신과 같아 서버가 한 줄로 합침.
+         * LTE 쪽은 받았다는 표시가 없어 링 '보냄' 표시 · 다시 보내기는 LoRa 기준 그대로 */
+        char line[16 + 3 + 2 * REPORT_LEN + 1];
+        hex(a->settings.dev_eui, 8, line);
+        line[16] = ',';
+        line[17] = (char)('0' + APP_LORA_PORT);
+        line[18] = ',';
+        hex(bytes, REPORT_LEN, line + 19);
+        if (lte_link_put(a->lte, line, 19u + 2u * REPORT_LEN)) {
+            a->minute_lte_sent++;
+        }
+    }
 
     flash_on(a, true);
     uint32_t seq;

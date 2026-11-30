@@ -70,7 +70,8 @@
 #define APP_LIVE_LEN         21u
 #define APP_LIVE_MIN_S       5u      /* 이보다 짧게는 안 보냄 — 한 번 보내면 수신 창 2개(1 s · 2 s) 동안 모듈이 묶임 */
 #define APP_LIVE_MAX_S       3600u
-/* 빠른 보고를 LTE 로도 (11/30, 벤치 빌드 옵션 LTE_POST_HOST · LTE_POST_PATH — app_set_lte_link):
+/* 빠른 보고 · 1분 보고를 LTE 로도 (11/30, 벤치 빌드 옵션 LTE_POST_HOST · LTE_POST_PATH — app_set_lte_link):
+ * 1분 보고는 본문 한 줄 "<DevEUI>,1,<보고 16진>" — LoRa 첫 송신과 같은 바이트. 링 · 다시 보내기는 LoRa 기준 그대로.
  * LoRa 와 LTE 두 길을 맞대 보려고 같은 보고(같은 바이트)를 두 길로 보냄. LTE 쪽은 모듈을 켜 둔 채 TLS 소켓으로
  * HTTP POST, 본문 한 줄 "<DevEUI 16진>,5,<보고 16진>" (lte.h 보고 보내기). 서버가 같은 바이트를 한 줄로 합쳐 도착 시각을 견줌.
  * 연결을 못 열면 APP_LTE_LINK_RETRY_S 뒤에 다시 켬. 셀이 낮으면(3.65 V 아래) 안 켬. 켜 두는 동안 LTE 시험(명령 02)은 안 받음.
@@ -204,6 +205,7 @@ typedef struct {
     uint32_t lte_link_next_s;   /* 이때부터 연결을 (다시) 켬 — up_s 기준 */
     uint32_t lte_link_starts;   /* 연결을 켠 횟수 */
     uint32_t live_lte_sent;     /* LTE 쪽에 넘긴 빠른 보고 수 */
+    uint32_t minute_lte_sent;   /* LTE 쪽에 넘긴 1분 보고 수 (11/30) */
     report_counts_t cnt_sent;   /* 마지막으로 보내진 횟수 */
     report_counts_t cnt_sending;
     bool cnt_sent_valid;        /* 켠 뒤 한 번이라도 보냄 */

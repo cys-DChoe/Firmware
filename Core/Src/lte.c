@@ -384,6 +384,24 @@ static int link_send(lte_t *l)
     return 0;
 }
 
+/* 데이터 연결이 열렸음: IP 를 읽고 다음 단계로 (보고 연결이면 TLS, 아니면 ping) */
+static void act_done(lte_t *l, const char *qiact, uint32_t now)
+{
+    const char *q1 = strchr(qiact, '"');   /* 1,1,1,"10.1.2.3" */
+    const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+    if (q1 != NULL && q2 != NULL && (size_t)(q2 - q1 - 1) < sizeof(l->res.ip)) {
+        memcpy(l->res.ip, q1 + 1, (size_t)(q2 - q1 - 1));
+        l->res.ip[q2 - q1 - 1] = '\0';
+    }
+    if (l->link_on) {
+        go(l, LTE_S_TLS_CFG, now);              /* 보고 연결: ping 대신 TLS 를 엶 */
+        return;
+    }
+    l->res.ping_sent = 0;
+    send_only(l, "AT+QPING=1,\"" LTE_PING_HOST "\",4,4");
+    go(l, LTE_S_PING_WAIT, now);
+}
+
 bool lte_step(lte_t *l, uint32_t now)
 {
     l->t_now = now;
@@ -529,6 +547,13 @@ bool lte_step(lte_t *l, uint32_t now)
         break;
 
     case LTE_S_APN:
+        /* 이미 열려 있으면(MCU 만 다시 켜져 모듈은 켜진 채) 그대로 씀 — 열린 연결에 AT+QIACT=1 을 보내면 ERROR (11/30 17:37 실물) */
+        l->act_reused = false;
+        if (lte_cmd(l, "AT+QIACT?", "+QIACT:", v, sizeof(v), LTE_CMD_MS) == 0 && strncmp(v, "1,1,", 4) == 0) {
+            l->act_reused = true;
+            act_done(l, v, now);
+            break;
+        }
         /* 1번 설정을 그대로 엶 — 망 붙기 때 생긴 기본 연결을 씀 (APN 을 다시 쓰지 않음, lte.h 11/30) */
         send_only(l, "AT+QIACT=1");
         go(l, LTE_S_ACT_WAIT, now);
@@ -537,21 +562,10 @@ bool lte_step(lte_t *l, uint32_t now)
     case LTE_S_ACT_WAIT:
         while (l->state == LTE_S_ACT_WAIT && read_line(l)) {
             if (strcmp(l->line, "OK") == 0) {
-                if (lte_cmd(l, "AT+QIACT?", "+QIACT:", v, sizeof(v), LTE_CMD_MS) == 0) {
-                    const char *q1 = strchr(v, '"');   /* 1,1,1,"10.1.2.3" */
-                    const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
-                    if (q1 != NULL && q2 != NULL && (size_t)(q2 - q1 - 1) < sizeof(l->res.ip)) {
-                        memcpy(l->res.ip, q1 + 1, (size_t)(q2 - q1 - 1));
-                        l->res.ip[q2 - q1 - 1] = '\0';
-                    }
+                if (lte_cmd(l, "AT+QIACT?", "+QIACT:", v, sizeof(v), LTE_CMD_MS) != 0) {
+                    v[0] = '\0';
                 }
-                if (l->link_on) {
-                    go(l, LTE_S_TLS_CFG, now);      /* 보고 연결: ping 대신 TLS 를 엶 */
-                    break;
-                }
-                l->res.ping_sent = 0;
-                send_only(l, "AT+QPING=1,\"" LTE_PING_HOST "\",4,4");
-                go(l, LTE_S_PING_WAIT, now);
+                act_done(l, v, now);
             } else if (is_err(l->line)) {
                 data_end(l, LTE_D_ACT_FAIL, false, now);
             }
@@ -609,6 +623,10 @@ bool lte_step(lte_t *l, uint32_t now)
         (void)lte_cmd(l, "AT+QSSLCFG=\"seclevel\",1,0", NULL, NULL, 0, LTE_CMD_MS);
         /* 호스트 이름을 실어 보냄(SNI) — 터널 · 가상 호스트는 이게 있어야 맞는 서버로 감 */
         (void)lte_cmd(l, "AT+QSSLCFG=\"sni\",1,1", NULL, NULL, 0, LTE_CMD_MS);
+        if (l->act_reused) {
+            l->act_reused = false;                /* 지난번 TLS 소켓이 남아 있으면 열기가 ERROR — 한 번 닫고 엶 */
+            (void)lte_cmd(l, "AT+QSSLCLOSE=0", NULL, NULL, 0, LTE_CMD_MS);
+        }
         char cmd[LTE_LINK_HOST_MAX + 40u];
         snprintf(cmd, sizeof(cmd), "AT+QSSLOPEN=1,1,0,\"%s\",443,0", l->host);
         l->rx_pending = l->closed = false;

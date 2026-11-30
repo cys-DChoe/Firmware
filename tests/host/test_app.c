@@ -1446,6 +1446,8 @@ int main(int argc, char **argv)
         ok("2분에 두 길 모두 약 24번", nl >= 18u && nl <= 25u && nt >= 18u && nt <= 25u && FL.posts - p0 >= 18);
         ok("서버 대답을 받아 셈 · 다시 엶 없음 · 버린 줄 없음", LT.link_ok + 2u >= LT.link_posts && LT.link_reopens == 0u && LT.link_dropped == 0u);
         ok("1분 보고 · 측정은 그대로", A.reports >= rep0 + 2u);
+        ok("1분 보고도 LTE 로 2번 (본문 줄 포트 1)", A.minute_lte_sent >= 2u && FL.lines_p1 >= 2);
+        printf("       (LTE 본문 줄: 포트 1 %d · 포트 5 %d)\n", FL.lines_p1, FL.lines_p5);
 
         /* 두 길에 같은 바이트가 가는지: LoRa 로 보낸 마지막 빠른 보고와 LTE 본문을 맞대 봄 */
         F.nlog = 0;

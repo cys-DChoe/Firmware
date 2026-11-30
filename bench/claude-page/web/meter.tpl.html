@@ -205,6 +205,13 @@
   .paths { display: grid; gap: 8px; border-top: 1px dashed var(--line); padding-top: 12px; }
   .paths .lora-tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .paths .tv { font-size: 20px; }
+  .pa-tbl { max-height: 320px; }
+  .cadence { margin-top: 16px; }
+  .cad-tbl { max-height: none; }
+  .cad-tbl td { white-space: normal; vertical-align: top; text-align: left; }
+  .cad-tbl th { text-align: left; }
+  .cad-tbl tr.grp td { font-weight: 700; color: var(--muted); font-size: 11px; letter-spacing: 0.08em; padding-top: 14px; }
+  .pa-tbl td.miss { color: var(--bad); }
   .lte .lora-tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   footer { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; align-items: center; }
   footer p { margin: 0; max-width: 820px; }
@@ -252,6 +259,50 @@
   <div class="pane" id="pane-pcb3_2" role="tabpanel"></div>
   <div class="pane" id="pane-pcb3_3" role="tabpanel" hidden></div>
   <div class="pane bb" id="pane-bb" role="tabpanel" hidden></div>
+
+  <section class="hist cadence" id="cadence" aria-label="주기 정리">
+    <div class="lora-h"><h2>주기 정리 · 읽기 · 기록 · 보내기</h2><span class="pill" data-state="offline">PCB3_2 벤치 빌드 11/30 기준</span></div>
+    <p class="hist-note">계량기 펌웨어 · 맥 수신기 · 이 페이지가 무엇을 얼마마다 하는지. 값은 펌웨어 상수에서 그대로 옮김.</p>
+    <div class="table-wrap cad-tbl">
+      <table>
+        <thead><tr><th>무엇</th><th>주기</th><th>메모</th></tr></thead>
+        <tbody>
+          <tr class="grp"><td colspan="3">센서 읽기 · 계량기</td></tr>
+          <tr><td>HSC 차압 · ABP2 정압</td><td class="pv">1초 (흐를 때) · 10초 (안 흐를 때)</td><td class="st">지금 빌드는 빠른 보고가 켜져 있어 늘 1초</td></tr>
+          <tr><td>기압</td><td class="pv">같은 때</td><td class="st">PCB3_2 는 기압계 없음 → 101,325 Pa 고정 · PCB3_3 은 BMP280</td></tr>
+          <tr><td>SDP810 차압 (PCB3_3)</td><td class="pv">같은 때</td><td class="st">설정 04 로 끌 수 있음</td></tr>
+          <tr><td>DS18B20 온도 (PCB3_3)</td><td class="pv">60초</td><td class="st">변환 750 ms, 다음 깰 때 읽음</td></tr>
+          <tr><td>배터리 전압</td><td class="pv">1분 보고 만들 때 · LTE 켜기 전</td><td class="st">셀이 낮아 쉬는 동안은 10분마다</td></tr>
+          <tr><td>유량 적산</td><td class="pv">센서 읽을 때마다</td><td class="st">한 번에 최대 60초 몫까지만 (시계가 뛰어도 안 부풀게)</td></tr>
+          <tr><td>영점</td><td class="pv">켤 때 처음 16번 평균</td><td class="st">저장된 영점이 없을 때만 · ±50 Pa 넘으면 안 잡음</td></tr>
+          <tr class="grp"><td colspan="3">기록 · 계량기 안</td></tr>
+          <tr><td>1분 보고 → 외부 플래시 링 (W25Q128)</td><td class="pv">1분</td><td class="st">12 MB 링 — 보낼 땐 여기서 다시 읽어 보냄</td></tr>
+          <tr><td>누적 · 설정 → 내장 EDATA</td><td class="pv">1분</td><td class="st">다시 켜도 누적 · 번호 이어짐</td></tr>
+          <tr><td>보드 로그 (UART &#x27;1분 #&#x27; 줄)</td><td class="pv">1분</td><td class="st">로그 선을 꽂았을 때만 보임</td></tr>
+          <tr class="grp"><td colspan="3">보내기 · 계량기 → 밖</td></tr>
+          <tr><td>LoRa 1분 보고 (포트 1)</td><td class="pv">1분</td><td class="st">확인 없이 보냄 — 게이트웨이가 꺼져 있어도 보낸 걸로 침</td></tr>
+          <tr><td>LoRa 밀린 기록 다시 보내기</td><td class="pv">20초 간격</td><td class="st">모듈이 못 보냈거나 가입이 안 됐던 최근 60분 기록</td></tr>
+          <tr><td>LoRa 5초 보고 (포트 5)</td><td class="pv">5초 (지금 빌드)</td><td class="st">설정 06 으로 5–3600초 · 길 바꾸기</td></tr>
+          <tr><td>LTE 5초 보고</td><td class="pv">5초 (지금 빌드)</td><td class="st">LTE 를 켜 둔 채 TLS 로 맥에 보냄 · LoRa 와 같은 바이트</td></tr>
+          <tr><td>LTE 1분 보고</td><td class="pv">1분</td><td class="st">LoRa 1분 보고와 같은 바이트</td></tr>
+          <tr><td>횟수 보고 (포트 3)</td><td class="pv">바뀌면 10분에 한 번까지 · 안 바뀌어도 하루 한 번</td><td class="st">켜고 가입한 뒤 한 번</td></tr>
+          <tr><td>LTE 결과 (포트 2)</td><td class="pv">LTE 연결이 열릴 때 · 닫힐 때 · 시험 02 때</td><td class="st">—</td></tr>
+          <tr><td>교정값 보고 (포트 4)</td><td class="pv">설정 05 받을 때</td><td class="st">05 FF = 지금 값만 보고</td></tr>
+          <tr><td>시각 맞추기 (LoRa 망 시각)</td><td class="pv">가입 직후 · 하루 한 번</td><td class="st">2초 넘게 어긋나면 고침</td></tr>
+          <tr><td>LoRa 가입 다시 하기</td><td class="pv">10분 (모듈이 바쁘면 1분)</td><td class="st">—</td></tr>
+          <tr><td>LTE 연결 다시 열기</td><td class="pv">못 열면 5분 뒤</td><td class="st">연결 중 끊기면 바로 다시 엶 · 대답 30초 없으면 끊긴 걸로 봄</td></tr>
+          <tr><td>LTE 꺼져 있는지 지키기</td><td class="pv">켤 때 한 번 · 10분</td><td class="st">시키지 않았는데 켜져 있으면 끔</td></tr>
+          <tr><td>LED 깜빡</td><td class="pv">10초</td><td class="st">—</td></tr>
+          <tr class="grp"><td colspan="3">맥 · 페이지</td></tr>
+          <tr><td>수신기 latest.json</td><td class="pv">보고가 올 때마다</td><td class="st">최근 1분 보고 240개(4시간) · 5초 보고 720개(1시간)</td></tr>
+          <tr><td>수신기 CSV</td><td class="pv">보고가 올 때마다 한 줄</td><td class="st">~/bench/server/logs/lora/ — 1분: 날짜.csv · 5초 LoRa: live-날짜.csv · 5초 LTE: live-lte-날짜.csv</td></tr>
+          <tr><td>페이지가 맥 서버를 읽음</td><td class="pv">2초</td><td class="st">MCP 서버 gasmeter-lora</td></tr>
+          <tr><td>페이지 &#x27;몇 초 전&#x27; · 멈춤 표시</td><td class="pv">5초</td><td class="st">5초 보고가 2분 안에 왔으면 위 그래프는 5초 점</td></tr>
+          <tr><td>브레드보드 탭 (NUCLEO)</td><td class="pv">100 ms 측정</td><td class="st">MQTT → 수집기 → nucleo-h563zi-breadboard 서버</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 
   <footer>
     <p>PCB 탭: 계량기 → LoRa → 게이트웨이(ChirpStack) → 이 맥의 수신기 → <code>gasmeter-lora</code> MCP 서버 → 이 페이지. 브레드보드 탭: NUCLEO 보드 → 랜선 MQTT → 수집기 → <code>nucleo-h563zi-breadboard</code> MCP 서버. 페이지 주인이 Claude 데스크톱 앱에서 열어 두면 새 값을 공유 저장소에 올리고, 공유받은 사람은 그 값을 봄.</p>
@@ -369,7 +420,13 @@
           <div class="tile"><p class="eyebrow">LTE − LoRa 시차</p><div class="tv num"><span id="pa-dt">—</span><small>s</small></div><p class="ts num" id="pa-dt-sub">가운데값 · 둘 다 받은 보고</p></div>
           <div class="tile"><p class="eyebrow">먼저 온 길</p><div class="tv" id="pa-first">—</div><p class="ts num" id="pa-first-sub">—</p></div>
         </div>
-        <p class="hist-note">같은 보고(같은 바이트)를 두 길로 보내서 맥 수신기가 한 줄로 합침 — 도착 시각을 길마다 적어 둠. 간격 · 길은 Queue 에 포트 10 · 16진 06 pp ssss (pp 01 LoRa · 02 LTE · 03 둘 다 · 00 끔, ssss 초) — 예: 0603003C 둘 다 1분 · 06030258 둘 다 10분 · 06030005 둘 다 5초. 다시 켜면 빌드 값(둘 다 5초)으로.</p>
+        <div class="table-wrap pa-tbl">
+          <table>
+            <thead><tr><th>받은 시각</th><th>종류</th><th>번호</th><th>차압 Pa</th><th>정압 Pa</th><th>유량 NL/h</th><th>누적 NL</th><th>LoRa 도착</th><th>LTE 도착</th><th>LTE − LoRa</th></tr></thead>
+            <tbody id="pa-rows"><tr><td class="empty" colspan="10">아직 받은 보고 없음</td></tr></tbody>
+          </table>
+        </div>
+        <p class="hist-note">위 표 = 계량기가 보낸 보고 하나하나(최근 60개, 5초 보고 + 1분 보고). LoRa 도착 · LTE 도착 칸에 그 길로 맥에 닿은 시각이 찍힘 — 빈칸이면 그 길로는 안 옴. 같은 보고(같은 바이트)를 두 길로 보내서 맥 수신기가 한 줄로 합침 — 도착 시각을 길마다 적어 둠. 간격 · 길은 Queue 에 포트 10 · 16진 06 pp ssss (pp 01 LoRa · 02 LTE · 03 둘 다 · 00 끔, ssss 초) — 예: 0603003C 둘 다 1분 · 06030258 둘 다 10분 · 06030005 둘 다 5초. 다시 켜면 빌드 값(둘 다 5초)으로.</p>
       </div>
       <div class="table-wrap lte-tbl" id="lte-tbl" hidden>
         <table>
@@ -991,7 +1048,7 @@ function meterApp(P, cfg) {
     const tb = $("lte-rows"); tb.textContent = "";
     for (const r of hist.slice().reverse()) {
       const tr = document.createElement("tr");
-      for (const [txt, cls] of [[fmtTime(r.rx_ms), ""], [String(r.code_name || "모름"), "pv"], [typeof r.dbm === "number" ? String(r.dbm) : "—", ""], [String(r.reg_name || "—"), ""], [r.data_name == null ? "—" : String(r.data_name), r.data_ok ? "pv" : ""], [pingTxt(r), ""], [typeof r.secs === "number" ? String(r.secs) : "—", ""], [String(r.off_name || "—"), "st"]]) {
+      for (const [txt, cls] of [[fmtTime(r.rx_ms), ""], [String(r.code_name || "모름"), "pv"], [typeof r.dbm === "number" ? String(r.dbm) : "—", ""], [String(r.reg_name || "—"), ""], [r.data_name == null ? "—" : String(r.data_name), r.data_ok ? "pv" : ""], [pingTxt(r), ""], [typeof r.secs === "number" ? String(r.secs) : "—", ""], [r.data === 7 ? "켜 둔 채 보고 중" : String(r.off_name || "—"), "st"]]) {
         const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td);
       }
       tb.append(tr);
@@ -1023,6 +1080,22 @@ function meterApp(P, cfg) {
     const ltFirst = dts.filter((d) => d < 0).length;
     $("pa-first").textContent = !dts.length ? "—" : ltFirst * 2 > dts.length ? "LTE" : "LoRa";
     $("pa-first-sub").textContent = dts.length ? "LTE 먼저 " + ltFirst + " · LoRa 먼저 " + (dts.length - ltFirst) : "—";
+    const tb = $("pa-rows");
+    const all = v.live.map((r) => ({ r, kind: "5초" })).concat(v.min.filter((r) => r.via).map((r) => ({ r, kind: "1분" })))
+      .sort((a, b) => b.r.rx_ms - a.r.rx_ms).slice(0, 60);
+    if (all.length) {
+      tb.textContent = "";
+      for (const { r, kind } of all) {
+        const lo = r.lora_ms || (!r.via && !r.lte_ms ? r.rx_ms : null), lt = r.lte_ms || null;
+        const tr = document.createElement("tr");
+        const cells = [[fmtTime(r.rx_ms), ""], [kind, ""], [String(kind === "1분" ? r.seq : r.live_seq), ""], [num(r.dp_pa, 2), "pv"], [num(r.pg_pa, 0), ""],
+          [L(r.flow_nm3h, 0), "pv"], [L(r.total_nm3, 1), ""],
+          [lo ? fmtTime(lo) : "안 옴", lo ? "" : "miss"], [lt ? fmtTime(lt) : "안 옴", lt ? "" : "miss"],
+          [lo && lt ? ((lt - lo) / 1000 >= 0 ? "+" : "") + ((lt - lo) / 1000).toFixed(2) + " s" : "—", ""]];
+        for (const [txt, cls] of cells) { const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td); }
+        tb.append(tr);
+      }
+    }
     if (!nLt) { conn.dataset.state = "offline"; conn.textContent = "LTE 로 온 보고 없음"; }
     else if (Date.now() - lastLt.lte_ms > 30000) { conn.dataset.state = "stale"; conn.textContent = "LTE 멈춤 · 마지막 " + fmtTime(lastLt.lte_ms); }
     else { conn.dataset.state = "live"; conn.textContent = "두 길로 받는 중"; }

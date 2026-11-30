@@ -394,6 +394,19 @@ int main(void)
     lte_link_start(&L, now); run(900);
     ok("데이터 '연결 못 엶' · TLS 안 엶 · 꺼짐", L.done && L.res.data == LTE_D_ACT_FAIL && F.sslopen_cmds == 0 && !F.on);
 
+    printf("MCU 만 다시 켜짐: 모듈은 켜진 채 · 데이터 연결 · TLS 소켓이 살아 있음 (11/30 17:37 실물)\n");
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
+    F.on = true; F.boot_t = now - 600; F.io = true; F.act_open = true; F.tls_open = true;
+    ok("시작 (켜진 모듈엔 PWRKEY 안 누름)", lte_link_start(&L, now) && !F.key_down);
+    run(30);
+    ok("열린 데이터 연결을 그대로 씀 · 옛 TLS 소켓 닫고 다시 열어 30 s 안에 열림", lte_link_up(&L) && F.sslclose_cmds >= 1 && F.sslopen_cmds == 1 &&
+       L.res.data == LTE_D_LINK_UP && strcmp(L.res.ip, "10.64.12.7") == 0);
+    lte_stop(&L); run(120);
+    printf("MCU 만 다시 켜짐 · ping 시험도 같음\n");
+    fresh(); L.data_on = true; F.on = true; F.boot_t = now - 600; F.io = true; F.act_open = true;
+    lte_start(&L, now); run(600);
+    ok("열린 연결 그대로 ping 받음", L.res.data == LTE_D_OK && L.res.ping_rcvd == 4u);
+
     printf("보고 연결 뒤의 보통 시험은 예전 그대로 (ping)\n");
     lte_link_cfg(&L, "h.example.com", "/lte/t"); F.act_fail = false; L.data_on = true; L.done = false;
     ok("시작", lte_start(&L, now));

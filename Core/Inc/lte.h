@@ -144,6 +144,7 @@ typedef struct {
     bool link_on;                   /* 이번에 켠 것은 보고 보내기용 (lte_link_start) */
     bool link_evt;                  /* 연결이 막 열림 — res 에 결과 (부르는 쪽이 읽고 지움) */
     bool rx_pending, closed, pdp_lost, was_up;
+    bool act_reused;                /* 데이터 연결이 이미 열려 있어 그대로 씀 (MCU 만 다시 켜짐) — TLS 소켓도 남아 있을 수 있어 한 번 닫고 엶 */
     uint8_t open_fails, http_bad_run;
     uint16_t awaiting;              /* 보냈는데 아직 대답을 못 받은 POST 수 */
     uint16_t link_last_http;

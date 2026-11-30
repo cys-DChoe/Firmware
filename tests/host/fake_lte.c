@@ -153,7 +153,11 @@ static void handle(fake_lte_t *f, const char *c)
     } else if (strcmp(c, "AT+COPS?") == 0) {
         say(f, "\r\n+COPS: 0,0,\"SKTelecom\",7\r\n\r\nOK\r\n");
     } else if (strcmp(c, "AT+QIACT=1") == 0) {
-        f->act_ok_at = T(f) + f->act_delay;    /* OK 는 나중에 (tick) */
+        if (f->act_open) {
+            say(f, "\r\nERROR\r\n");          /* 이미 열린 연결 (실물 17:37) */
+        } else {
+            f->act_ok_at = T(f) + f->act_delay;    /* OK 는 나중에 (tick) */
+        }
     } else if (strcmp(c, "AT+QIACT?") == 0) {
         say(f, f->act_open ? "\r\n+QIACT: 1,1,1,\"10.64.12.7\"\r\n\r\nOK\r\n" : "\r\nOK\r\n");
     } else if (strncmp(c, "AT+QPING=1,", 11) == 0) {
@@ -244,6 +248,11 @@ static int w(void *ctx, const char *s, size_t n)
                 } else {
                     say(f, "\r\nSEND OK\r\n");
                     f->posts++;
+                    const char *body = strstr(f->req, "\r\n\r\n");
+                    for (const char *p = body; p != NULL && (p = strstr(p, ",")) != NULL; p++) {
+                        if (p[1] == '1' && p[2] == ',') f->lines_p1++;
+                        if (p[1] == '5' && p[2] == ',') f->lines_p5++;
+                    }
                     if (f->resp_due++ == 0) {
                         f->resp_at = T(f) + f->resp_delay;
                     }

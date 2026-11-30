@@ -52,6 +52,7 @@ typedef struct {
     int sock_len;
     char tls_host[80];
     int sslopen_cmds, sslclose_cmds, sslcfg_cmds, posts, recv_cmds;
+    int lines_p1, lines_p5;        /* 받은 본문 줄 수 (포트 1 · 5) */
     int presses, resets, cmds;
     char rx[8192];
     int rx_head, rx_tail;
