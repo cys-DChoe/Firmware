@@ -204,6 +204,11 @@
   .lora-flags li[data-tone="warn"] { color: var(--warn); border-color: currentColor; }
   .lora-flags li[data-tone="bad"] { color: var(--bad); border-color: currentColor; }
   .lora td.st { white-space: normal; min-width: 150px; color: var(--muted); }
+  .lte { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .lte-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .lte .tv { font-size: 20px; }
+  .lte .tv.ok { color: var(--ok); } .lte .tv.bad { color: var(--bad); }
+  .lte-tbl { max-height: 220px; }
   footer { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; align-items: center; }
   footer p { margin: 0; max-width: 820px; }
   footer code { font-family: var(--mono); font-size: 11.5px; }
@@ -366,7 +371,7 @@
   <p class="note">Q = C·Aₜ·√(2ΔP/ρ)/√(1−β⁴). 가스 밀도는 일반 공기 기준(28.965 g/mol). 입구 16 mm, 목 4 mm(β 0.25), C는 센서별 교정값(가스계량기 비교 시험 한 점으로 정함. 지금 쓰는 값과 시험 점은 아래 '교정'). 밀도의 압력은 BME280 대기압 + ABP2 정압, 온도는 DS18B20 가스 온도(11/20 22:01부터. 그 전에는 대기압 101,325 Pa 고정 · SDP810 칩 온도). 센서가 안 읽히면 괄호로 대신 쓴 값을 표시함. 습도는 건조 공기 기준이라 계산에 안 씀. 적산은 수집기가 유량 × 측정 주기를 더한 값, <b id="tot-since">—</b> 부터. 0.5 Pa 미만 차압은 흐름 0으로 셈.</p>
 
   <section class="hist lora" id="lora" aria-label="LoRa 계량기">
-    <div class="lora-h"><h2>LoRa 계량기 · <span id="lo-name">보고 기다리는 중</span></h2><span class="pill" id="lo-conn" data-state="offline">보고 없음</span></div>
+    <div class="lora-h"><h2>계량기 (LoRa · LTE) · <span id="lo-name">보고 기다리는 중</span></h2><span class="pill" id="lo-conn" data-state="offline">보고 없음</span></div>
     <p class="hist-note">계량기 보드가 LoRa 로 1분마다 보내는 보고. 유량 · 누적은 계량기가 직접 계산한 값이라 위 벤치 값과 따로임.</p>
     <div class="lora-tiles">
       <div class="tile"><p class="eyebrow">누적 · 표준상태</p><div class="tv num"><span id="lo-total">—</span><small>L</small></div><p class="ts num">유량 <b id="lo-flow">—</b> L/h</p></div>
@@ -375,6 +380,22 @@
       <div class="tile"><p class="eyebrow">보고 번호</p><div class="tv num"><span id="lo-seq">—</span></div><p class="ts num" id="lo-sub">마지막 보고 기준</p></div>
     </div>
     <ul class="lora-flags" id="lo-flags" aria-label="계량기 상태"></ul>
+    <div class="lte" id="lte">
+      <div class="lte-h"><p class="eyebrow">LTE 모듈 (EG915U) · 마지막 시험</p><span class="pill" id="lte-conn" data-state="offline">결과 없음</span></div>
+      <div class="lora-tiles">
+        <div class="tile"><p class="eyebrow">결과</p><div class="tv" id="lte-res">—</div><p class="ts num" id="lte-when">아직 받은 결과 없음</p></div>
+        <div class="tile"><p class="eyebrow">신호</p><div class="tv num"><span id="lte-dbm">—</span><small>dBm</small></div><p class="ts num">CSQ <b id="lte-csq">—</b></p></div>
+        <div class="tile"><p class="eyebrow">망 등록</p><div class="tv" id="lte-reg">—</div><p class="ts num" id="lte-reg-sub">—</p></div>
+        <div class="tile"><p class="eyebrow">켜서 끄기까지</p><div class="tv num"><span id="lte-secs">—</span><small>초</small></div><p class="ts" id="lte-off">—</p></div>
+      </div>
+      <p class="hist-note" id="lte-note">계량기가 LTE 를 켜서 망만 확인하고 끈 결과임(1차는 LoRa 만 씀). 시험은 ChirpStack 의 이 기기 Queue 에 포트 10 · 16진 02 를 넣으면 다음 LoRa 보고 뒤 한 번 함.</p>
+      <div class="table-wrap lte-tbl" id="lte-tbl" hidden>
+        <table>
+          <thead><tr><th>받은 시각</th><th>결과</th><th>신호 dBm</th><th>망 등록</th><th>걸린 초</th><th>끈 방법</th></tr></thead>
+          <tbody id="lte-rows"></tbody>
+        </table>
+      </div>
+    </div>
     <div class="table-wrap">
       <table>
         <thead><tr><th>받은 시각</th><th>번호</th><th>누적 L</th><th>유량 L/h</th><th>차압 Pa</th><th>정압 Pa</th><th>온도 °C</th><th>배터리 V</th><th>신호 dBm</th><th>상태</th></tr></thead>
@@ -992,7 +1013,8 @@
     for (const [eui, d] of Object.entries(devs)) {
       if (!d || !d.last || typeof d.last.rx_ms !== "number") continue;
       if (!best || d.last.rx_ms > best.last.rx_ms) best = { eui, name: String(d.name || eui), last: d.last, recent: Array.isArray(d.recent) ? d.recent.filter((r) => r && typeof r.rx_ms === "number") : [],
-        live: Array.isArray(d.live) ? d.live.filter((r) => r && typeof r.rx_ms === "number") : [] };
+        live: Array.isArray(d.live) ? d.live.filter((r) => r && typeof r.rx_ms === "number") : [],
+        lte: d.lte && typeof d.lte === "object" ? d.lte : null, lte_hist: Array.isArray(d.lte_hist) ? d.lte_hist : [] };
     }
     if (best) best.n = Object.keys(devs).length;
     return best;
@@ -1109,23 +1131,50 @@
     return true;
   }
 
+  /* ── LTE 시험 결과 (포트 2) ── */
+  function renderLte() {
+    const L = lora && lora.lte, conn = $("lte-conn");
+    if (!L || typeof L.rx_ms !== "number") { conn.dataset.state = "offline"; conn.textContent = "결과 없음"; return; }
+    const ok = !!L.ok;
+    conn.dataset.state = ok ? "live" : "error";
+    conn.textContent = (ok ? "성공 · " : "실패 · ") + fmtTime(L.rx_ms);
+    const res = $("lte-res"); res.textContent = String(L.code_name || "모름"); res.className = "tv " + (ok ? "ok" : "bad");
+    $("lte-when").textContent = new Date(L.rx_ms).toLocaleString("ko-KR", { hour12: false }) + " · " + loraAgo(Date.now() - L.rx_ms);
+    $("lte-dbm").textContent = typeof L.dbm === "number" ? String(L.dbm) : "—";
+    $("lte-csq").textContent = typeof L.csq === "number" ? (L.csq >= 99 ? "모름" : String(L.csq)) : "—";
+    $("lte-reg").textContent = String(L.reg_name || "—");
+    $("lte-reg-sub").textContent = typeof L.reg === "number" ? "+CEREG " + L.reg : "—";
+    $("lte-secs").textContent = typeof L.secs === "number" ? String(L.secs) : "—";
+    $("lte-off").textContent = String(L.off_name || "—");
+    const hist = Array.isArray(lora.lte_hist) ? lora.lte_hist.filter((r) => r && typeof r.rx_ms === "number") : [];
+    $("lte-tbl").hidden = hist.length < 2;
+    const tb = $("lte-rows"); tb.textContent = "";
+    for (const r of hist.slice().reverse()) {
+      const tr = document.createElement("tr");
+      for (const [txt, cls] of [[fmtTime(r.rx_ms), ""], [String(r.code_name || "모름"), "pv"], [typeof r.dbm === "number" ? String(r.dbm) : "—", ""], [String(r.reg_name || "—"), ""], [typeof r.secs === "number" ? String(r.secs) : "—", ""], [String(r.off_name || "—"), "st"]]) {
+        const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td);
+      }
+      tb.append(tr);
+    }
+  }
+
   /* 보드 PC 쪽: MCP 서버가 준 보고를 그리고, 새 보고면 공유 저장소에 올림 (1분에 한 번꼴) */
   function loraFromServer(src) {
     const d = loraPick(src);
     if (!d) return;
-    lora = d; renderLora();
-    const newest = Math.max(d.last.rx_ms, d.live.length ? d.live[d.live.length - 1].rx_ms : 0);
+    lora = d; renderLora(); renderLte();
+    const newest = Math.max(d.last.rx_ms, d.live.length ? d.live[d.live.length - 1].rx_ms : 0, d.lte && d.lte.rx_ms ? d.lte.rx_ms : 0);
     if (!state.db || !state.canWrite || loraPubOff || newest === loraPubRx || (d.live.length && Date.now() - loraPubAt < 10000)) return; /* 빠른 보고 중엔 10초에 한 번 */
     loraPubRx = newest; loraPubAt = Date.now();
-    state.db.doc(LORA_DOC).set({ pub: Date.now(), devices: { [d.eui]: { name: d.name, last: d.last, recent: d.recent.slice(-LORA_ROWS), live: d.live.slice(-60) } } })
+    state.db.doc(LORA_DOC).set({ pub: Date.now(), devices: { [d.eui]: { name: d.name, last: d.last, recent: d.recent.slice(-LORA_ROWS), live: d.live.slice(-60), lte: d.lte, lte_hist: d.lte_hist } } })
       .catch((e) => { const code = e && e.code; if (code === "invalid_argument" || code === "revoked" || code === "not_granted") loraPubOff = true; });
   }
   /* 다른 기기 쪽(그리고 서버가 아직 lora 칸을 안 주는 옛 판일 때): 공유 문서를 받아 그림 */
   function subscribeLora() {
     state.db.doc(LORA_DOC).onSnapshot((snap) => {
       const d = snap.exists ? loraPick(snap.data()) : null;
-      const nt = (x) => Math.max(x.last.rx_ms, x.live.length ? x.live[x.live.length - 1].rx_ms : 0);
-      if (d && (!lora || nt(d) > nt(lora))) { lora = d; renderLora(); if (state.viewer && loraTop()) renderAll(); }
+      const nt = (x) => Math.max(x.last.rx_ms, x.live.length ? x.live[x.live.length - 1].rx_ms : 0, x.lte && x.lte.rx_ms ? x.lte.rx_ms : 0);
+      if (d && (!lora || nt(d) > nt(lora))) { lora = d; renderLora(); renderLte(); if (state.viewer && loraTop()) renderAll(); }
     }, () => { /* 무시 */ });
   }
 
@@ -1909,7 +1958,7 @@
 
     setInterval(renderTimer, 250);
     renderTimer();
-    setInterval(() => { renderLora(); if (state.srcLora && loraTop()) renderAll(); }, 5000); /* '몇 초 전' · 멈춤 표시 갱신 */
+    setInterval(() => { renderLora(); renderLte(); if (state.srcLora && loraTop()) renderAll(); }, 5000); /* '몇 초 전' · 멈춤 표시 갱신 */
     renderLora();
     if (window.ResizeObserver) new ResizeObserver(() => redraw()).observe($("chart"));
     else window.addEventListener("resize", redraw);

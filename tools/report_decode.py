@@ -12,6 +12,7 @@ tests/host/run.sh 가 C 가 묶은 값을 이걸로 풀어 맞는지 확인함.
     python3 tools/report_decode.py --counts 01...  # 포트 3 횟수 보고 풀기
     python3 tools/report_decode.py --cal 01...     # 포트 4 교정값 보고 풀기 (11/24)
     python3 tools/report_decode.py --live 01...    # 포트 5 빠른 보고 풀기 (11/30, 벤치 빌드)
+    python3 tools/report_decode.py --lte 01...     # 포트 2 LTE 시험 결과 풀기
 """
 import struct
 import sys
@@ -85,6 +86,27 @@ def decode_counts(buf: bytes) -> dict:
     if ver != 1:
         raise ValueError(f"모르는 형식 버전 {ver}")
     return {"seq": seq, "cooking": cooking, "depletions": depl, "vent_minutes": vent, "leaks": leaks}
+
+
+LTE_CODES = ["망 등록됨", "안 켜짐", "1.8 V 안 올라옴", "AT 대답 없음", "유심 없음", "망 등록 안 됨", "중간에 멈춤",
+             "켜져 있어서 끔", "셀 낮아 안 함", "도중에 꺼짐"]          # Core/Src/lte.c lte_code_name 과 같은 순서
+LTE_OFFS = ["켜진 적 없음", "AT+QPOWD 로 꺼짐", "PWRKEY 로 꺼짐", "리셋 뒤 PWRKEY 로 꺼짐", "못 끔 (셀 계속 씀)"]
+LTE_REGS = {0: "안 찾음", 1: "집 망", 2: "찾는 중", 3: "거절", 4: "모름", 5: "로밍"}
+
+
+def decode_lte(buf: bytes) -> dict:
+    """포트 2 LTE 시험 결과 (7 B, Core/Src/lte.c lte_result_encode): 형식 1 · 결과 · 끈 방법 · 등록 상태 · CSQ · 걸린 초 2.
+    설정 명령 02(포트 10) 나 벤치 빌드 LTE_TEST_AT_BOOT 로 한 번 켜 볼 때마다 옴."""
+    if len(buf) != 7:
+        raise ValueError(f"길이가 {len(buf)} 바이트임 (7 이어야 함)")
+    if buf[0] != 1:
+        raise ValueError(f"모르는 형식 버전 {buf[0]}")
+    code, off, reg, csq = buf[1], buf[2], buf[3], buf[4]
+    secs = (buf[5] << 8) | buf[6]
+    return {"code": code, "code_name": LTE_CODES[code] if code < len(LTE_CODES) else "모름", "ok": code == 0,
+            "off": off, "off_name": LTE_OFFS[off] if off < len(LTE_OFFS) else "모름",
+            "reg": reg, "reg_name": LTE_REGS.get(reg, "모름"), "csq": csq,
+            "dbm": None if csq >= 99 or csq > 31 else -113 + 2 * csq, "secs": secs}
 
 
 LIVE_FMT = ">BHhhHIhBB"   # 형식 · 순번 · 차압 0.05 Pa · 정압 1 Pa · 유량 0.001 Nm³/h · 누적 0.1 L · 온도 0.1 °C · 상태 · 읽은 수
@@ -178,6 +200,10 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--cal":
         for k, v in decode_cal(bytes.fromhex(sys.argv[2])).items():
             print(f"{k:12s} {v}")
+        sys.exit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == "--lte":
+        for k, v in decode_lte(bytes.fromhex(sys.argv[2])).items():
+            print(f"{k:12} {v}")
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--live":
         for k, v in decode_live(bytes.fromhex(sys.argv[2])).items():

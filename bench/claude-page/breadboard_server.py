@@ -538,6 +538,7 @@ def _lora():
             devs[eui] = {"name": v.get("name"), "last": slim(v.get("last")),
                          "recent": [slim(r) for r in (v.get("recent") or [])[-LORA_RECENT:]],
                          "live": [{k: r.get(k) for k in LORA_LIVE_KEYS} for r in (v.get("live") or [])[-LORA_LIVE_RECENT:] if isinstance(r, dict)],
+                         "lte": v.get("lte"), "lte_hist": (v.get("lte_hist") or [])[-10:],
                          "counts": v.get("counts"), "cal": v.get("cal"), "joined_ms": v.get("joined_ms"), "rx_total": v.get("rx_total")}
         _lora_cache.update(mtime=m, data={"updated_ms": d.get("updated_ms"), "devices": devs})
     return _lora_cache["data"]

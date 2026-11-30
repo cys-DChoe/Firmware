@@ -57,7 +57,10 @@ want = {"live_seq": 0x1234, "dp_pa": -1.25, "pg_pa": 1279.0, "flow_nm3h": 0.095,
         "flowing": True, "zero_unset": True, "read_miss": False, "n": 5}
 bad = [k for k, w in want.items() if abs(v[k] - w) > 1e-9]
 print("  빠른 보고 파이썬 풀기 대조:", "통과" if not bad else f"다름 {bad}")
-sys.exit(1 if bad else 0)
+l = d.decode_lte(bytes([1, 0, 1, 1, 20, 0x00, 0x2D]))   # 망 등록됨 · QPOWD · 집 망 · CSQ 20 · 45 초
+lbad = [k for k, w in {"ok": True, "code_name": "망 등록됨", "off_name": "AT+QPOWD 로 꺼짐", "reg_name": "집 망", "dbm": -73, "secs": 45}.items() if l[k] != w]
+print("  LTE 결과 파이썬 풀기:", "통과" if not lbad else f"다름 {lbad}")
+sys.exit(1 if bad or lbad else 0)
 PY
 if command -v node >/dev/null; then
   node tools/codec_selftest.js bench/nucleo_lora/chirpstack_codec.js "$OUT/cal_vectors.txt"

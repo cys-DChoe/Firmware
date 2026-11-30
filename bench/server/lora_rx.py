@@ -156,6 +156,13 @@ def handle_event(event, body, now_ms=None):
             dev["live_dup"] = [row["fcnt"], row["hex"]]
             _csv_live(row, eui, name)
             what = None  # 5초마다라 화면 로그는 안 찍음
+        elif port == 2:
+            row.update(report_decode.decode_lte(raw))
+            dev["lte"] = row
+            hist = dev.setdefault("lte_hist", [])
+            hist.append(row)
+            del hist[:-20]
+            what = f"{name} LTE 시험: {row['code_name']}" + (f" · {row['dbm']} dBm" if row.get("dbm") is not None else "")
         elif port == 3:
             dev["counts"] = dict(report_decode.decode_counts(raw), rx_ms=now_ms)
             what = f"{name} 횟수 보고"
