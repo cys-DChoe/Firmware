@@ -352,6 +352,10 @@ int main(void)
 #endif
     printf("누적 %.4f Nm3 · 영점 %s · 셀 보정 %+d mV · 방출 기준 %.0f Pa\n", s_app.meter.total_nm3,
            s_app.settings.zero_set ? "있음" : "없음", (int)s_app.settings.batt_cal_mv, app_vent_p_pa(&s_app));
+#ifdef RESET_TOTALS
+    /* 벤치: -DRESET_TOTALS=ON 으로 한 번 구워 켜면 누적 · 횟수를 0 으로. 끝나면 OFF 로 다시 구울 것 (켤 때마다 지움) */
+    (void)app_reset_totals(&s_app);
+#endif
 #if defined(BATT_CAL_ACTUAL_MV) && (BATT_CAL_ACTUAL_MV > 0)
     /* 셀 보정 (보드 오면 4단계): -DBATT_CAL_ACTUAL_MV=멀티미터 값(mV) 로 빌드해 한 번 켜면 저장됨. 끝나면 0 으로 다시 빌드 */
     (void)app_batt_cal_once(&s_app, (uint16_t)BATT_CAL_ACTUAL_MV);

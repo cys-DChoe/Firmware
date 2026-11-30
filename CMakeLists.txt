@@ -89,6 +89,7 @@ set(GASMETER_SOURCES
   ${HAL_SOURCES}
 )
 option(LTE_TEST_AT_BOOT "켤 때 LTE 시험을 한 번 함 (벤치용)" OFF)
+option(RESET_TOTALS "켤 때 누적 사용량 · 횟수를 0 으로 (벤치용 — 끝나면 OFF 로 다시 구울 것)" OFF)
 option(LORA_DIAG "켤 때 LoRa 모듈과 주고받은 날 글자를 로그에 찍음 (벤치용)" OFF)
 set(BATT_CAL_ACTUAL_MV 0 CACHE STRING "셀 보정: 멀티미터로 잰 셀 전압 mV (0 = 안 함, 벤치용 — 끝나면 0 으로)")
 set(LDSCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/boards/STM32H563ZGTX_FLASH.ld)   # 두 판 같은 MCU · 같은 링커 스크립트
@@ -100,6 +101,9 @@ function(add_gasmeter BOARD)
   target_compile_definitions(${T} PRIVATE STM32H563xx USE_HAL_DRIVER)
   if(LTE_TEST_AT_BOOT)
     target_compile_definitions(${T} PRIVATE LTE_TEST_AT_BOOT)
+  endif()
+  if(RESET_TOTALS)
+    target_compile_definitions(${T} PRIVATE RESET_TOTALS)
   endif()
   if(LORA_DIAG)
     target_compile_definitions(${T} PRIVATE LORA_DIAG)

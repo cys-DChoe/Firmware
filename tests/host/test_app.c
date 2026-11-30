@@ -1256,6 +1256,27 @@ int main(int argc, char **argv)
         ok("1분 지나면 다시 가입", R.joining && A.joins == jb1 + 2);
     }
 
+    printf("누적 지우기 (벤치 빌드 옵션 RESET_TOTALS, 11/30)\n");
+    {
+        A.meter.total_nm3 = 1.25;
+        A.meter.total_m3 = 1.4;
+        A.meter.vent_minutes = 7u;
+        A.meter.depletions = 2u;
+        A.meter.events.count = 3u;
+        A.meter.leaks = 1u;
+        const double zero0 = A.settings.zero_pa;
+        const bool zs0 = A.settings.zero_set, keys0 = A.settings.keys_set;
+        const uint16_t seq0 = A.counter.report_seq;
+        ok("지우고 저장", app_reset_totals(&A) && A.meter.total_nm3 == 0.0 && A.meter.total_m3 == 0.0 &&
+                              A.meter.vent_minutes == 0u && A.meter.depletions == 0u && A.meter.events.count == 0u &&
+                              A.meter.leaks == 0u && !A.meter.leak_active);
+        ok("영점 · 키 · 보고 순번은 그대로", A.settings.zero_pa == zero0 && A.settings.zero_set == zs0 &&
+                                               A.settings.keys_set == keys0 && A.counter.report_seq == seq0);
+        boot();
+        ok("다시 켜도 0 (링의 옛 기록으로 되살아나지 않음)", A.meter.total_nm3 == 0.0 && A.meter.depletions == 0u &&
+                                                              A.meter.leaks == 0u && A.counter.report_seq == seq0);
+    }
+
     printf("\n%d / %d 통과\n", checks - fails, checks);
     if (g_vec != NULL) {
         fclose(g_vec);

@@ -231,3 +231,6 @@ bool app_batt_cal(app_t *a, uint16_t actual_mv);
 /* 빌드 옵션 BATT_CAL_ACTUAL_MV 용: 보정을 아직 안 넣었을 때만 한 번 맞춤.
  * 그 판을 0 으로 안 되돌려도 켤 때마다 다시 맞추지 않음 — 다시 맞추면 셀이 낮아진 걸 보정값이 덮어 저전압 보호가 안 걸림 (11/18 검수) */
 bool app_batt_cal_once(app_t *a, uint16_t actual_mv);
+/* 빌드 옵션 RESET_TOTALS 용 (벤치): 누적 사용량 · 횟수(방출 분 · 고갈 · 조리 · 누설)를 0 으로 하고 저장.
+ * 영점 · 키 · 보정 · 교정값 · 링 기록 · 보고 순번은 그대로. 이 빌드는 켤 때마다 지우므로 끝나면 꼭 평소 빌드로 다시 구울 것 */
+bool app_reset_totals(app_t *a);

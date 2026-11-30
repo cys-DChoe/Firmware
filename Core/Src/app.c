@@ -1130,6 +1130,36 @@ bool app_batt_cal_once(app_t *a, uint16_t actual_mv)
     return app_batt_cal(a, actual_mv);
 }
 
+bool app_reset_totals(app_t *a)
+{
+    char m[160];
+    snprintf(m, sizeof(m), "누적 지움: %.4f Nm3 · 방출 %lu 분 · 고갈 %lu · 조리 %lu · 누설 %lu → 0 (RESET_TOTALS 빌드 — 평소 빌드로 다시 구울 것)",
+             a->meter.total_nm3, (unsigned long)a->meter.vent_minutes, (unsigned long)a->meter.depletions,
+             (unsigned long)a->meter.events.count, (unsigned long)a->meter.leaks);
+    say(a, m);
+    a->meter.total_nm3 = 0.0;
+    a->meter.total_m3 = 0.0;
+    a->meter.vent_minutes = 0u;
+    a->meter.depletions = 0u;
+    a->meter.events.count = 0u;
+    a->meter.leaks = 0u;
+    a->meter.leak_active = false;
+    a->counter.total_nm3 = 0.0;
+    a->counter.total_m3 = 0.0;
+    a->counter.vent_minutes = 0u;
+    a->counter.depletions = 0u;
+    a->counter.events = 0u;
+    a->counter.leaks = 0u;
+    a->counter.leak_active = false;
+    flash_on(a, true);
+    const bool ok = counter_save(a->nv_ctr, &a->counter) == NVLOG_OK;
+    flash_on(a, false);
+    if (!ok) {
+        say(a, "누적 지움: 저장 실패");
+    }
+    return ok;
+}
+
 bool app_set_keys(app_t *a, const uint8_t dev_eui[8], const uint8_t app_eui[8], const uint8_t app_key[16])
 {
     if (a->settings.keys_set && memcmp(a->settings.dev_eui, dev_eui, 8) == 0 &&
