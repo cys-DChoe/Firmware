@@ -52,13 +52,19 @@ import sys
 sys.path.insert(0, "tools")
 import report_decode as d
 # test_app.c '묶기: 정해진 바이트' 와 같은 값 — C 로 묶은 바이트를 파이썬으로 풀어 맞대 봄
-v = d.decode_live(bytes([1, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F, 0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05]))
+v = d.decode_live(bytes([2, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F, 0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05,
+                         0x00, 0x00, 0x03, 0x2C]))
 want = {"live_seq": 0x1234, "dp_pa": -1.25, "pg_pa": 1279.0, "flow_nm3h": 0.095, "total_nm3": 0.0736, "t_c": 26.9,
-        "flowing": True, "zero_unset": True, "read_miss": False, "n": 5}
+        "flowing": True, "zero_unset": True, "read_miss": False, "n": 5, "total_m3": 0.0812}
 bad = [k for k, w in want.items() if abs(v[k] - w) > 1e-9]
+v1 = d.decode_live(bytes([1, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F, 0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05]))
+if v1["total_m3"] is not None or abs(v1["total_nm3"] - 0.0736) > 1e-9:
+    bad.append("형식 1")
 print("  빠른 보고 파이썬 풀기 대조:", "통과" if not bad else f"다름 {bad}")
 l = d.decode_lte(bytes([1, 0, 1, 1, 20, 0x00, 0x2D]))   # 망 등록됨 · QPOWD · 집 망 · CSQ 20 · 45 초
 lbad = [k for k, w in {"ok": True, "code_name": "망 등록됨", "off_name": "AT+QPOWD 로 꺼짐", "reg_name": "집 망", "dbm": -73, "secs": 45}.items() if l[k] != w]
+l2 = d.decode_lte(bytes([2, 0, 1, 5, 15, 0x00, 0x2D, 1, 4, 4, 5]))   # test_lte.c 형식 2: 데이터 ping 받음 4/4 · 45 ms → 5
+lbad += [k for k, w in {"reg_name": "로밍", "dbm": -83, "data_name": "ping 받음", "data_ok": True, "ping_sent": 4, "ping_rcvd": 4, "ping_ms": 50}.items() if l2[k] != w]
 print("  LTE 결과 파이썬 풀기:", "통과" if not lbad else f"다름 {lbad}")
 sys.exit(1 if bad or lbad else 0)
 PY

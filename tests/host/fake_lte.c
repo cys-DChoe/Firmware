@@ -10,12 +10,31 @@ void fake_lte_new(fake_lte_t *f, uint32_t *now)
     f->reg_after = 20;
     f->reg_stat = 1;
     f->qpowd_delay = 3;
+    f->act_delay = 3;
 }
 
 static uint32_t T(fake_lte_t *f) { return *f->now; }
 
+static void say(fake_lte_t *f, const char *s);
 static void tick(fake_lte_t *f)
 {
+    /* 데이터 연결 · ping 결과는 시간이 지나 URC 로 옴 */
+    if (f->on && f->act_ok_at != 0u && T(f) >= f->act_ok_at) {
+        f->act_ok_at = 0;
+        f->act_open = !f->act_fail;
+        say(f, f->act_fail ? "\r\n+CME ERROR: 567\r\n" : "\r\nOK\r\n");
+    }
+    if (f->on && f->ping_due && T(f) >= f->ping_at) {
+        f->ping_due = false;
+        if (f->ping_lost) {
+            say(f, "\r\n+QPING: 569\r\n");
+        } else {
+            for (int i = 0; i < 4; i++) {
+                say(f, "\r\n+QPING: 0,\"8.8.8.8\",32,45,115\r\n");
+            }
+            say(f, "\r\n+QPING: 0,4,4,0,40,52,45\r\n");
+        }
+    }
     if (f->on && f->off_at != 0u && T(f) >= f->off_at) {
         f->on = false;
         f->io = false;
@@ -58,6 +77,25 @@ static void handle(fake_lte_t *f, const char *c)
         say(f, "\r\n+CSQ: 18,99\r\n\r\nOK\r\n");
     } else if (strcmp(c, "AT+COPS?") == 0) {
         say(f, "\r\n+COPS: 0,0,\"SKTelecom\",7\r\n\r\nOK\r\n");
+    } else if (strncmp(c, "AT+QICSGP=1,1,", 14) == 0) {
+        say(f, f->apn_reject ? "\r\nERROR\r\n" : "\r\nOK\r\n");
+    } else if (strcmp(c, "AT+QIACT=1") == 0) {
+        f->act_ok_at = T(f) + f->act_delay;    /* OK 는 나중에 (tick) */
+    } else if (strcmp(c, "AT+QIACT?") == 0) {
+        say(f, f->act_open ? "\r\n+QIACT: 1,1,1,\"10.64.12.7\"\r\n\r\nOK\r\n" : "\r\nOK\r\n");
+    } else if (strncmp(c, "AT+QPING=1,", 11) == 0) {
+        f->qping_cmds++;
+        if (f->no_qping) {
+            say(f, "\r\nERROR\r\n");
+        } else {
+            say(f, "\r\nOK\r\n");
+            f->ping_due = true;
+            f->ping_at = T(f) + 4u;
+        }
+    } else if (strcmp(c, "AT+QIDEACT=1") == 0) {
+        f->qideact_cmds++;
+        f->act_open = false;
+        say(f, "\r\nOK\r\n");
     } else if (strcmp(c, "AT+QPOWD=1") == 0) {
         say(f, "\r\nOK\r\n");
         if (!f->qpowd_ignored) {

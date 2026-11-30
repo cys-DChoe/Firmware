@@ -92,37 +92,46 @@ LTE_CODES = ["망 등록됨", "안 켜짐", "1.8 V 안 올라옴", "AT 대답 �
              "켜져 있어서 끔", "셀 낮아 안 함", "도중에 꺼짐"]          # Core/Src/lte.c lte_code_name 과 같은 순서
 LTE_OFFS = ["켜진 적 없음", "AT+QPOWD 로 꺼짐", "PWRKEY 로 꺼짐", "리셋 뒤 PWRKEY 로 꺼짐", "못 끔 (셀 계속 씀)"]
 LTE_REGS = {0: "안 찾음", 1: "집 망", 2: "찾는 중", 3: "거절", 4: "모름", 5: "로밍"}
+LTE_DATA = ["안 함", "ping 받음", "APN 거절", "데이터 연결 못 엶", "ping 대답 없음", "ping 명령 안 됨", "중간에 멈춤"]  # lte_data_name
 
 
 def decode_lte(buf: bytes) -> dict:
-    """포트 2 LTE 시험 결과 (7 B, Core/Src/lte.c lte_result_encode): 형식 1 · 결과 · 끈 방법 · 등록 상태 · CSQ · 걸린 초 2.
-    설정 명령 02(포트 10) 나 벤치 빌드 LTE_TEST_AT_BOOT 로 한 번 켜 볼 때마다 옴."""
-    if len(buf) != 7:
-        raise ValueError(f"길이가 {len(buf)} 바이트임 (7 이어야 함)")
-    if buf[0] != 1:
-        raise ValueError(f"모르는 형식 버전 {buf[0]}")
+    """포트 2 LTE 시험 결과 (Core/Src/lte.c lte_result_encode): 설정 명령 02(포트 10) 나 벤치 빌드 LTE_TEST_AT_BOOT 로 켜 볼 때마다 옴.
+    형식 1 = 7 B: 형식 · 결과 · 끈 방법 · 등록 상태 · CSQ · 걸린 초 2.
+    형식 2 = 11 B (11/30): 형식 1 + 데이터 결과 · ping 보냄 · ping 받음 · 평균 왕복(10 ms 단위)."""
+    if (len(buf), buf[0] if buf else None) not in ((7, 1), (11, 2)):
+        raise ValueError(f"길이 {len(buf)} · 형식 {buf[0] if buf else '-'} 가 안 맞음 (7 B 형식 1 · 11 B 형식 2)")
     code, off, reg, csq = buf[1], buf[2], buf[3], buf[4]
     secs = (buf[5] << 8) | buf[6]
-    return {"code": code, "code_name": LTE_CODES[code] if code < len(LTE_CODES) else "모름", "ok": code == 0,
-            "off": off, "off_name": LTE_OFFS[off] if off < len(LTE_OFFS) else "모름",
-            "reg": reg, "reg_name": LTE_REGS.get(reg, "모름"), "csq": csq,
-            "dbm": None if csq >= 99 or csq > 31 else -113 + 2 * csq, "secs": secs}
+    d = {"code": code, "code_name": LTE_CODES[code] if code < len(LTE_CODES) else "모름", "ok": code == 0,
+         "off": off, "off_name": LTE_OFFS[off] if off < len(LTE_OFFS) else "모름",
+         "reg": reg, "reg_name": LTE_REGS.get(reg, "모름"), "csq": csq,
+         "dbm": None if csq >= 99 or csq > 31 else -113 + 2 * csq, "secs": secs,
+         "data": None, "data_name": None, "data_ok": None, "ping_sent": None, "ping_rcvd": None, "ping_ms": None}
+    if buf[0] == 2:
+        dc = buf[7]
+        d.update(data=dc, data_name=LTE_DATA[dc] if dc < len(LTE_DATA) else "모름", data_ok=dc == 1,
+                 ping_sent=buf[8], ping_rcvd=buf[9], ping_ms=None if buf[8] == 0 else buf[10] * 10)
+    return d
 
 
-LIVE_FMT = ">BHhhHIhBB"   # 형식 · 순번 · 차압 0.05 Pa · 정압 1 Pa · 유량 0.001 Nm³/h · 누적 0.1 L · 온도 0.1 °C · 상태 · 읽은 수
-LIVE_LEN = struct.calcsize(LIVE_FMT)
+LIVE_FMT = ">BHhhHIhBB"   # 형식 · 순번 · 차압 0.05 Pa · 정압 1 Pa · 유량 0.001 Nm³/h · 누적 0.1 L(표준) · 온도 0.1 °C · 상태 · 읽은 수
+LIVE_LEN = struct.calcsize(LIVE_FMT)       # 형식 1 = 17 B
+LIVE_LEN2 = LIVE_LEN + 4                   # 형식 2 = 17 B + 누적 0.1 L(실제 부피) 4
 
 
 def decode_live(buf: bytes) -> dict:
-    """포트 5 빠른 보고 (17 B, 벤치 빌드 옵션 LIVE_REPORT_S — Core/Inc/app.h APP_LIVE_PORT).
-    N 초 동안 읽은 값의 평균 + 그때 누적. 링에 안 남고 다시 안 보냄."""
-    if len(buf) != LIVE_LEN:
-        raise ValueError(f"길이가 {len(buf)} 바이트임 ({LIVE_LEN} 여야 함)")
-    ver, seq, dp, pg, flow, total, t, st, n = struct.unpack(LIVE_FMT, buf)
-    if ver != 1:
-        raise ValueError(f"모르는 형식 버전 {ver}")
+    """포트 5 빠른 보고 (벤치 빌드 옵션 LIVE_REPORT_S — Core/Inc/app.h APP_LIVE_PORT).
+    N 초 동안 읽은 값의 평균 + 그때 누적. 링에 안 남고 다시 안 보냄.
+    형식 1 = 17 B, 형식 2 = 21 B (끝에 실제 부피 누적 — 가스계량기 눈금과 맞대는 용, 11/30)."""
+    if len(buf) not in (LIVE_LEN, LIVE_LEN2):
+        raise ValueError(f"길이가 {len(buf)} 바이트임 ({LIVE_LEN} · {LIVE_LEN2} 여야 함)")
+    ver, seq, dp, pg, flow, total, t, st, n = struct.unpack(LIVE_FMT, buf[:LIVE_LEN])
+    if (ver, len(buf)) not in ((1, LIVE_LEN), (2, LIVE_LEN2)):
+        raise ValueError(f"형식 버전 {ver} 과 길이 {len(buf)} 가 안 맞음")
+    total_m3 = struct.unpack(">I", buf[LIVE_LEN:])[0] / 10000.0 if ver == 2 else None
     return {"live_seq": seq, "dp_pa": dp / 20.0, "pg_pa": float(pg), "flow_nm3h": flow / 1000.0,
-            "total_nm3": total / 10000.0, "t_c": t / 10.0, "state": st, "flowing": bool(st & 1),
+            "total_nm3": total / 10000.0, "total_m3": total_m3, "t_c": t / 10.0, "state": st, "flowing": bool(st & 1),
             "zero_unset": bool(st & 2), "read_miss": bool(st & 4), "n": n}
 
 

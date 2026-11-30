@@ -51,10 +51,11 @@ int main(void)
                                                                          !F.key_down);
     ok("켜서 끌 때까지 1분 안 (등록 20 s 가정)", L.res.secs > 20u && L.res.secs < 60u);
     printf("       (걸린 시간 %u s)\n", (unsigned)L.res.secs);
-    uint8_t b[7];
-    lte_result_encode(&L.res, b);
-    ok("LoRa 로 올릴 7 바이트: 01 00 01 01 12 00 secs", b[0] == 1 && b[1] == 0 && b[2] == 1 && b[3] == 1 && b[4] == 18 &&
-                                                       ((b[5] << 8) | b[6]) == L.res.secs);
+    uint8_t b[LTE_RESULT_LEN];
+    ok("데이터 시험은 켜야만 (기본 꺼짐) → 데이터 '안 함' · ping 명령 없음", L.res.data == LTE_D_NONE && F.qping_cmds == 0);
+    ok("LoRa 로 올릴 11 바이트(형식 2): 02 00 01 01 12 secs 00 00 00 00", lte_result_encode(&L.res, b) == 11u && b[0] == 2 && b[1] == 0 &&
+                                                       b[2] == 1 && b[3] == 1 && b[4] == 18 && ((b[5] << 8) | b[6]) == L.res.secs &&
+                                                       b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0);
 
     printf("로밍(5) 도 등록으로 봄\n");
     fresh();
@@ -184,6 +185,53 @@ int main(void)
         held++;
     }
     ok("누름 3 s 이상 (최소 2 s)", held >= 3u);
+
+    printf("데이터 시험 (11/30): 등록 → APN → 데이터 연결 → ping → 닫기 → 끔\n");
+    fresh();
+    L.data_on = true;
+    lte_start(&L, now);
+    run(600);
+    ok("등록됨 · ping 4/4 · 평균 45 ms · IP 받음", L.res.code == LTE_R_OK && L.res.data == LTE_D_OK && L.res.ping_sent == 4u &&
+                                                   L.res.ping_rcvd == 4u && L.res.ping_ms == 45u && strcmp(L.res.ip, "10.64.12.7") == 0);
+    ok("연결 닫고(QIDEACT) AT+QPOWD 로 끔", F.qideact_cmds == 1 && !F.act_open && L.res.off == LTE_OFF_QPOWD && !F.on);
+    ok("켜서 끌 때까지 2분 안", L.res.secs < 120u);
+    lte_result_encode(&L.res, b);
+    ok("11 바이트: 데이터 1 · 보냄 4 · 받음 4 · 45 ms → 5 (10 ms 단위)", b[7] == 1 && b[8] == 4 && b[9] == 4 && b[10] == 5);
+
+    printf("데이터 시험: APN 거절\n");
+    fresh(); L.data_on = true; F.apn_reject = true;
+    lte_start(&L, now); run(600);
+    ok("등록은 됨 · 데이터 'APN 거절' · 연결 안 열어서 닫기 없음 · 꺼짐", L.res.code == LTE_R_OK && L.res.data == LTE_D_APN_FAIL &&
+                                                                         F.qideact_cmds == 0 && !F.on);
+
+    printf("데이터 시험: 데이터 연결 실패\n");
+    fresh(); L.data_on = true; F.act_fail = true;
+    lte_start(&L, now); run(600);
+    ok("데이터 '연결 못 엶' · ping 안 함 · 꺼짐", L.res.data == LTE_D_ACT_FAIL && F.qping_cmds == 0 && !F.on);
+
+    printf("데이터 시험: 데이터 연결이 끝내 대답 없음 (150 s)\n");
+    fresh(); L.data_on = true; F.act_delay = 100000;
+    lte_start(&L, now); run(900);
+    ok("150 s 뒤 '연결 못 엶' 으로 넘어가 꺼짐", L.res.data == LTE_D_ACT_FAIL && !F.on && L.res.secs < 260u);
+
+    printf("데이터 시험: ping 대답 없음 · ping 명령 없음\n");
+    fresh(); L.data_on = true; F.ping_lost = true;
+    lte_start(&L, now); run(600);
+    ok("ping 대답 없음 → 연결 닫고 끔", L.res.data == LTE_D_NO_REPLY && L.res.ping_rcvd == 0u && F.qideact_cmds == 1 && !F.on);
+    fresh(); L.data_on = true; F.no_qping = true;
+    lte_start(&L, now); run(600);
+    ok("ping 명령 거절 → 'ping 명령 안 됨' · 연결 닫고 끔", L.res.data == LTE_D_PING_ERR && F.qideact_cmds == 1 && !F.on);
+
+    printf("데이터 시험: 망 등록 못 하면 데이터 시험 안 함\n");
+    fresh(); L.data_on = true; F.reg_after = 100000;
+    lte_start(&L, now); run(900);
+    ok("등록 안 됨 → 데이터 '안 함' · APN 안 보냄", L.res.code == LTE_R_NO_NET && L.res.data == LTE_D_NONE && F.qping_cmds == 0);
+
+    printf("데이터 시험 중 멈춤 (셀 낮음 등)\n");
+    fresh(); L.data_on = true; F.act_delay = 100000;
+    lte_start(&L, now); run(40);
+    lte_stop(&L); run(600);
+    ok("'중간에 멈춤' · 데이터도 '중간에 멈춤' · AT+QPOWD 로 끔", L.res.code == LTE_R_ABORTED && L.res.data == LTE_D_ABORTED && !F.on);
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
     return fails ? 1 : 0;

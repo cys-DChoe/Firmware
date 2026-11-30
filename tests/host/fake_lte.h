@@ -18,6 +18,13 @@ typedef struct {
     uint32_t qpowd_delay;          /* AT+QPOWD 뒤 꺼질 때까지 초 (보통 3, 망 상태에 따라 길어짐) */
     uint8_t creg_stat;             /* 2G 등록 상태 (+CREG) — 0 = 안 됨 */
     bool qpowd_ignored, key_off_ignored, key_ignored_until_reset;
+    /* 데이터 시험 (11/30) */
+    bool apn_reject, act_fail, no_qping, ping_lost;   /* APN 거절 · 연결 실패 · QPING 없음 · 대답 없음 */
+    uint32_t act_delay;            /* AT+QIACT 가 OK 까지 걸리는 초 */
+    uint32_t act_ok_at;            /* 이 시각에 OK (0 = 없음) */
+    bool act_open, ping_due;
+    uint32_t ping_at;
+    int qping_cmds, qideact_cmds;
     int presses, resets, cmds;
     char rx[512];
     int rx_head, rx_tail;

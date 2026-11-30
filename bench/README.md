@@ -41,6 +41,9 @@
 > - 보고 풀기는 `tools/report_decode.py` 를 그대로 씀(`deploy_mac.sh` 가 실행본 옆으로 복사). 살아 있는지 보기 `curl http://127.0.0.1:8091/`.
 > - 페이지 고치기: `claude-page/web/breadboard.tpl.html` → `~/bench/pagebuild-venv/bin/python claude-page/web/build_page.py`(fonttools · brotli, 글꼴 원본은 `web/fonts/` 에 받아 둠 · git 에는 안 올림). 템플릿은 11/30 에 올라가 있던 아티팩트 판(11/23 윈도우에서 고친 한 점 고정 교정 표)으로 맞춰 놓았음.
 > - 페이지 서버 코드를 고치면 Claude 데스크톱 앱을 완전히 껐다 켜야 새 코드가 돎.
+>
+> **11/30 벤치 Nucleo 를 걷어냄.** 실시간 페이지는 가스 계량기 LoRa 모니터로 바뀜: `claude-page/meter_server.py`(MCP 서버 `gasmeter-lora`, 수신기 파일만 읽음, 도구 `get_meter`) + `claude-page/web/meter.tpl.html` → `meter.html`. 옛 `breadboard_server.py` · `breadboard.html` 은 지움(git 기록에 있음). 맥의 브로커 · 수집기 launchd 는 끄고 plist 를 `~/bench/disabled/` 로 옮김(Claude 앱 설정 백업도 거기). 위의 Nucleo · 브로커 · 수집기 안내는 옛 기록으로 남김.
+> - 구간 적산 타이머: 계량기 누적의 차(시작 뒤 첫 보고 → 끝 시각 뒤 첫 보고). 5초 빠른 보고(형식 2)엔 실제 부피 누적도 있어 가스계량기 L 과 바로 비교함.
 
 ---
 

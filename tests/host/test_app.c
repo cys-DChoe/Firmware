@@ -1376,7 +1376,13 @@ int main(int argc, char **argv)
             }
         }
         const int dp20 = (int16_t)((lb[3] << 8) | lb[4]);
-        ok("포트 5 · 17 바이트로 보냄", found);
+        ok("포트 5 · 21 바이트로 보냄 (형식 2)", found && lb[0] == 2u);
+        {
+            const uint32_t tm = ((uint32_t)lb[17] << 24) | ((uint32_t)lb[18] << 16) | ((uint32_t)lb[19] << 8) | lb[20];
+            const uint32_t tn = ((uint32_t)lb[9] << 24) | ((uint32_t)lb[10] << 16) | ((uint32_t)lb[11] << 8) | lb[12];
+            ok("실제 부피 누적이 실리고 표준 누적과 다름 (흐르는 중)", found && tm > 0u && tm != tn &&
+                                                                     labs((long)tm - (long)(A.meter.total_m3 * 10000.0 + 0.5)) <= 20);
+        }
         ok("빠른 보고: 차압 40 Pa · 흐름 비트 · 유량 > 0 · 읽은 수 4–6", found && abs(dp20 - 800) <= 1 && (lb[15] & 1u) &&
                                                                           ((lb[7] << 8) | lb[8]) > 0 && lb[16] >= 4u && lb[16] <= 6u);
 
@@ -1401,9 +1407,10 @@ int main(int argc, char **argv)
                                                                  A.resends == r0 && A.live_sent >= ls0 + 1u);
 
         uint8_t v[APP_LIVE_LEN];
-        app_live_encode(v, 0x1234u, -1.25, 1279.0, 0.095, 0.0736, 26.9, 0x03u, 5u);
-        static const uint8_t want[APP_LIVE_LEN] = {1, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F,
-                                                   0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05};
+        app_live_encode(v, 0x1234u, -1.25, 1279.0, 0.095, 0.0736, 26.9, 0x03u, 5u, 0.0812);
+        static const uint8_t want[APP_LIVE_LEN] = {2, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F,
+                                                   0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05,
+                                                   0x00, 0x00, 0x03, 0x2C};
         ok("묶기: 정해진 바이트와 같음 (서버 풀기 대조용)", memcmp(v, want, APP_LIVE_LEN) == 0);
 
         app_set_live(&A, 0u);

@@ -380,6 +380,9 @@ bool app_downlink(app_t *a, uint8_t port, const uint8_t *d, uint8_t len)
 void app_set_lte(app_t *a, lte_t *lte)
 {
     a->lte = lte;
+    if (lte != NULL) {
+        lte->data_on = true;                /* 11/30: LTE 시험은 데이터(ping)까지 */
+    }
 }
 
 bool app_lte_test(app_t *a)
@@ -430,10 +433,12 @@ static void lte_work(app_t *a, bool report)
         a->lte->done = false;
         a->lte_last = a->lte->res;
         a->lte_report_pending = report;
-        char m[96];
-        snprintf(m, sizeof(m), "LTE: %s · 신호 %u · %s · %u s%s", lte_code_name(a->lte_last.code),
+        char m[160];
+        snprintf(m, sizeof(m), "LTE: %s · 신호 %u · %s · %u s%s · 데이터 %s (ping %u/%u · %u ms · IP %s)", lte_code_name(a->lte_last.code),
                  (unsigned)a->lte_last.csq, a->lte_last.oper, (unsigned)a->lte_last.secs,
-                 a->lte_last.off == LTE_OFF_FAILED ? " · 못 끔!" : "");
+                 a->lte_last.off == LTE_OFF_FAILED ? " · 못 끔!" : "", lte_data_name(a->lte_last.data),
+                 (unsigned)a->lte_last.ping_rcvd, (unsigned)a->lte_last.ping_sent, (unsigned)a->lte_last.ping_ms,
+                 a->lte_last.ip[0] ? a->lte_last.ip : "-");
         say(a, m);
     }
 }
@@ -841,7 +846,7 @@ static void lora_work(app_t *a, uint32_t now)
         return;                             /* 쉬는 중엔 마지막 보고만 — 밀린 기록 · LTE 결과는 다시 켠 뒤 (11/18 검수) */
     }
     if (a->lte_report_pending) {
-        uint8_t b[7];
+        uint8_t b[LTE_RESULT_LEN];
         const size_t n = lte_result_encode(&a->lte_last, b);
         const rak_err_t se = rak_send_start(a->rak, APP_LTE_PORT, b, n);
         if (se == RAK_OK) {
@@ -1117,16 +1122,22 @@ static int32_t clamp_i(double v, int32_t lo, int32_t hi)
     return r < (double)lo ? lo : r > (double)hi ? hi : (int32_t)r;
 }
 
+static uint32_t u32_tenth_l(double m3)
+{
+    const double v = m3 * 10000.0;          /* 0.1 L 단위 */
+    return !(v > 0.0) ? 0u : v >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)(v + 0.5);
+}
+
 size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, double pg_pa, double flow_nm3h, double total_nm3,
-                       double t_c, uint8_t state, uint8_t n)
+                       double t_c, uint8_t state, uint8_t n, double total_m3)
 {
     const int32_t dp = clamp_i(dp_pa * 20.0, -32767, 32767);
     const int32_t pg = clamp_i(pg_pa, -32767, 32767);
     const int32_t fl = clamp_i(flow_nm3h * 1000.0, 0, 65535);
     const int32_t tt = clamp_i(t_c * 10.0, -32767, 32767);
-    const double tl = total_nm3 * 10000.0;
-    const uint32_t tot = !(tl > 0.0) ? 0u : tl >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)(tl + 0.5);
-    o[0] = 1u;
+    const uint32_t tot = u32_tenth_l(total_nm3);
+    const uint32_t totm = u32_tenth_l(total_m3);
+    o[0] = 2u;
     o[1] = (uint8_t)(seq >> 8);
     o[2] = (uint8_t)seq;
     o[3] = (uint8_t)((uint16_t)dp >> 8);
@@ -1143,6 +1154,10 @@ size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, doub
     o[14] = (uint8_t)tt;
     o[15] = state;
     o[16] = n;
+    o[17] = (uint8_t)(totm >> 24);
+    o[18] = (uint8_t)(totm >> 16);
+    o[19] = (uint8_t)(totm >> 8);
+    o[20] = (uint8_t)totm;
     return APP_LIVE_LEN;
 }
 
@@ -1179,7 +1194,7 @@ static bool live_work(app_t *a, uint32_t now)
     if (a->live_miss) st |= 0x04u;
     uint8_t b[APP_LIVE_LEN];
     (void)app_live_encode(b, a->live_seq, a->live_dp_sum / n, a->live_pg_sum / n, a->live_flow_sum / n, a->meter.total_nm3,
-                          a->live_t_sum / n, st, (uint8_t)(a->live_n > 255u ? 255u : a->live_n));
+                          a->live_t_sum / n, st, (uint8_t)(a->live_n > 255u ? 255u : a->live_n), a->meter.total_m3);
     a->live_next_s = now + a->live_s;      /* 실패해도 다음 차례까지 기다림 */
     const rak_err_t se = rak_send_start(a->rak, APP_LIVE_PORT, b, APP_LIVE_LEN);
     if (se != RAK_OK) {

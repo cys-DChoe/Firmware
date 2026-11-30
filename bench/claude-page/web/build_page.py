@@ -1,10 +1,10 @@
-"""breadboard.tpl.html → ../breadboard.html (아티팩트로 올리는 파일).
+"""meter.tpl.html → ../meter.html (아티팩트로 올리는 파일, 11/30 부터 가스 계량기 LoRa 모니터).
 
 - 글꼴: 샘튼 브랜드 글꼴 Pretendard GOV(가변, OFL) 를 페이지에 쓰인 글자만 남겨 woff2 data URI 로 넣음.
   아티팩트는 Google Fonts 말고 다른 글꼴 주소를 못 쓰기 때문. 글자 목록은 이 템플릿 + MCP 서버 코드(서버가 보내는 안내 문구) + ASCII.
 - 로고: 브랜드 가이드 PDF 에서 뽑은 샘튼 마크 · 글자 벡터(samton_logo_paths.txt).
 
-실행:  .venv\\Scripts\\python.exe web\\build_page.py   (fonttools, brotli 필요)
+실행:  ~/bench/pagebuild-venv/bin/python web/build_page.py   (fonttools, brotli 필요)
 """
 
 import base64
@@ -15,11 +15,11 @@ from fontTools import subset
 from fontTools.ttLib import TTFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TPL = os.path.join(HERE, "breadboard.tpl.html")
-OUT = os.path.join(HERE, "..", "breadboard.html")
+TPL = os.path.join(HERE, "meter.tpl.html")
+OUT = os.path.join(HERE, "..", "meter.html")
 FONT = os.path.join(HERE, "fonts", "PretendardGOVVariable.woff2")
 LOGO = os.path.join(HERE, "samton_logo_paths.txt")
-EXTRA_TEXT = [os.path.join(HERE, "..", "breadboard_server.py")]
+EXTRA_TEXT = [os.path.join(HERE, "..", "meter_server.py")]
 
 
 def logo_paths():

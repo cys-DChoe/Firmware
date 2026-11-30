@@ -1,0 +1,1198 @@
+<title>가스 계량기 모니터</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+  @font-face { font-family: "Pretendard GOV"; src: url("data:font/woff2;base64,__FONT__") format("woff2"); font-weight: 300 700; font-style: normal; font-display: swap; }
+  /* 가스 계량기(PCB3_2 …) LoRa 보고 모니터 (11/30, 벤치 Nucleo 페이지를 대신함).
+     레이아웃: 위 띠 → 왼쪽 채널 목록 + 구간 적산 타이머 / 오른쪽 큰 그래프 → 계량기 칸(1분 보고 · LTE 시험).
+     샘튼 브랜드 가이드: 짙은 네이비 바탕(#081521 · #0c1f3b · #133254), 흰 글자(#fafcfe), 글꼴 Pretendard GOV. 밝은 테마는 Cloud 바탕에 네이비 글자. */
+  :root {
+    --bg: #081521;
+    --panel: #0c1f3b;
+    --panel-2: #133254;
+    --line: #1c3656;
+    --fg: #fafcfe;
+    --muted: #8fa3bd;
+    --accent: #a6c8ef;
+    --accent-ink: #081521;
+    --ok: #5cc993;
+    --warn: #e8b552;
+    --bad: #f2867d;
+    --shadow: rgba(0, 0, 0, 0.45);
+    --sans: "Pretendard GOV", "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f3f5f9; --panel: #ffffff; --panel-2: #e5ebf4; --line: #dce3ed; --fg: #0c1f3b; --muted: #5b6d86;
+      --accent: #133254; --accent-ink: #fafcfe; --ok: #1b7d4a; --warn: #956609; --bad: #b83333; --shadow: rgba(12, 31, 59, 0.16);
+      color-scheme: light;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f3f5f9; --panel: #ffffff; --panel-2: #e5ebf4; --line: #dce3ed; --fg: #0c1f3b; --muted: #5b6d86;
+    --accent: #133254; --accent-ink: #fafcfe; --ok: #1b7d4a; --warn: #956609; --bad: #b83333; --shadow: rgba(12, 31, 59, 0.16);
+    color-scheme: light;
+  }
+  body { background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 14px; line-height: 1.5; }
+  .num { font-variant-numeric: tabular-nums; }
+  .eyebrow { margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+
+  .app { max-width: 1240px; margin: 0 auto; padding-block: 20px 40px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: grid; gap: 16px; }
+
+  /* 위 띠 */
+  .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+  .brand svg { height: 24px; width: auto; flex: none; color: var(--fg); display: block; }
+  .brand .sep { width: 1px; height: 30px; background: var(--line); flex: none; }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .brand p { margin: 0; font-size: 12px; color: var(--muted); }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--panel); color: var(--muted); border: 1px solid var(--line); }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .pill[data-state="live"] { color: var(--ok); }
+  .pill[data-state="live"]::before { animation: beat 2s ease-in-out infinite; }
+  .pill[data-state="stale"], .pill[data-state="approval"] { color: var(--warn); }
+  .pill[data-state="error"], .pill[data-state="offline"] { color: var(--bad); }
+  @keyframes beat { 50% { opacity: 0.35; } }
+  .btn { font: inherit; font-size: 13px; font-weight: 600; padding: 6px 13px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); color: var(--fg); cursor: pointer; }
+  .btn:hover:not(:disabled) { border-color: var(--muted); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn.primary, .btn[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .banner { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 12px 16px; display: grid; gap: 6px; }
+  .banner::before { content: ""; width: 28px; height: 3px; border-radius: 2px; background: var(--warn); }
+  .banner[data-tone="bad"]::before { background: var(--bad); }
+  .banner[data-tone="info"]::before { background: var(--accent); }
+  .banner strong { font-weight: 600; }
+  .banner p { margin: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .banner .actions { display: flex; gap: 8px; }
+
+  /* 본문: 채널 목록 + 큰 그래프 */
+  .body { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 16px; align-items: stretch; }
+  .rail { background: var(--panel); border-radius: 16px; padding: 14px 10px 12px; display: grid; gap: 8px; align-content: start; min-width: 0; }
+  .rail .eyebrow { padding: 0 8px; }
+  .rail ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+  .ch { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; align-items: center; text-align: left; padding: 10px; border-radius: 11px; border: 1px solid transparent; background: transparent; color: var(--fg); font: inherit; cursor: pointer; }
+  .ch:hover { border-color: var(--line); }
+  .ch[aria-pressed="true"] { background: var(--panel-2); }
+  .ch .nm { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; min-width: 0; white-space: nowrap; }
+  .ch .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+  .ch .dot[data-tone="ok"] { background: var(--ok); }
+  .ch .dot[data-tone="warn"] { background: var(--warn); }
+  .ch .dot[data-tone="bad"] { background: var(--bad); }
+  .ch .v { font-weight: 600; font-size: 15px; text-align: right; white-space: nowrap; }
+  .ch .v small { font-size: 11px; font-weight: 500; color: var(--muted); margin-left: 3px; }
+  .ch .sb { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ch svg { width: 68px; height: 20px; justify-self: end; display: block; color: var(--accent); overflow: visible; }
+  /* 채널 목록 아래 구간 적산 타이머 */
+  .tmr { border-top: 1px solid var(--line); margin-top: 2px; padding: 10px 8px 0; display: grid; gap: 8px; min-width: 0; }
+  .tmr-h { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .tmr-h .eyebrow { padding: 0; }
+  .tmr-st { font-size: 11px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+  .tmr-st[data-tone="run"] { color: var(--ok); }
+  .tmr-st[data-tone="end"] { color: var(--accent); }
+  .ranges.tmr-pre { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)) 44px; align-items: center; }
+  .ranges.tmr-pre button { padding: 4px 0; font-size: 11.5px; white-space: nowrap; }
+  .ranges button:disabled { opacity: 0.45; cursor: default; }
+  .tm-in { display: block; }
+  .tm-in input { font: inherit; font-size: 12px; font-weight: 600; width: 100%; box-sizing: border-box; padding: 3px 4px; text-align: center; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--fg); font-variant-numeric: tabular-nums; -moz-appearance: textfield; }
+  .tm-in input::-webkit-outer-spin-button, .tm-in input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  .tm-in input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tmr-clock { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .tm-time { font-size: 28px; font-weight: 600; letter-spacing: -0.02em; line-height: 1; }
+  .tmr-btns { display: flex; gap: 6px; }
+  .tmr-btns .btn { padding: 5px 11px; font-size: 12px; white-space: nowrap; }
+  .tm-bar { height: 3px; border-radius: 2px; background: var(--bg); overflow: hidden; }
+  .tm-bar i { display: block; height: 100%; width: 0; background: var(--accent); }
+  .tmr-note { margin: -2px 0 0; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+  .tmr-note.warn { color: var(--warn); }
+  .tmr-res { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border-radius: 10px; overflow: hidden; }
+  .tmr-res > div { background: var(--bg); padding: 7px 9px; display: grid; gap: 1px; min-width: 0; }
+  .tmr-res span { font-size: 10.5px; font-weight: 600; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tmr-res b { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tmr-res small { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tmr-res small.warn { color: var(--warn); }
+  .tmr-res b.pos { color: var(--warn); } .tmr-res b.neg { color: var(--accent); }
+  .tmr-meter { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+  .tmr-meter input { font: inherit; font-size: 13px; font-weight: 600; width: 100%; box-sizing: border-box; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font-variant-numeric: tabular-nums; text-align: right; }
+  .tmr-meter input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tmr-save { display: grid; }
+  .tmr-save .btn { padding: 6px 10px; font-size: 12px; white-space: nowrap; }
+
+  .focus { background: var(--panel); border-radius: 16px; padding: 20px 20px 16px; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: 16px; min-width: 0; }
+  .focus-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px 16px; }
+  .focus-head > div:first-child { display: grid; gap: 4px; min-width: 0; }
+  .big { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+  .big .val { font-size: 46px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.05; }
+  .big .unit { font-size: 17px; font-weight: 500; color: var(--muted); }
+  .chg { font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 7px; background: var(--panel-2); color: var(--fg); align-self: center; white-space: nowrap; }
+  .f-sub { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  .f-sub b { color: var(--fg); font-weight: 600; }
+  .ranges { display: inline-flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--bg); }
+  .ranges button { font: inherit; font-size: 12px; font-weight: 600; padding: 5px 11px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+  .ranges button:hover { color: var(--fg); }
+  .ranges button[aria-pressed="true"] { background: var(--panel-2); color: var(--fg); }
+
+  .stats { margin: 0; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px; background: var(--line); border-block: 1px solid var(--line); }
+  .stats > div { background: var(--panel); padding: 10px 12px; min-width: 0; }
+  .stats dt { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }
+  .stats dd { margin: 2px 0 0; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .chart-wrap { position: relative; min-width: 0; min-height: 340px; }
+  #chart { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; touch-action: pan-y; }
+  .brush-box { display: grid; gap: 6px; }
+  .brush-h { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: 12px; color: var(--muted); }
+  #brush { width: 100%; height: 52px; display: block; border-radius: 9px; background: var(--bg); touch-action: none; cursor: crosshair; }
+
+  .tip { position: absolute; z-index: 20; pointer-events: none; width: 252px; background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; font-size: 12px; line-height: 1.45; box-shadow: 0 12px 32px var(--shadow); }
+  .tip h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; gap: 10px; }
+  .tip h3 span { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+  .tip dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; }
+  .tip dt { color: var(--muted); white-space: nowrap; }
+  .tip dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  .tip hr { grid-column: 1 / -1; border: 0; border-top: 1px solid var(--line); margin: 4px 0; width: 100%; }
+  .tip dd.em { font-size: 15px; font-weight: 700; }
+
+  .tile { background: var(--panel); border-radius: 16px; padding: 16px; display: grid; gap: 6px; align-content: start; min-width: 0; }
+  .tile .tv { font-size: 24px; font-weight: 600; letter-spacing: -0.015em; line-height: 1.2; }
+  .tile .tv small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .tile .ts { margin: 0; font-size: 12px; color: var(--muted); }
+  .tile .ts b { color: var(--fg); font-weight: 600; }
+
+  section.hist { background: var(--panel); border-radius: 16px; padding: 16px; display: grid; gap: 8px; min-width: 0; }
+  section.hist h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .hist-note { margin: 0; font-size: 12px; color: var(--muted); }
+  .table-wrap { overflow: auto; max-height: 360px; }
+  .table-wrap thead th { position: sticky; top: 0; background: var(--panel); }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 6px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { font-weight: 600; color: var(--muted); font-size: 11px; letter-spacing: 0.04em; }
+  tr:last-child td { border-bottom: none; }
+  td.pv { font-weight: 600; }
+  td.empty { text-align: center; color: var(--muted); padding: 18px; }
+  /* 계량기 칸 */
+  .lora-h { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+  .lora-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .lora-tiles .tile { background: var(--panel-2); border-radius: 12px; padding: 12px 14px; }
+  .lora-flags { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+  .lora-flags li { font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .lora-flags li[data-tone="ok"] { color: var(--ok); border-color: currentColor; }
+  .lora-flags li[data-tone="warn"] { color: var(--warn); border-color: currentColor; }
+  .lora-flags li[data-tone="bad"] { color: var(--bad); border-color: currentColor; }
+  .lora td.st { white-space: normal; min-width: 150px; color: var(--muted); }
+  .lte { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .lte-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .lte .tv { font-size: 20px; }
+  .lte .tv.ok { color: var(--ok); } .lte .tv.bad { color: var(--bad); }
+  .lte-tbl { max-height: 220px; }
+  .lte .lora-tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  footer { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; align-items: center; }
+  footer p { margin: 0; max-width: 820px; }
+  footer code { font-family: var(--mono); font-size: 11.5px; }
+  footer svg { height: 14px; width: auto; color: var(--muted); }
+
+  @media (max-width: 1000px) { .lora-tiles, .lte .lora-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 880px) {
+    .body { grid-template-columns: minmax(0, 1fr); }
+    .rail ul { display: flex; overflow-x: auto; padding-bottom: 4px; scroll-snap-type: x proximity; }
+    .rail li { flex: 0 0 210px; scroll-snap-align: start; }
+    .tmr { max-width: 460px; }
+    .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 560px) {
+    .lora-tiles, .lte .lora-tiles { grid-template-columns: minmax(0, 1fr); }
+    .big .val { font-size: 38px; }
+    .chart-wrap { min-height: 250px; }
+    .focus { padding: 16px 14px 14px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .pill[data-state="live"]::before { animation: none; } }
+</style>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <g id="samton-mark"><path fill="currentColor" d="__MARK__"/></g>
+    <g id="samton-word"><path fill="currentColor" d="__WORD__"/></g>
+  </defs>
+</svg>
+
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 285.1 60.6" role="img" aria-label="Samton"><use href="#samton-mark"/><use href="#samton-word" x="76" y="8.8"/></svg>
+      <span class="sep"></span>
+      <div>
+        <h1>가스 계량기 모니터</h1>
+        <p id="src-sub">계량기 LoRa 보고 기다리는 중</p>
+      </div>
+    </div>
+    <div class="controls">
+      <span class="pill" id="conn" data-state="offline">연결 전</span>
+    </div>
+  </header>
+
+  <div class="banner" id="banner" hidden></div>
+
+  <div class="body">
+    <aside class="rail" aria-label="채널">
+      <p class="eyebrow">채널</p>
+      <ul id="rail"></ul>
+      <section class="tmr" id="timer" aria-label="구간 적산 타이머">
+        <div class="tmr-h"><p class="eyebrow">구간 적산 타이머</p><span class="tmr-st" id="tm-state">대기</span></div>
+        <div class="tmr-pre ranges" role="group" aria-label="잴 시간" id="tm-presets">
+          <button type="button" data-min="1">1분</button>
+          <button type="button" data-min="5">5분</button>
+          <button type="button" data-min="10">10분</button>
+          <button type="button" data-min="30">30분</button>
+          <button type="button" data-min="60">60분</button>
+          <label class="tm-in" title="직접 넣기 (분)"><input id="tm-min" type="number" min="0.1" max="1440" step="0.5" value="5" inputmode="decimal" aria-label="직접 넣기 (분)"></label>
+        </div>
+        <div class="tmr-clock">
+          <div class="tm-time num" id="tm-time">05:00</div>
+          <div class="tmr-btns">
+            <button type="button" class="btn primary" id="tm-start">시작</button>
+            <button type="button" class="btn" id="tm-stop" hidden>멈춤</button>
+            <button type="button" class="btn" id="tm-clear" hidden>지우기</button>
+          </div>
+        </div>
+        <div class="tm-bar"><i id="tm-bar"></i></div>
+        <p class="tmr-note num" id="tm-span">시작을 누르면 그 뒤 첫 보고부터 셈</p>
+        <div class="tmr-res num">
+          <div><span>적산 · 실제 부피</span><b id="tm-m3">—</b><small id="tm-nm3">—</small></div>
+          <div><span>평균 유량</span><b id="tm-q">—</b><small id="tm-qn">—</small></div>
+          <div><span>잰 구간 (보고 기준)</span><b id="tm-dur">—</b><small id="tm-edge">—</small></div>
+          <div><span>보고</span><b id="tm-n">—</b><small id="tm-miss">—</small></div>
+        </div>
+        <div class="tmr-meter" id="tm-meter-row" hidden>
+          <label class="tm-in" for="tm-meter">계량기 실제</label>
+          <input id="tm-meter" type="number" min="0" step="0.1" inputmode="decimal" placeholder="적산 L" aria-label="가스계량기 실제 적산 (L)">
+          <span class="tm-in">L</span>
+        </div>
+        <div class="tmr-res num" id="tm-err-row" hidden>
+          <div><span>오차</span><b id="tm-e">—</b><small id="tm-e-d">—</small></div>
+          <div><span>기준 한계</span><b id="tm-lim">—</b><small id="tm-lim-d">눈금 ±0.1 L 두 번</small></div>
+        </div>
+        <div class="tmr-save" id="tm-save-row" hidden>
+          <button type="button" class="btn" id="tm-save">CSV 저장</button>
+        </div>
+        <p class="tmr-note" id="tm-note" hidden></p>
+      </section>
+    </aside>
+
+    <main class="focus" aria-live="off">
+      <div class="focus-head">
+        <div>
+          <p class="eyebrow" id="f-eyebrow">—</p>
+          <div class="big"><span class="val num" id="f-val">—</span><span class="unit" id="f-unit"></span><span class="chg num" id="f-chg" hidden></span></div>
+          <p class="f-sub num" id="f-sub">보고를 기다리는 중</p>
+        </div>
+        <div class="ranges" id="view-ranges" role="group" aria-label="보는 구간"></div>
+      </div>
+      <dl class="stats num">
+        <div><dt>구간 시작</dt><dd id="s-open">—</dd></div>
+        <div><dt>최저</dt><dd id="s-low">—</dd></div>
+        <div><dt>최고</dt><dd id="s-high">—</dd></div>
+        <div><dt>평균</dt><dd id="s-mean">—</dd></div>
+        <div><dt>표준편차</dt><dd id="s-sd">—</dd></div>
+        <div><dt id="s-x-k">보고</dt><dd id="s-x">—</dd></div>
+      </dl>
+      <div class="chart-wrap"><canvas id="chart" aria-label="선택한 채널의 추이 그래프"></canvas></div>
+      <div class="brush-box">
+        <div class="brush-h num"><span>구간 선택 · 막대를 끌어 옮기거나, 빈 곳을 끌어 새로 고름</span><span id="brush-lbl">—</span></div>
+        <canvas id="brush" aria-label="전체 기록 중 보는 구간"></canvas>
+      </div>
+    </main>
+  </div>
+
+  <section class="hist lora" id="lora" aria-label="계량기">
+    <div class="lora-h"><h2>계량기 (LoRa · LTE) · <span id="lo-name">보고 기다리는 중</span></h2><span class="pill" id="lo-conn" data-state="offline">보고 없음</span></div>
+    <p class="hist-note">계량기 보드가 LoRa 로 1분마다 보내는 보고. 유량 · 누적은 계량기가 직접 계산한 표준상태(0 °C · 1기압) 값.</p>
+    <div class="lora-tiles">
+      <div class="tile"><p class="eyebrow">누적 · 표준상태</p><div class="tv num"><span id="lo-total">—</span><small>NL</small></div><p class="ts num">유량 <b id="lo-flow">—</b> NL/h</p></div>
+      <div class="tile"><p class="eyebrow">차압</p><div class="tv num"><span id="lo-dp">—</span><small>Pa</small></div><p class="ts num">정압 <b id="lo-pg">—</b> Pa · 온도 <b id="lo-t">—</b> °C</p></div>
+      <div class="tile"><p class="eyebrow">배터리</p><div class="tv num"><span id="lo-batt">—</span><small>V</small></div><p class="ts num">신호 <b id="lo-rssi">—</b> dBm · SNR <b id="lo-snr">—</b> dB</p></div>
+      <div class="tile"><p class="eyebrow">보고 번호</p><div class="tv num"><span id="lo-seq">—</span></div><p class="ts num" id="lo-sub">마지막 보고 기준</p></div>
+    </div>
+    <ul class="lora-flags" id="lo-flags" aria-label="계량기 상태"></ul>
+    <div class="lte" id="lte">
+      <div class="lte-h"><p class="eyebrow">LTE 모듈 (EG915U) · 마지막 시험</p><span class="pill" id="lte-conn" data-state="offline">결과 없음</span></div>
+      <div class="lora-tiles">
+        <div class="tile"><p class="eyebrow">결과</p><div class="tv" id="lte-res">—</div><p class="ts num" id="lte-when">아직 받은 결과 없음</p></div>
+        <div class="tile"><p class="eyebrow">신호</p><div class="tv num"><span id="lte-dbm">—</span><small>dBm</small></div><p class="ts num">CSQ <b id="lte-csq">—</b></p></div>
+        <div class="tile"><p class="eyebrow">망 등록</p><div class="tv" id="lte-reg">—</div><p class="ts num" id="lte-reg-sub">—</p></div>
+        <div class="tile"><p class="eyebrow">데이터 (ping)</p><div class="tv" id="lte-data">—</div><p class="ts num" id="lte-ping">—</p></div>
+        <div class="tile"><p class="eyebrow">켜서 끄기까지</p><div class="tv num"><span id="lte-secs">—</span><small>초</small></div><p class="ts" id="lte-off">—</p></div>
+      </div>
+      <p class="hist-note">계량기가 LTE 를 켜서 망 등록 → 데이터 연결(APN data.mono) → 8.8.8.8 로 ping 4번 → 닫고 끈 결과임(1차는 LoRa 만 씀, 11/30 펌웨어부터 ping 까지). 시험은 ChirpStack 의 이 기기 Queue 에 포트 10 · 16진 02 를 넣으면 다음 LoRa 보고 뒤 한 번 함.</p>
+      <div class="table-wrap lte-tbl" id="lte-tbl" hidden>
+        <table>
+          <thead><tr><th>받은 시각</th><th>결과</th><th>신호 dBm</th><th>망 등록</th><th>데이터</th><th>ping</th><th>걸린 초</th><th>끈 방법</th></tr></thead>
+          <tbody id="lte-rows"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>받은 시각</th><th>번호</th><th>누적 NL</th><th>유량 NL/h</th><th>차압 Pa</th><th>정압 Pa</th><th>온도 °C</th><th>배터리 V</th><th>신호 dBm</th><th>상태</th></tr></thead>
+        <tbody id="lo-rows"><tr><td class="empty" colspan="10">아직 받은 보고 없음</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <p>계량기 → LoRa → 게이트웨이(ChirpStack) → 이 맥의 수신기 → <code>gasmeter-lora</code> MCP 서버 → 이 페이지. 페이지 주인이 Claude 데스크톱 앱에서 열어 두면 2초마다 새 보고를 받아 이 아티팩트의 공유 저장소에 올리고, 공유받은 사람은 그 값을 봄. 5초 빠른 보고는 계량기를 시험 빌드로 구웠을 때만 옴.</p>
+    <svg viewBox="0 0 285.1 60.6" role="img" aria-label="Samton"><use href="#samton-mark"/><use href="#samton-word" x="76" y="8.8"/></svg>
+  </footer>
+</div>
+
+<script>
+(() => {
+  const SERVER = "host:gasmeter-lora", TOOL = "get_meter";
+  const POLL_MS = 2000;                    /* 서버(맥 파일)를 읽는 간격 */
+  const LIVE_FRESH_MS = 120000;            /* 빠른 보고가 이 안에 왔으면 위쪽은 빠른 보고(5초)로 그림 */
+  const LIVE_KEEP = 720, MIN_KEEP = 240;   /* 페이지가 쥐고 있는 보고 수 (5초 1시간 · 1분 4시간) */
+  const SHARED_DOC = "live/lora", TIMER_DOC = "live/timer2", CMD_DOC = "live/timer2-cmd";
+  const $ = (id) => document.getElementById(id);
+
+  /* 채널: fast = 빠른 보고가 있으면 5초 점(없으면 1분 보고), slow = 늘 1분 보고에서.
+     get = 보고 한 줄에서 값. opt = 값이 하나도 없으면 목록에서 숨김 (PCB3_2 에 없는 센서 · 다음 판 PCB3_3 용) */
+  const CH = {
+    pg: { title: "ABP2 정압", name: "ABP2 정압", kind: "게이지압", unit: "Pa", d: 0, minSpan: 5, fast: true, get: (r) => r.pg_pa },
+    dp: { title: "HSC 차압", name: "HSC 차압", kind: "벤투리 차압", unit: "Pa", d: 2, minSpan: 1, fast: true, get: (r) => r.dp_pa },
+    flow: { title: "유량", name: "유량", kind: "표준상태", unit: "Nm³/h", d: 3, minSpan: 0.02, fast: true, flow: true, get: (r) => r.flow_nm3h },
+    t: { title: "가스 온도", name: "온도", kind: "계산에 쓴 온도", unit: "°C", d: 1, minSpan: 0.5, fast: true, get: (r) => r.t_c },
+    batt: { title: "배터리", name: "배터리", kind: "셀 전압", unit: "V", d: 2, minSpan: 0.05, get: (r) => (typeof r.batt_mv === "number" ? r.batt_mv / 1000 : null) },
+    patm: { title: "대기압", name: "대기압", kind: "기압계", unit: "Pa", d: 0, group: true, minSpan: 20, get: (r) => r.patm_pa },
+    sdp: { title: "SDP810 차압", name: "SDP810", kind: "비교용 차압", unit: "Pa", d: 2, minSpan: 1, opt: true, get: (r) => r.sdp810_pa },
+    probe: { title: "DS18B20 가스 온도", name: "DS18B20", kind: "관 속 온도", unit: "°C", d: 2, minSpan: 0.5, opt: true, get: (r) => r.ds18b20_c },
+  };
+  const KEYS = Object.keys(CH);
+  const emptySeries = () => Object.fromEntries(KEYS.map((k) => [k, []]));
+  const LIVE_SPANS = [[60000, "1분"], [180000, "3분"], [600000, "10분"], [1800000, "30분"], [Infinity, "전체"]];
+  const MIN_SPANS = [[600000, "10분"], [1800000, "30분"], [3600000, "1시간"], [10800000, "3시간"], [Infinity, "전체"]];
+  const FLAG = { FLOWING: ["흐름 있음", "ok"], VENTING: ["방출 중", "warn"], DEPLETED: ["고갈", "warn"], LEAK_B: ["누설 의심", "bad"], OUT_OF_RANGE: ["센서 범위 밖", "bad"],
+    BATT_WARN: ["배터리 낮음", "warn"], BATT_QUALITY: ["배터리 매우 낮음", "bad"], ZERO_UNSET: ["영점 안 잡음", "warn"], TIME_UNSYNCED: ["시각 안 맞춤", "warn"], RESENT: ["다시 보낸 기록", ""],
+    CLIPPED: ["잘린 값 있음", "warn"], INCOMPLETE: ["측정 시간 모자람", ""], BOOT: ["켠 뒤 첫 보고", ""], FAULT_RESET: ["오류로 재시작", "bad"], BATT_OFF: ["배터리 낮아 멈춤", "bad"], BARO_HELD: ["기압 고정값", ""] };
+
+  let savedSel = "dp";
+  try { const v = localStorage.getItem("meter.sel"); if (v && CH[v]) savedSel = v; } catch (e) { /* 저장소 없음 */ }
+
+  const state = { mcp: null, db: null, viewer: false, canWrite: true, busy: false, poll: null, since: 0, recvAge: null,
+    dev: null,                 /* {eui, name, min[], live[], lte, lte_hist[]} — 가장 최근에 보고한 계량기 하나 */
+    liveMode: null, series: emptySeries(), last: null, sel: savedSel, view: { follow: true, span: 180000 }, hover: null, drag: null, geo: null, bgeo: null,
+    pubAt: 0, pubT: 0, pubOff: false, shared: null };
+
+  const z2 = (v, n = 2) => String(v).padStart(n, "0");
+  const fmtTime = (ms) => new Date(ms).toLocaleTimeString("ko-KR", { hour12: false });
+  const fmtClock = (ms) => { const d = new Date(ms); return z2(d.getHours()) + ":" + z2(d.getMinutes()) + ":" + z2(d.getSeconds()); };
+  const num = (v, d) => (typeof v === "number" && isFinite(v) ? v.toFixed(d) : "—");
+  const fx = (v, d, u) => (typeof v === "number" && isFinite(v) ? v.toFixed(d) + (u ? " " + u : "") : "—");
+  const sgn = (v, d, u) => { if (typeof v !== "number" || !isFinite(v)) return "—"; const r = Number(v.toFixed(d)); return (r > 0 ? "+" : r < 0 ? "−" : "") + Math.abs(r).toFixed(d) + (u ? " " + u : ""); };
+  const dur = (ms) => { const s = ms / 1000; return s < 90 ? s.toFixed(s < 10 ? 1 : 0) + "초" : s < 5400 ? (s / 60).toFixed(1) + "분" : (s / 3600).toFixed(1) + "시간"; };
+  const ago = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 90 ? s + "초 전" : s < 5400 ? Math.round(s / 60) + "분 전" : Math.round(s / 3600) + "시간 전"; };
+  const L = (m3, d = 1) => (typeof m3 === "number" && isFinite(m3) ? (m3 * 1000).toFixed(d) : "—");   /* m³ → L 숫자 */
+  const flagsOf = (r) => (Array.isArray(r && r.flag_names) ? r.flag_names.map((f) => FLAG[f] || [String(f), ""]) : []);
+
+  function setConn(s, label) { $("conn").dataset.state = s; $("conn").textContent = label; }
+  function banner(d) {
+    const el = $("banner");
+    if (!d) { el.hidden = true; return; }
+    el.textContent = ""; el.dataset.tone = d.tone;
+    const s = document.createElement("strong"); s.textContent = d.title; el.append(s);
+    if (d.hint) { const p = document.createElement("p"); p.textContent = d.hint; el.append(p); }
+    if (d.retry) {
+      const a = document.createElement("div"); a.className = "actions";
+      const b = document.createElement("button"); b.className = "btn primary"; b.type = "button"; b.textContent = "허용하고 읽기";
+      b.addEventListener("click", () => { banner(null); poll(); });
+      a.append(b); el.append(a);
+    }
+    el.hidden = false;
+  }
+
+  /* ── 받은 보고 모으기 ── */
+  function mergeRows(have, rows, keep) {
+    if (!Array.isArray(rows) || !rows.length) return have;
+    const seen = new Set(have.map((r) => r.rx_ms));
+    for (const r of rows) if (r && typeof r.rx_ms === "number" && !seen.has(r.rx_ms)) { have.push(r); seen.add(r.rx_ms); }
+    have.sort((a, b) => a.rx_ms - b.rx_ms);
+    return have.length > keep ? have.slice(-keep) : have;
+  }
+  /* 서버 · 공유 문서의 {devices: {eui: {...}}} 에서 가장 최근에 보고한 계량기 하나를 골라 합침 */
+  function takeDevices(devices) {
+    if (!devices || typeof devices !== "object") return false;
+    let best = null, bestT = -1;
+    for (const [eui, d] of Object.entries(devices)) {
+      if (!d) continue;
+      const t = Math.max(d.last && d.last.rx_ms || 0, ...(Array.isArray(d.live) ? d.live.map((r) => r && r.rx_ms || 0) : [0]));
+      if (t > bestT) { best = [eui, d]; bestT = t; }
+    }
+    if (!best) return false;
+    const [eui, d] = best;
+    if (!state.dev || state.dev.eui !== eui) state.dev = { eui, name: eui, min: [], live: [], lte: null, lte_hist: [] };
+    const v = state.dev;
+    v.name = String(d.name || eui);
+    v.min = mergeRows(v.min, d.recent, MIN_KEEP);
+    if (d.last && typeof d.last.rx_ms === "number") v.min = mergeRows(v.min, [d.last], MIN_KEEP);
+    v.live = mergeRows(v.live, d.live, LIVE_KEEP);
+    if (d.lte && typeof d.lte.rx_ms === "number") v.lte = d.lte;
+    if (Array.isArray(d.lte_hist)) v.lte_hist = d.lte_hist.filter((r) => r && typeof r.rx_ms === "number");
+    return true;
+  }
+  const newestT = () => { const v = state.dev; if (!v) return 0; return Math.max(v.min.length ? v.min[v.min.length - 1].rx_ms : 0, v.live.length ? v.live[v.live.length - 1].rx_ms : 0, v.lte ? v.lte.rx_ms : 0); };
+
+  /* 위쪽 그래프에 쓸 줄: 빠른 보고가 최근에 왔으면 그것, 아니면 1분 보고 */
+  function buildSeries() {
+    const v = state.dev;
+    if (!v) return;
+    const live = v.live.length > 0 && Date.now() - v.live[v.live.length - 1].rx_ms < LIVE_FRESH_MS;
+    if (state.liveMode !== live) {
+      state.liveMode = live;
+      const spans = live ? LIVE_SPANS : MIN_SPANS, box = $("view-ranges");
+      box.textContent = "";
+      for (const [sp, txt] of spans) {
+        const b = document.createElement("button"); b.type = "button"; b.dataset.span = String(sp); b.textContent = txt;
+        b.addEventListener("click", () => { state.view = { follow: true, span: sp }; state.hover = null; renderFocusHead(); redraw(); });
+        box.append(b);
+      }
+      state.view = { follow: true, span: live ? 180000 : 1800000 }; state.hover = null;
+    }
+    const fastRows = live ? v.live : v.min;
+    state.series = emptySeries();
+    for (const k of KEYS) {
+      const c = CH[k], rows = c.fast ? fastRows : v.min, out = state.series[k];
+      for (const r of rows) { const x = c.get(r); if (typeof x === "number" && isFinite(x)) out.push({ t: r.rx_ms, v: x, r }); }
+    }
+    state.last = fastRows.length ? fastRows[fastRows.length - 1] : null;
+  }
+
+  /* ── 채널 목록 ── */
+  function chVisible(k) { return !CH[k].opt || state.series[k].length > 0; }
+  function chFmt(c, v, d) {
+    if (typeof v !== "number" || !isFinite(v)) return "—";
+    const n = d === undefined ? c.d : d;
+    return c.group ? v.toLocaleString("en-US", { minimumFractionDigits: n, maximumFractionDigits: n }) : v.toFixed(n);
+  }
+  function chState(k) {
+    const pts = state.series[k], p = pts[pts.length - 1];
+    if (!p) return { tone: "", text: "보고에 없음" };
+    const r = p.r;
+    if (k === "flow") return (r.flowing || (Array.isArray(r.flag_names) && r.flag_names.includes("FLOWING"))) ? { tone: "ok", text: "흐름 있음" } : { tone: "", text: "흐름 없음" };
+    if (k === "patm" && Array.isArray(r.flag_names) && r.flag_names.includes("BARO_HELD")) return { tone: "", text: "고정값 (기압계 없음)" };
+    if (k === "dp" && (r.zero_unset || (Array.isArray(r.flag_names) && r.flag_names.includes("ZERO_UNSET")))) return { tone: "warn", text: "영점 안 잡음" };
+    if (k === "batt" && Array.isArray(r.flag_names) && (r.flag_names.includes("BATT_QUALITY") || r.flag_names.includes("BATT_OFF"))) return { tone: "bad", text: "낮음" };
+    return { tone: "ok", text: ago(Date.now() - p.t) };
+  }
+  function buildRail() {
+    const ul = $("rail"); ul.textContent = "";
+    for (const k of KEYS) {
+      if (!chVisible(k)) continue;
+      const c = CH[k], li = document.createElement("li");
+      const b = document.createElement("button"); b.className = "ch"; b.type = "button"; b.id = "ch-" + k;
+      b.innerHTML = '<span class="nm"><span class="dot"></span><span class="t"></span></span><span class="v num"></span><span class="sb"></span><svg viewBox="0 0 68 20" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>';
+      b.querySelector(".t").textContent = c.name;
+      b.addEventListener("click", () => { state.sel = k; state.hover = null; tipEl.hidden = true; try { localStorage.setItem("meter.sel", k); } catch (e) { /* 저장 안 돼도 됨 */ } renderAll(); });
+      li.append(b); ul.append(li);
+    }
+    state.railKeys = KEYS.filter(chVisible).join(",");
+  }
+  function renderRail() {
+    if (state.railKeys !== KEYS.filter(chVisible).join(",")) buildRail();
+    if (!chVisible(state.sel)) state.sel = "dp";
+    for (const k of KEYS) {
+      const b = $("ch-" + k); if (!b) continue;
+      const c = CH[k], pts = state.series[k], v = pts.length ? pts[pts.length - 1].v : null, st = chState(k);
+      const ve = b.querySelector(".v"); ve.textContent = chFmt(c, v);
+      const u = document.createElement("small"); u.textContent = c.unit; ve.append(u);
+      b.querySelector(".dot").dataset.tone = st.tone;
+      b.querySelector(".sb").textContent = c.kind + " · " + st.text;
+      b.setAttribute("aria-pressed", k === state.sel ? "true" : "false");
+      railSpark(b.querySelector("path"), k);
+    }
+  }
+  function railSpark(el, k) {
+    const pts = state.series[k];
+    if (pts.length < 2) { el.setAttribute("d", ""); return; }
+    const t1 = pts[pts.length - 1].t, t0 = t1 - (CH[k].fast && state.liveMode ? 300000 : 3600000);
+    const vis = pts.slice(lowerBound(pts, t0));
+    if (vis.length < 2) { el.setAttribute("d", ""); return; }
+    let lo = Infinity, hi = -Infinity;
+    for (const p of vis) { if (p.v < lo) lo = p.v; if (p.v > hi) hi = p.v; }
+    if (hi - lo < CH[k].minSpan) { const m = (hi + lo) / 2; lo = m - CH[k].minSpan / 2; hi = m + CH[k].minSpan / 2; }
+    const a = vis[0].t, span = Math.max(1, vis[vis.length - 1].t - a);
+    const line = decimate(vis, (t) => (t - a) / span * 68, (v) => 18 - (v - lo) / (hi - lo) * 16, 34);
+    el.setAttribute("d", line.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(""));
+  }
+
+  /* ---- 그리기 도구 ---- */
+  function tokens() {
+    const s = getComputedStyle(document.documentElement), g = (n) => s.getPropertyValue(n).trim();
+    return { bg: g("--bg"), panel: g("--panel"), panel2: g("--panel-2"), line: g("--line"), fg: g("--fg"), muted: g("--muted"), accent: g("--accent"), ink: g("--accent-ink"), sans: g("--sans") };
+  }
+  function hexA(hex, a) {
+    const m = /^#([0-9a-f]{6})$/i.exec(hex);
+    if (!m) return hex;
+    const n = parseInt(m[1], 16);
+    return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function setupCanvas(cv) {
+    const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+    const W = Math.max(1, Math.round(w * dpr)), H = Math.max(1, Math.round(h * dpr));
+    if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+    const g = cv.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    return { g, w, h };
+  }
+  function lowerBound(pts, t) { let a = 0, b = pts.length; while (a < b) { const m = (a + b) >> 1; if (pts[m].t < t) a = m + 1; else b = m; } return a; }
+  function upperBound(pts, t) { let a = 0, b = pts.length; while (a < b) { const m = (a + b) >> 1; if (pts[m].t <= t) a = m + 1; else b = m; } return a; }
+  function niceStep(range, count) {
+    const raw = range / Math.max(1, count), p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+    return (m < 1.5 ? 1 : m < 3 ? 2 : m < 7 ? 5 : 10) * p;
+  }
+  /* 화면 폭보다 점이 많으면 한 픽셀 칸마다 최저 · 최고만 남김 (뾰족한 값이 사라지지 않게) */
+  function decimate(pts, X, Y, width) {
+    const out = [];
+    if (pts.length <= width * 2) { for (const p of pts) out.push([X(p.t), Y(p.v)]); return out; }
+    let col = null, mn = 0, mx = 0, mnT = 0, mxT = 0;
+    const flush = () => { if (col === null) return; if (mnT <= mxT) out.push([col, Y(mn)], [col, Y(mx)]); else out.push([col, Y(mx)], [col, Y(mn)]); };
+    for (const p of pts) {
+      const c = Math.round(X(p.t));
+      if (c !== col) { flush(); col = c; mn = mx = p.v; mnT = mxT = p.t; }
+      else { if (p.v < mn) { mn = p.v; mnT = p.t; } if (p.v > mx) { mx = p.v; mxT = p.t; } }
+    }
+    flush();
+    return out;
+  }
+  function pill(g, x, y, text, fill, ink, align, T) {
+    g.font = "600 11px " + T.sans;
+    const w = g.measureText(text).width + 12, h = 20;
+    const left = align === "center" ? x - w / 2 : x;
+    g.fillStyle = fill;
+    g.beginPath();
+    if (g.roundRect) g.roundRect(left, y - h / 2, w, h, 5); else g.rect(left, y - h / 2, w, h);
+    g.fill();
+    g.fillStyle = ink; g.textAlign = "center"; g.textBaseline = "middle";
+    g.fillText(text, left + w / 2, y + 0.5);
+  }
+  /* 보는 구간: 최신을 따라가는 폭(span) 이거나, 끌어서 고정한 [t0, t1] */
+  function viewRange(pts) {
+    if (!pts.length) return null;
+    const first = pts[0].t, last = pts[pts.length - 1].t, v = state.view;
+    if (v.follow) {
+      const t0 = v.span === Infinity ? first : Math.max(first, last - v.span);
+      return [t0, Math.max(last, t0 + 1)];
+    }
+    const t0 = Math.max(first, v.t0), t1 = Math.min(last, v.t1);
+    if (t1 - t0 < 1000) { state.view = { follow: true, span: Math.max(60000, v.t1 - v.t0) }; return viewRange(pts); }
+    return [t0, t1];
+  }
+
+  /* ---- 큰 그래프 ---- */
+  const tipEl = document.createElement("div");
+  tipEl.className = "tip"; tipEl.hidden = true; tipEl.setAttribute("role", "tooltip");
+  document.body.append(tipEl);
+
+  function drawChart() {
+    const cv = $("chart"), { g, w, h } = setupCanvas(cv), T = tokens();
+    const k = state.sel, c = CH[k], pts = state.series[k];
+    state.geo = null;
+    const rng = viewRange(pts);
+    if (!rng) {
+      g.fillStyle = T.muted; g.font = "500 13px " + T.sans; g.textAlign = "center"; g.textBaseline = "middle";
+      g.fillText(state.dev ? "이 값은 보고에 없음" : "보고를 기다리는 중", w / 2, h / 2);
+      tipEl.hidden = true;
+      return null;
+    }
+    const [t0, t1] = rng;
+    const vis = pts.slice(lowerBound(pts, t0), upperBound(pts, t1));
+    const Lm = 4, R = 66, TP = 12, B = 28, pw = w - Lm - R, ph = h - TP - B;
+    let lo = Infinity, hi = -Infinity;
+    for (const p of vis) { if (p.v < lo) lo = p.v; if (p.v > hi) hi = p.v; }
+    if (hi - lo < c.minSpan) { const m = (hi + lo) / 2; lo = m - c.minSpan / 2; hi = m + c.minSpan / 2; }
+    const pad = (hi - lo) * 0.1; lo -= pad; hi += pad;
+    const X = (t) => Lm + (t - t0) / (t1 - t0) * pw;
+    const Y = (v) => TP + (1 - (v - lo) / (hi - lo)) * ph;
+
+    const step = niceStep(hi - lo, Math.max(3, Math.floor(ph / 64)));
+    const dec = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+    g.font = "500 11px " + T.sans; g.textBaseline = "middle"; g.textAlign = "left"; g.lineWidth = 1;
+    for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) {
+      const y = Math.round(Y(v)) + 0.5, zero = Math.abs(v) < step / 1e6;
+      g.strokeStyle = zero ? T.muted : T.line;
+      g.setLineDash(zero ? [3, 3] : []);
+      g.beginPath(); g.moveTo(Lm, y); g.lineTo(Lm + pw, y); g.stroke();
+      g.fillStyle = T.muted; g.fillText(chFmt(c, zero ? 0 : v, dec), Lm + pw + 10, y);
+    }
+    g.setLineDash([]);
+    const xs = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600].map((s) => s * 1000).find((s) => (t1 - t0) / s <= Math.max(2, Math.floor(pw / 92))) || 3600000;
+    g.textAlign = "center"; g.textBaseline = "top";
+    for (let t = Math.ceil(t0 / xs) * xs; t <= t1; t += xs) {
+      const x = Math.round(X(t)) + 0.5;
+      g.strokeStyle = T.line; g.beginPath(); g.moveTo(x, TP + ph); g.lineTo(x, TP + ph + 5); g.stroke();
+      g.fillStyle = T.muted; g.fillText(fmtClock(t), x, TP + ph + 9);
+    }
+
+    const line = decimate(vis, X, Y, pw);
+    g.save();
+    g.beginPath(); g.rect(Lm, TP - 4, pw, ph + 8); g.clip();
+    if (line.length > 1) {
+      const grad = g.createLinearGradient(0, TP, 0, TP + ph);
+      grad.addColorStop(0, hexA(T.accent, 0.3)); grad.addColorStop(1, hexA(T.accent, 0));
+      g.beginPath(); g.moveTo(line[0][0], line[0][1]);
+      for (const [x, y] of line) g.lineTo(x, y);
+      g.lineTo(line[line.length - 1][0], TP + ph); g.lineTo(line[0][0], TP + ph); g.closePath();
+      g.fillStyle = grad; g.fill();
+      g.beginPath(); g.moveTo(line[0][0], line[0][1]);
+      for (const [x, y] of line) g.lineTo(x, y);
+      g.strokeStyle = T.accent; g.lineWidth = 1.75; g.lineJoin = "round"; g.stroke();
+    }
+    /* 점이 듬성하면(1분 · 5초 보고) 점도 찍음 */
+    if (vis.length < pw / 6) { g.fillStyle = T.accent; for (const p of vis) { g.beginPath(); g.arc(X(p.t), Y(p.v), 2, 0, Math.PI * 2); g.fill(); } }
+    g.restore();
+
+    const geo = { vis, X, Y, L: Lm, R, TP, B, pw, ph, t0, t1, w, h };
+    state.geo = geo;
+    const lastP = vis[vis.length - 1];
+    if (!state.hover && lastP) {
+      const lx = X(lastP.t), ly = Y(lastP.v);
+      if (state.view.follow) { g.fillStyle = hexA(T.accent, 0.25); g.beginPath(); g.arc(lx, ly, 8, 0, Math.PI * 2); g.fill(); }
+      g.fillStyle = T.accent; g.beginPath(); g.arc(lx, ly, 3.5, 0, Math.PI * 2); g.fill();
+      pill(g, Lm + pw + 4, ly, chFmt(c, lastP.v), T.accent, T.ink, "left", T);
+    }
+    if (state.hover && vis.length) drawHover(g, geo, T);
+    else tipEl.hidden = true;
+    return geo;
+  }
+
+  function drawHover(g, geo, T) {
+    const { vis, X, Y, L: Lm, TP, pw, ph, t0, t1 } = geo, c = CH[state.sel];
+    const t = t0 + state.hover.f * (t1 - t0);
+    let i = Math.min(vis.length - 1, lowerBound(vis, t));
+    if (i > 0 && Math.abs(vis[i - 1].t - t) < Math.abs(vis[i].t - t)) i--;
+    const px = X(vis[i].t), py = Y(vis[i].v);
+    g.strokeStyle = T.muted; g.lineWidth = 1; g.setLineDash([3, 3]);
+    g.beginPath(); g.moveTo(Math.round(px) + 0.5, TP); g.lineTo(Math.round(px) + 0.5, TP + ph); g.stroke();
+    g.beginPath(); g.moveTo(Lm, Math.round(py) + 0.5); g.lineTo(Lm + pw, Math.round(py) + 0.5); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = T.panel; g.beginPath(); g.arc(px, py, 6, 0, Math.PI * 2); g.fill();
+    g.fillStyle = T.accent; g.beginPath(); g.arc(px, py, 4, 0, Math.PI * 2); g.fill();
+    pill(g, Lm + pw + 4, py, chFmt(c, vis[i].v), T.accent, T.ink, "left", T);
+    pill(g, Math.min(Lm + pw - 34, Math.max(Lm + 34, px)), TP + ph + 15, fmtClock(vis[i].t), T.fg, T.bg, "center", T);
+
+    tipEl.textContent = "";
+    const h3 = document.createElement("h3"); h3.textContent = c.title;
+    const sp = document.createElement("span"); sp.textContent = (i + 1) + " / " + vis.length; h3.append(sp); tipEl.append(h3);
+    const dl = document.createElement("dl");
+    for (const row of tipRows(state.sel, vis, i)) {
+      if (!row) { dl.append(document.createElement("hr")); continue; }
+      const dt = document.createElement("dt"); dt.textContent = row[0];
+      const dd = document.createElement("dd"); dd.textContent = row[1]; if (row[2]) dd.className = "em";
+      dl.append(dt, dd);
+    }
+    tipEl.append(dl);
+    tipEl.hidden = false;
+    const rc = $("chart").getBoundingClientRect(), tw = tipEl.offsetWidth, th = tipEl.offsetHeight;
+    const ax = rc.left + px + window.scrollX, ay = rc.top + py + window.scrollY;
+    let left = ax + 18;
+    if (left + tw > window.scrollX + document.documentElement.clientWidth - 8) left = ax - tw - 18;
+    left = Math.max(window.scrollX + 8, left);
+    let top = ay - th / 2;
+    top = Math.max(window.scrollY + 8, Math.min(top, rc.bottom + window.scrollY - th));
+    tipEl.style.left = left + "px"; tipEl.style.top = top + "px";
+  }
+
+  function tipRows(key, pts, i) {
+    const cfg = CH[key], pt = pts[i], r = pt.r, rows = [];
+    const add = (k, v, big) => rows.push([k, v, big]);
+    const sep = () => rows.push(null);
+    add("받은 시각", fmtClock(pt.t));
+    add("지금부터", ago(Date.now() - pt.t));
+    if (typeof r.live_seq === "number") add("빠른 보고 번호", "#" + r.live_seq + (typeof r.n === "number" ? " · " + r.n + "번 읽은 평균" : ""));
+    else if (typeof r.seq === "number") add("1분 보고 번호", "#" + r.seq);
+    sep();
+    add(cfg.title, chFmt(cfg, pt.v) + " " + cfg.unit, true);
+    if (key === "flow") {
+      add("분당", fx(pt.v * 1000 / 60, 2, "NL/min"));
+      add("계산에 쓴 차압", fx(r.dp_pa, 2, "Pa"));
+      add("계량기 누적 · 표준", fx(typeof r.total_nm3 === "number" ? r.total_nm3 * 1000 : null, 1, "NL"));
+      if (typeof r.total_m3 === "number") add("계량기 누적 · 실제", fx(r.total_m3 * 1000, 1, "L"));
+    } else if (key === "dp") {
+      add("이 차압의 유량", fx(r.flow_nm3h, 3, "Nm³/h"));
+      add("정압 (ABP2)", fx(r.pg_pa, 0, "Pa"));
+    } else if (key === "pg") {
+      add("차압 (HSC)", fx(r.dp_pa, 2, "Pa"));
+    }
+    add("온도", fx(r.t_c, 1, "°C"));
+    const fl = r.flag_names ? flagsOf(r).map((f) => f[0]).join(" · ") : [r.flowing ? "흐름 있음" : "", r.zero_unset ? "영점 안 잡음" : "", r.read_miss ? "못 읽은 때 있음" : ""].filter(Boolean).join(" · ");
+    if (fl) add("상태", fl);
+    if (typeof r.rssi === "number") add("신호", r.rssi + " dBm" + (typeof r.snr === "number" ? " · SNR " + r.snr : ""));
+    if (i > 0) add("앞 보고와 차이", sgn(pt.v - pts[i - 1].v, cfg.d, cfg.unit));
+    return rows;
+  }
+
+  /* ---- 구간 선택 막대 ---- */
+  function drawBrush() {
+    const cv = $("brush"), { g, w, h } = setupCanvas(cv), T = tokens(), pts = state.series[state.sel];
+    state.bgeo = null;
+    if (pts.length < 2) { $("brush-lbl").textContent = "—"; return; }
+    const b0 = pts[0].t, b1 = pts[pts.length - 1].t;
+    if (b1 <= b0) return;
+    let lo = Infinity, hi = -Infinity;
+    for (const p of pts) { if (p.v < lo) lo = p.v; if (p.v > hi) hi = p.v; }
+    if (hi - lo < CH[state.sel].minSpan) { const m = (hi + lo) / 2; lo = m - CH[state.sel].minSpan / 2; hi = m + CH[state.sel].minSpan / 2; }
+    const X = (t) => (t - b0) / (b1 - b0) * w, Y = (v) => 7 + (1 - (v - lo) / (hi - lo)) * (h - 14);
+    const line = decimate(pts, X, Y, w);
+    g.beginPath(); g.moveTo(line[0][0], line[0][1]);
+    for (const [x, y] of line) g.lineTo(x, y);
+    g.lineTo(w, h); g.lineTo(0, h); g.closePath();
+    g.fillStyle = hexA(T.accent, 0.16); g.fill();
+    g.beginPath(); g.moveTo(line[0][0], line[0][1]);
+    for (const [x, y] of line) g.lineTo(x, y);
+    g.strokeStyle = hexA(T.accent, 0.7); g.lineWidth = 1; g.stroke();
+    const rng = viewRange(pts);
+    if (!rng) return;
+    const x0 = Math.max(0, X(rng[0])), x1 = Math.max(x0 + 4, Math.min(w, X(rng[1])));
+    g.fillStyle = hexA(T.bg, 0.62);
+    g.fillRect(0, 0, x0, h); g.fillRect(x1, 0, w - x1, h);
+    g.strokeStyle = T.accent; g.lineWidth = 1.5;
+    g.strokeRect(x0 + 0.75, 0.75, x1 - x0 - 1.5, h - 1.5);
+    g.fillStyle = T.accent;
+    for (const x of [x0, x1]) { g.beginPath(); if (g.roundRect) g.roundRect(x - 3, h / 2 - 10, 6, 20, 3); else g.rect(x - 3, h / 2 - 10, 6, 20); g.fill(); }
+    state.bgeo = { b0, b1, w, x0, x1 };
+    $("brush-lbl").textContent = fmtClock(rng[0]) + " – " + fmtClock(rng[1]) + " · " + dur(rng[1] - rng[0]) + (state.view.follow ? " · 최신 따라감" : " · 고정 (구간 버튼을 누르면 최신으로)");
+  }
+  function hookBrush() {
+    const cv = $("brush");
+    const localX = (e) => e.clientX - cv.getBoundingClientRect().left;
+    const toT = (x) => { const b = state.bgeo; return b.b0 + Math.min(1, Math.max(0, x / b.w)) * (b.b1 - b.b0); };
+    const MIN = 10000;
+    cv.addEventListener("pointerdown", (e) => {
+      const b = state.bgeo; if (!b) return;
+      const x = localX(e), rng = viewRange(state.series[state.sel]); if (!rng) return;
+      const full = b.x1 - b.x0 > b.w * 0.92;
+      const mode = !full && Math.abs(x - b.x0) < 9 ? "l" : !full && Math.abs(x - b.x1) < 9 ? "r" : !full && x > b.x0 && x < b.x1 ? "move" : "new";
+      state.drag = { mode, x, t0: rng[0], t1: rng[1], anchor: toT(x), moved: false };
+      try { cv.setPointerCapture(e.pointerId); } catch (err) { /* 캡처 못 해도 됨 */ }
+      e.preventDefault();
+    });
+    cv.addEventListener("pointermove", (e) => {
+      const b = state.bgeo; if (!b) return;
+      const x = localX(e), d = state.drag;
+      if (!d) { cv.style.cursor = b.x1 - b.x0 > b.w * 0.92 ? "crosshair" : Math.abs(x - b.x0) < 9 || Math.abs(x - b.x1) < 9 ? "ew-resize" : x > b.x0 && x < b.x1 ? "grab" : "crosshair"; return; }
+      if (Math.abs(x - d.x) > 3) d.moved = true;
+      const dt = (x - d.x) / b.w * (b.b1 - b.b0);
+      let t0 = d.t0, t1 = d.t1;
+      if (d.mode === "move") { const span = t1 - t0; t0 = Math.min(Math.max(b.b0, t0 + dt), b.b1 - span); t1 = t0 + span; }
+      else if (d.mode === "l") t0 = Math.max(b.b0, Math.min(t0 + dt, t1 - MIN));
+      else if (d.mode === "r") t1 = Math.min(b.b1, Math.max(t1 + dt, t0 + MIN));
+      else { const tx = toT(x); t0 = Math.min(d.anchor, tx); t1 = Math.max(d.anchor, tx); if (t1 - t0 < MIN) t1 = Math.min(b.b1, t0 + MIN); }
+      state.view = { follow: false, t0, t1 };
+      redraw();
+    });
+    const end = () => {
+      const d = state.drag, b = state.bgeo; state.drag = null;
+      if (!d || !b) return;
+      if (d.mode === "new" && !d.moved) {
+        const span = d.t1 - d.t0; let t0 = Math.max(b.b0, d.anchor - span / 2); const t1 = Math.min(b.b1, t0 + span); t0 = Math.max(b.b0, t1 - span);
+        state.view = { follow: false, t0, t1 };
+      }
+      const v = state.view;
+      if (!v.follow && v.t1 >= b.b1 - Math.max(1000, (b.b1 - b.b0) * 0.03)) state.view = { follow: true, span: v.t1 - v.t0 };
+      redraw(); renderFocusHead();
+    };
+    cv.addEventListener("pointerup", end);
+    cv.addEventListener("pointercancel", end);
+  }
+  function hookChart() {
+    const cv = $("chart");
+    const at = (e) => {
+      const g = state.geo; if (!g) return;
+      const x = e.clientX - cv.getBoundingClientRect().left;
+      state.hover = { f: Math.min(1, Math.max(0, (x - g.L) / g.pw)) };
+      drawChart();
+    };
+    cv.addEventListener("pointermove", at);
+    cv.addEventListener("pointerdown", at);
+    cv.addEventListener("pointerleave", (e) => { if (e.pointerType === "touch") return; state.hover = null; tipEl.hidden = true; drawChart(); });
+    document.addEventListener("pointerdown", (e) => { if (state.hover && e.target !== cv) { state.hover = null; tipEl.hidden = true; drawChart(); } });
+  }
+  function redraw() { drawChart(); drawBrush(); }
+
+  function renderFocusHead() {
+    const k = state.sel, c = CH[k], pts = state.series[k], p = pts.length ? pts[pts.length - 1] : null;
+    const src = c.fast && state.liveMode ? "5초 빠른 보고" : "1분 보고";
+    $("f-eyebrow").textContent = c.title + " · " + c.kind + " · " + src;
+    $("f-val").textContent = chFmt(c, p && p.v);
+    $("f-unit").textContent = c.unit;
+    const sub = $("f-sub"); sub.textContent = "";
+    const part = (label, val) => { if (sub.childNodes.length) sub.append(" · "); sub.append(label + " "); const b = document.createElement("b"); b.textContent = val; sub.append(b); };
+    if (!p) sub.textContent = state.dev ? "이 계량기의 보고에는 이 값이 없음" : "보고를 기다리는 중";
+    else {
+      const r = p.r;
+      part("받은 시각", fmtClock(p.t) + " (" + ago(Date.now() - p.t) + ")");
+      if (k === "flow") { part("분당", fx(p.v * 1000 / 60, 2, "NL/min")); part("차압", fx(r.dp_pa, 2, "Pa")); }
+      else if (k === "dp") part("유량", fx(r.flow_nm3h, 3, "Nm³/h"));
+      if (typeof r.total_nm3 === "number") part("누적", L(r.total_nm3) + " NL");
+    }
+    const rng = viewRange(pts);
+    const vis = rng ? pts.slice(lowerBound(pts, rng[0]), upperBound(pts, rng[1])) : [];
+    const chg = $("f-chg");
+    if (vis.length) {
+      const vals = vis.map((q) => q.v), n = vals.length;
+      const mean = vals.reduce((a, b) => a + b, 0) / n;
+      const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) * (b - mean), 0) / n);
+      $("s-open").textContent = chFmt(c, vals[0]);
+      $("s-low").textContent = chFmt(c, Math.min(...vals));
+      $("s-high").textContent = chFmt(c, Math.max(...vals));
+      $("s-mean").textContent = chFmt(c, mean, c.d + 1);
+      $("s-sd").textContent = chFmt(c, sd, c.d + 1);
+      if (k === "flow") {
+        /* 구간 동안 흐른 양 = 계량기 누적의 차 (보고가 빠져도 맞음) */
+        const a = vis[0].r.total_nm3, b = vis[n - 1].r.total_nm3;
+        $("s-x-k").textContent = "구간 동안 흐른 양"; $("s-x").textContent = typeof a === "number" && typeof b === "number" ? fx((b - a) * 1000, 2, "NL") : "—";
+      } else { $("s-x-k").textContent = "보고"; $("s-x").textContent = n.toLocaleString("en-US") + "개"; }
+      chg.hidden = false; chg.textContent = sgn(vals[n - 1] - vals[0], c.d, c.unit) + " · " + dur(vis[n - 1].t - vis[0].t);
+    } else {
+      for (const id of ["s-open", "s-low", "s-high", "s-mean", "s-sd", "s-x"]) $(id).textContent = "—";
+      chg.hidden = true;
+    }
+    for (const b of document.querySelectorAll("#view-ranges button")) {
+      const span = Number(b.dataset.span);
+      b.setAttribute("aria-pressed", state.view.follow && state.view.span === span ? "true" : "false");
+    }
+  }
+
+  /* ── 계량기 칸 (1분 보고) ── */
+  function renderLora() {
+    const v = state.dev, conn = $("lo-conn");
+    const Lm = v && v.min.length ? v.min[v.min.length - 1] : null;
+    if (!Lm) { conn.dataset.state = "offline"; conn.textContent = "1분 보고 없음"; return; }
+    const age = Date.now() - Lm.rx_ms, stale = age > 150000;
+    $("lo-name").textContent = v.name;
+    conn.dataset.state = stale ? "stale" : "live";
+    conn.textContent = (stale ? "멈춤 · 마지막 " : "받는 중 · ") + fmtTime(Lm.rx_ms);
+    $("lo-total").textContent = L(Lm.total_nm3, 1);
+    $("lo-flow").textContent = L(Lm.flow_nm3h, 0);
+    $("lo-dp").textContent = num(Lm.dp_pa, 2);
+    $("lo-pg").textContent = num(Lm.pg_pa, 0);
+    $("lo-t").textContent = num(Lm.t_c, 1);
+    $("lo-batt").textContent = typeof Lm.batt_mv === "number" ? (Lm.batt_mv / 1000).toFixed(2) : "—";
+    $("lo-rssi").textContent = num(Lm.rssi, 0);
+    $("lo-snr").textContent = num(Lm.snr, 1);
+    $("lo-seq").textContent = typeof Lm.seq === "number" ? "#" + Lm.seq : "—";
+    let miss = 0;
+    for (let i = 1; i < v.min.length; i++) { const g = v.min[i].seq - v.min[i - 1].seq; if (g > 1 && g < 1000) miss += g - 1; }
+    $("lo-sub").textContent = ago(age) + " · 최근 " + v.min.length + "개 중 빠진 보고 " + miss + "개";
+    const ul = $("lo-flags"); ul.textContent = "";
+    const fl = flagsOf(Lm);
+    for (const [txt, tone] of fl.length ? fl : [["표시 없음", "ok"]]) { const li = document.createElement("li"); li.textContent = txt; if (tone) li.dataset.tone = tone; ul.append(li); }
+    const tb = $("lo-rows"); tb.textContent = "";
+    for (const r of v.min.slice(-60).reverse()) {
+      const tr = document.createElement("tr");
+      const cells = [[fmtTime(r.rx_ms), ""], [typeof r.seq === "number" ? String(r.seq) : "—", ""], [L(r.total_nm3, 1), "pv"], [L(r.flow_nm3h, 0), "pv"], [num(r.dp_pa, 2), "pv"], [num(r.pg_pa, 0), ""], [num(r.t_c, 1), ""],
+        [typeof r.batt_mv === "number" ? (r.batt_mv / 1000).toFixed(2) : "—", ""], [num(r.rssi, 0), ""], [flagsOf(r).map((f) => f[0]).join(" · ") || "—", "st"]];
+      for (const [txt, cls] of cells) { const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td); }
+      tb.append(tr);
+    }
+  }
+  function renderLte() {
+    const v = state.dev, Lt = v && v.lte, conn = $("lte-conn");
+    if (!Lt) { conn.dataset.state = "offline"; conn.textContent = "결과 없음"; return; }
+    const ok = !!Lt.ok;
+    conn.dataset.state = ok ? "live" : "error";
+    conn.textContent = (ok ? "성공 · " : "실패 · ") + fmtTime(Lt.rx_ms);
+    const res = $("lte-res"); res.textContent = String(Lt.code_name || "모름"); res.className = "tv " + (ok ? "ok" : "bad");
+    $("lte-when").textContent = new Date(Lt.rx_ms).toLocaleString("ko-KR", { hour12: false }) + " · " + ago(Date.now() - Lt.rx_ms);
+    $("lte-dbm").textContent = typeof Lt.dbm === "number" ? String(Lt.dbm) : "—";
+    $("lte-csq").textContent = typeof Lt.csq === "number" ? (Lt.csq >= 99 ? "모름" : String(Lt.csq)) : "—";
+    $("lte-reg").textContent = String(Lt.reg_name || "—");
+    $("lte-reg-sub").textContent = typeof Lt.reg === "number" ? "+CEREG " + Lt.reg : "—";
+    $("lte-secs").textContent = typeof Lt.secs === "number" ? String(Lt.secs) : "—";
+    $("lte-off").textContent = String(Lt.off_name || "—");
+    const pingTxt = (r) => (typeof r.ping_sent === "number" && r.ping_sent > 0 ? r.ping_rcvd + "/" + r.ping_sent + (typeof r.ping_ms === "number" ? " · 평균 " + r.ping_ms + " ms" : "") : "—");
+    const dEl = $("lte-data");
+    if (Lt.data_name == null) { dEl.textContent = "옛 펌웨어"; dEl.className = "tv"; $("lte-ping").textContent = "망 등록까지만 시험함"; }
+    else { dEl.textContent = String(Lt.data_name); dEl.className = "tv " + (Lt.data_ok ? "ok" : Lt.data === 0 ? "" : "bad"); $("lte-ping").textContent = pingTxt(Lt); }
+    const hist = v.lte_hist;
+    $("lte-tbl").hidden = hist.length < 2;
+    const tb = $("lte-rows"); tb.textContent = "";
+    for (const r of hist.slice().reverse()) {
+      const tr = document.createElement("tr");
+      for (const [txt, cls] of [[fmtTime(r.rx_ms), ""], [String(r.code_name || "모름"), "pv"], [typeof r.dbm === "number" ? String(r.dbm) : "—", ""], [String(r.reg_name || "—"), ""], [r.data_name == null ? "—" : String(r.data_name), r.data_ok ? "pv" : ""], [pingTxt(r), ""], [typeof r.secs === "number" ? String(r.secs) : "—", ""], [String(r.off_name || "—"), "st"]]) {
+        const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td);
+      }
+      tb.append(tr);
+    }
+  }
+
+  /* 위 띠: 무엇을 보고 있는지 · 얼마나 새것인지 */
+  function renderHead() {
+    const v = state.dev, t = newestT();
+    if (!v) { $("src-sub").textContent = state.viewer ? "공유 값을 기다리는 중" : "계량기 LoRa 보고 기다리는 중"; return; }
+    $("src-sub").textContent = "계량기 " + v.name + (state.liveMode ? " · 5초 빠른 보고 (시험 빌드)" : " · 1분 보고") + (state.viewer ? " · 공유 값" : "");
+    const age = Date.now() - t, lim = state.liveMode ? 30000 : 150000;
+    if (age > lim) setConn("stale", "멈춤 · 마지막 " + fmtTime(t));
+    else setConn("live", (state.liveMode ? "5초 보고 " : "1분 보고 ") + fmtTime(t));
+    if (!state.viewer && state.recvAge !== null && state.recvAge > 600 && age > 600000)
+      banner({ tone: "warn", title: "맥 수신기에 새 보고가 안 옴", hint: "수신기(lora_rx.py)가 " + Math.round(state.recvAge / 60) + "분째 새 보고를 못 받음. 계량기 전원 · 게이트웨이(172.30.1.95) · ChirpStack HTTP 연동을 확인." });
+  }
+
+  function renderAll() {
+    buildSeries();
+    renderHead();
+    renderRail();
+    renderFocusHead();
+    redraw();
+    renderLora();
+    renderLte();
+    renderTimer();
+  }
+
+  /* ── 구간 적산 타이머 ──
+     계량기가 세는 누적의 차로 잼: 시작을 누른 뒤 처음 온 보고 → 끝 시각 뒤 처음 온 보고. 잰 구간은 두 보고의 받은 시각 차.
+     빠른 보고(5초)가 오면 그것으로 (실제 부피 누적도 있음), 아니면 1분 보고(표준상태 누적만).
+     계산은 페이지 주인 화면이 하고 공유 저장소 live/timer2 에 올림. 다른 기기의 버튼은 live/timer2-cmd 로 보냄. */
+  const TM_KEY = "meter.timer";
+  let tm = null, tmMin = 5, tmPubAt = 0, tmCmdSeen = null, tmSentAt = 0, tmSendErr = null, tmPub = 0, tmSaveMsg = null, tmSaveWarn = false;
+  try { const v = JSON.parse(localStorage.getItem(TM_KEY) || "null"); if (v && v.ver === 2 && typeof v.startT === "number") tm = v; } catch (e) { /* 저장소 없음 */ }
+  try { const v = Number(localStorage.getItem("meter.timer.min")); if (v > 0) tmMin = v; } catch (e) { /* 저장소 없음 */ }
+  const ref = (r) => ({ t: r.rx_ms, nm3: typeof r.total_nm3 === "number" ? r.total_nm3 : null, m3: typeof r.total_m3 === "number" ? r.total_m3 : null, seq: typeof r.live_seq === "number" ? r.live_seq : r.seq });
+  function tmRows() { const v = state.dev; if (!v || !tm) return []; return tm.src === "live" ? v.live : v.min; }
+  function tmSave(force) {
+    if (state.viewer) return;
+    try { if (tm) localStorage.setItem(TM_KEY, JSON.stringify(tm)); else localStorage.removeItem(TM_KEY); } catch (e) { /* 저장 안 돼도 됨 */ }
+    if (!state.db || !state.canWrite) return;
+    const now = Date.now();
+    if (!force && now - tmPubAt < 3000) return;
+    tmPubAt = now;
+    state.db.doc(TIMER_DOC).set(tm ? Object.assign({}, tm, { pub: now }) : { none: true, pub: now }).catch(() => { /* 다음에 다시 */ });
+  }
+  /* 새 보고가 올 때마다 (주인 화면) */
+  function tmFeed() {
+    if (!tm || tm.done) return;
+    if (!tm.src) tm.src = state.liveMode ? "live" : "min";   /* 시작 뒤 처음 본 보고 종류로 고정 */
+    const rows = tmRows();
+    const after = rows.filter((r) => r.rx_ms >= tm.startT);
+    if (!after.length) return;
+    if (!tm.a) tm.a = ref(after[0]);
+    const lastR = after[after.length - 1];
+    tm.cur = ref(lastR);
+    let n = 0, miss = 0, prev = null;
+    for (const r of after) { if (tm.b && r.rx_ms > tm.b.t) break; n++; const s = typeof r.live_seq === "number" ? r.live_seq : r.seq; if (prev !== null && typeof s === "number" && s > prev + 1 && s - prev < 1000) miss += s - prev - 1; if (typeof s === "number") prev = s; }
+    tm.n = n; tm.miss = miss;
+    const endR = after.find((r) => r.rx_ms >= tm.endT);
+    if (endR) { tm.b = ref(endR); tm.cur = tm.b; tm.done = true; }
+    tmSave(!!endR);
+  }
+  function tmDo(action, min) {
+    if (action === "start" && min > 0) {
+      const now = Date.now();
+      tm = { ver: 2, startT: now, endT: now + Math.round(min * 60000), done: false, stopped: false, src: null, a: null, b: null, cur: null, n: 0, miss: 0, meterL: null };
+      tmSaveMsg = null; tmFeed(); tmSave(true);
+    } else if (action === "stop" && tm && !tm.done) { tm.endT = Math.min(tm.endT, Date.now()); tm.stopped = true; tmFeed(); tmSave(true); }
+    else if (action === "meter" && tm) { tm.meterL = min > 0 ? Math.round(min * 1000) / 1000 : null; tmSave(true); }
+    else if (action === "clear" && !(tm && !tm.done)) { tm = null; tmSave(true); }
+    renderTimer();
+  }
+  function tmPress(action, min) {
+    if (!state.viewer) { tmDo(action, min); return; }
+    if (!state.db) return;
+    tmSendErr = null; tmSentAt = Date.now();
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    state.db.doc(CMD_DOC).set({ id, action, min: min || null, at: Date.now() })
+      .catch((e) => { tmSentAt = 0; tmSendErr = e && (e.code === "not_granted" || e.code === "invalid_argument") ? "이 계정은 타이머를 조작할 권한이 없음" : "명령을 못 보냄"; renderTimer(); });
+    renderTimer();
+  }
+  function tmOnCmd(d) {
+    if (!d || typeof d.id !== "string" || d.id === tmCmdSeen) return;
+    const first = tmCmdSeen === null;
+    tmCmdSeen = d.id;
+    if (first && !(Math.abs(Date.now() - (d.at || 0)) < 20000)) return; /* 페이지를 열 때 남아 있던 옛 명령은 무시 */
+    if (state.viewer) return;
+    tmDo(d.action, Number(d.min));
+  }
+  function subscribeTimer() {
+    state.db.doc(TIMER_DOC).onSnapshot((snap) => {
+      const d = snap.exists ? snap.data() : null;
+      if (!state.viewer) return;
+      tm = d && !d.none && d.ver === 2 && typeof d.startT === "number" ? d : null;
+      tmPub = d && typeof d.pub === "number" ? d.pub : 0; tmSentAt = 0; renderTimer();
+    }, () => { /* 못 읽으면 그대로 */ });
+    state.db.doc(CMD_DOC).onSnapshot((snap) => { if (snap.exists) tmOnCmd(snap.data()); }, () => { /* 무시 */ });
+  }
+  const clock = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)), hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60; return (hh ? hh + ":" + z2(mm) : z2(mm)) + ":" + z2(ss); };
+  function renderTimer() {
+    const now = Date.now();
+    const run = !!tm && !tm.done, sending = state.viewer && tmSentAt && now - tmSentAt < 10000, off = state.viewer && !state.db;
+    for (const b of document.querySelectorAll("#tm-presets button")) { b.disabled = run || off; b.setAttribute("aria-pressed", Number(b.dataset.min) === tmMin ? "true" : "false"); }
+    $("tm-min").disabled = run || off;
+    $("tm-start").hidden = run; $("tm-start").textContent = tm ? "다시" : "시작"; $("tm-start").disabled = off || sending;
+    $("tm-stop").hidden = !run || now > tm.endT; $("tm-stop").disabled = sending;
+    $("tm-clear").hidden = !tm || run; $("tm-clear").disabled = sending;
+    const st = $("tm-state");
+    const per = tm && tm.src === "live" ? "5초" : "1분";
+    if (!tm) {
+      st.textContent = "대기"; st.dataset.tone = "";
+      $("tm-time").textContent = clock(tmMin * 60000); $("tm-bar").style.width = "0";
+      $("tm-span").textContent = "시작을 누르면 그 뒤 첫 보고부터 셈 (계량기 누적의 차)";
+    } else {
+      const wrap = run && now > tm.endT;
+      st.textContent = run ? (wrap ? "마지막 보고 기다리는 중" : tm.a ? "재는 중" : "첫 보고 기다리는 중") : tm.stopped ? "끝 · 중간에 멈춤" : "끝";
+      st.dataset.tone = run ? "run" : "end";
+      $("tm-time").textContent = run ? clock(tm.endT - now) : clock(Math.round((tm.endT - tm.startT) / 1000) * 1000);
+      $("tm-bar").style.width = Math.min(100, Math.max(0, ((run ? now : tm.endT) - tm.startT) / Math.max(1, tm.endT - tm.startT) * 100)) + "%";
+      $("tm-span").textContent = fmtClock(tm.startT) + " → " + fmtClock(tm.endT) + (tm.src ? " · " + per + " 보고 기준" : "");
+    }
+    const a = tm && tm.a, c = tm && tm.cur;
+    const span = a && c ? c.t - a.t : 0;
+    const dn = a && c && a.nm3 !== null && c.nm3 !== null ? c.nm3 - a.nm3 : null;
+    const dm = a && c && a.m3 !== null && c.m3 !== null ? c.m3 - a.m3 : null;
+    $("tm-m3").textContent = dm !== null ? (dm * 1000).toFixed(2) + " L" : tm && tm.src === "min" ? "1분 보고엔 없음" : "—";
+    $("tm-nm3").textContent = dn !== null ? "표준상태 " + (dn * 1000).toFixed(2) + " NL" : "—";
+    $("tm-q").textContent = span > 0 && dm !== null ? (dm * 1000 / (span / 60000)).toFixed(2) + " L/min" : "—";
+    $("tm-qn").textContent = span > 0 && dn !== null ? (dn / (span / 3600000)).toFixed(3) + " Nm³/h" : "—";
+    $("tm-dur").textContent = span > 0 ? dur(span) : "—";
+    $("tm-edge").textContent = a ? "시작 " + fmtClock(a.t) + (tm.b ? " · 끝 " + fmtClock(tm.b.t) : "") : "—";
+    $("tm-n").textContent = tm && tm.n ? tm.n + "개" : "—";
+    const miss = $("tm-miss");
+    miss.textContent = tm && tm.n ? (tm.miss ? "빠짐 " + tm.miss + "개 (누적 차라 양은 맞음)" : "빠진 보고 없음") : "—";
+    miss.className = tm && tm.miss ? "warn" : "";
+    const note = $("tm-note");
+    let msg = null, warn = false;
+    if (state.viewer) {
+      if (tmSendErr) { msg = tmSendErr; warn = true; }
+      else if (sending) msg = "페이지 주인 화면에 보내는 중…";
+      else if (tmSentAt) { msg = "페이지 주인 화면이 답이 없음. 이 맥의 Claude 앱에서 페이지가 열려 있어야 함."; warn = true; }
+      else if (run && now - tmPub > 20000) { msg = "주인 화면에서 " + dur(now - tmPub) + " 동안 소식 없음."; warn = true; }
+    }
+    if (!msg && tm && tm.src === "min") { msg = "1분 보고라 시작 · 끝이 최대 1분씩 어긋남 (잰 구간 칸이 실제 구간). 실제 부피는 5초 빠른 보고에만 있음."; }
+    if (!msg && tmSaveMsg) { msg = tmSaveMsg; warn = tmSaveWarn; }
+    note.hidden = !msg; note.textContent = msg || ""; note.className = "tmr-note" + (warn ? " warn" : "");
+    /* 가스계량기 실제 적산과 비교: 실제 부피(L) 끼리. 실제 부피가 없으면(1분 보고) 표준상태로 비교하고 그렇다고 적음 */
+    $("tm-meter-row").hidden = !tm;
+    const mIn = $("tm-meter"), meter = tm && typeof tm.meterL === "number" && tm.meterL > 0 ? tm.meterL : null;
+    if (document.activeElement !== mIn) mIn.value = meter ? String(meter) : "";
+    mIn.disabled = !!state.viewer && !state.db;
+    const mine = dm !== null ? dm * 1000 : dn !== null ? dn * 1000 : null;
+    $("tm-err-row").hidden = !tm || !meter || mine === null;
+    if (tm && meter && mine !== null) {
+      const e = (mine - meter) / meter * 100;
+      $("tm-e").textContent = (e > 0 ? "+" : e < 0 ? "−" : "") + Math.abs(e).toFixed(2) + " %";
+      $("tm-e").className = Math.abs(e) < 0.005 ? "" : e > 0 ? "pos" : "neg";
+      $("tm-e-d").textContent = (dm !== null ? "" : "표준상태로 · ") + "차 " + (mine - meter >= 0 ? "+" : "−") + Math.abs(mine - meter).toFixed(2) + " L";
+      $("tm-lim").textContent = "±" + (0.2 / meter * 100).toFixed(2) + " %";
+    }
+    $("tm-save-row").hidden = !tm || !tm.a;
+  }
+  /* CSV: 타이머 구간의 보고 줄 + 맨 아래 요약 */
+  const kst = (ms) => { const d = new Date(ms + 9 * 3600000); return d.getUTCFullYear() + "-" + z2(d.getUTCMonth() + 1) + "-" + z2(d.getUTCDate()) + "T" + z2(d.getUTCHours()) + ":" + z2(d.getUTCMinutes()) + ":" + z2(d.getUTCSeconds()) + "+09:00"; };
+  async function tmSaveCsv() {
+    if (!tm || !tm.a) return;
+    try {
+      const t1 = (tm.b || tm.cur || tm.a).t;
+      const rows = tmRows().filter((r) => r.rx_ms >= tm.a.t && r.rx_ms <= t1);
+      if (!rows.length) throw { message: "이 구간의 보고가 이 화면에 없음 (페이지를 새로 열었으면 1시간 · 4시간 안의 것만 있음)." };
+      const lines = ["Datetime (Asia/Seoul),Report no,Differential pressure (Pa),Static pressure (Pa),Flow (Nm3/h),Total normal (NL),Total actual (L),Temperature (C)"];
+      for (const r of rows) lines.push([kst(r.rx_ms), typeof r.live_seq === "number" ? r.live_seq : r.seq ?? "", num(r.dp_pa, 2), num(r.pg_pa, 0), num(r.flow_nm3h, 3), L(r.total_nm3, 1), typeof r.total_m3 === "number" ? L(r.total_m3, 1) : "", num(r.t_c, 1)].join(",").replace(/—/g, ""));
+      const c = tm.cur, dn = c && c.nm3 !== null && tm.a.nm3 !== null ? (c.nm3 - tm.a.nm3) * 1000 : null, dm = c && c.m3 !== null && tm.a.m3 !== null ? (c.m3 - tm.a.m3) * 1000 : null;
+      lines.push("", ["Summary", kst(tm.a.t), kst(t1)].join(","), ["Meter total normal (NL)", dn === null ? "" : dn.toFixed(2)].join(","), ["Meter total actual (L)", dm === null ? "" : dm.toFixed(2)].join(","),
+        ["Gas meter actual (L)", tm.meterL || ""].join(","), ["Error (%)", tm.meterL && (dm ?? dn) !== null ? (((dm ?? dn) - tm.meterL) / tm.meterL * 100).toFixed(2) : ""].join(","));
+      const dl = window.claude && typeof window.claude.use === "function" ? await window.claude.use("downloads") : null;
+      if (!dl) throw { message: "이 화면에서는 파일 저장이 안 됨." };
+      const a = kst(tm.a.t), b = kst(t1), hm = (s) => s.slice(11, 13) + s.slice(14, 16);
+      await dl.save({ filename: "계량기_" + a.slice(0, 10) + "_" + hm(a) + "-" + hm(b) + ".csv", data: lines.join("\r\n") + "\r\n" });
+      tmSaveMsg = rows.length + "줄 저장함"; tmSaveWarn = false;
+    } catch (e) { tmSaveMsg = e && e.code === "declined" ? null : (e && e.message) || "저장 못 함"; tmSaveWarn = !(e && e.code === "declined"); }
+    renderTimer();
+  }
+
+  /* ── 받기: 주인 화면은 MCP 서버, 다른 기기는 공유 문서 ── */
+  function publishShared() {
+    const v = state.dev;
+    if (!v || !state.db || !state.canWrite || state.pubOff) return;
+    const t = newestT(), now = Date.now();
+    if (t === state.pubT || now - state.pubAt < 10000) return;
+    state.pubT = t; state.pubAt = now;
+    state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist } } })
+      .catch((e) => { const c = e && e.code; if (c === "invalid_argument" || c === "revoked" || c === "not_granted") state.pubOff = true; });
+  }
+  function subscribeShared() {
+    state.db.doc(SHARED_DOC).onSnapshot((snap) => {
+      if (!state.viewer || !snap.exists) return;
+      const d = snap.data();
+      if (d && takeDevices(d.devices)) { renderAll(); }
+    }, () => { /* 무시 */ });
+  }
+  const VIEWER_CODES = ["server_not_connected", "not_granted", "capability_disabled", "capability_removed", "blocked_by_policy", "not_in_manifest"];
+  function enterViewer(why) {
+    if (state.viewer) return;
+    state.viewer = true;
+    if (state.poll) { clearInterval(state.poll); state.poll = null; }
+    if (!state.db) { setConn("offline", "오프라인"); banner({ tone: "bad", title: "값을 받을 길이 없음", hint: "Claude 에 로그인한 상태로 열어야 함." }); return; }
+    setConn("stale", "공유 값 기다리는 중");
+    if (why) banner({ tone: "info", title: "공유 값을 보는 중", hint: why });
+    renderAll();
+  }
+  async function poll() {
+    if (!state.mcp || state.busy || state.viewer) return;
+    state.busy = true;
+    try {
+      const r = await state.mcp.callTool(SERVER, TOOL, { since_ms: state.since }, { cache: { refresh: true } });
+      const p = r && r.payload;
+      if (!p || typeof p !== "object") throw { code: "upstream_error", message: "응답 형식이 예상과 다름" };
+      state.recvAge = p.receiver && typeof p.receiver.age_s === "number" ? p.receiver.age_s : null;
+      if (takeDevices(p.devices)) state.since = Math.max(0, newestT() - 120000);   /* 다음엔 2분 앞부터 (늦게 들어온 줄 대비) */
+      if (!p.receiver || !p.receiver.ok) banner({ tone: "warn", title: "맥 수신기 기록이 없음", hint: "수신기(lora_rx.py, launchd com.samton.bench.lora)가 안 돌거나 아직 받은 보고가 없음." });
+      else if ($("banner").dataset.tone !== "warn" || state.dev) banner(null);
+      tmFeed();
+      renderAll();
+      publishShared();
+    } catch (e) {
+      const code = e && e.code;
+      if (VIEWER_CODES.includes(code) && !state.dev) { enterViewer(code === "server_not_connected" ? "이 기기에서는 계량기 서버(gasmeter-lora)에 닿지 않아, 맥 화면이 올린 공유 값을 보여 줌." : "계량기 서버 호출이 허용되지 않아 공유 값을 보여 줌."); return; }
+      if (code === "approval_required" || code === "cancelled") banner({ tone: "warn", title: "계량기 서버 읽기에 허용이 필요함", hint: "아래 버튼을 누르면 앱이 허용 여부를 물어봄.", retry: true });
+      else banner({ tone: "warn", title: "계량기 서버를 잠깐 못 읽음", hint: (e && e.message) || String(code || "") });
+    } finally { state.busy = false; }
+  }
+
+  async function boot() {
+    hookChart(); hookBrush(); buildRail();
+    const setMin = (v) => { if (!(v > 0)) return; tmMin = Math.min(1440, v); try { localStorage.setItem("meter.timer.min", String(tmMin)); } catch (e) { /* 저장 안 돼도 됨 */ } renderTimer(); };
+    $("tm-min").value = String(tmMin);
+    for (const b of document.querySelectorAll("#tm-presets button")) b.addEventListener("click", () => { $("tm-min").value = b.dataset.min; setMin(Number(b.dataset.min)); });
+    $("tm-min").addEventListener("input", () => setMin(Number($("tm-min").value)));
+    $("tm-start").addEventListener("click", () => { setMin(Number($("tm-min").value) || tmMin); tmPress("start", tmMin); });
+    $("tm-stop").addEventListener("click", () => tmPress("stop"));
+    $("tm-clear").addEventListener("click", () => tmPress("clear"));
+    $("tm-save").addEventListener("click", tmSaveCsv);
+    $("tm-meter").addEventListener("change", () => { const v = Number($("tm-meter").value); tmPress("meter", v > 0 ? v : 0); });
+    $("tm-meter").addEventListener("keydown", (e) => { if (e.key === "Enter") $("tm-meter").blur(); });
+    setInterval(renderTimer, 500);
+    setInterval(() => { renderHead(); renderRail(); renderLora(); renderLte(); }, 5000);   /* '몇 초 전' · 멈춤 표시 */
+    if (window.ResizeObserver) new ResizeObserver(() => redraw()).observe($("chart")); else window.addEventListener("resize", redraw);
+    const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq && mq.addEventListener) mq.addEventListener("change", redraw);
+    new MutationObserver(redraw).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(redraw);
+    renderAll();
+    const claude = window.claude;
+    if (!claude || typeof claude.use !== "function") { setConn("offline", "뷰어 밖"); banner({ tone: "bad", title: "Claude 뷰어 밖에서 열림", hint: "이 페이지는 Claude 에서 아티팩트로 열어야 값이 보임." }); return; }
+    /* 공유 저장소는 누구나 구독함. 계량기 서버를 직접 읽는 건 페이지 주인만 (다른 사람에게 허용 창이 안 뜨게) */
+    const [db, user] = await Promise.all([claude.use("db"), claude.use("user")]);
+    state.db = db;
+    if (db) { subscribeShared(); subscribeTimer(); }
+    let owner = true;
+    if (user) { try { owner = await user.isOwner(); } catch (e) { owner = true; } }
+    if (!owner) { enterViewer("공유받은 화면이라 페이지 주인의 맥이 올린 값을 보여 줌."); return; }
+    const mcp = await claude.use("mcp");
+    if (!mcp) { enterViewer("이 화면에서는 계량기 서버를 못 불러, 공유 값을 보여 줌."); return; }
+    state.mcp = mcp;
+    setConn("stale", "읽는 중");
+    await poll();
+    state.poll = setInterval(poll, POLL_MS);
+  }
+  boot();
+})();
+</script>
