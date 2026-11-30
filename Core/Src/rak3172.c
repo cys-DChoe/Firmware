@@ -240,7 +240,7 @@ rak_ev_kind_t rak_poll(rak_t *r)
 
 /* ---------- 명령 ---------- */
 
-static rak_err_t cmd_raw(rak_t *r, const char *cmd, char *val, size_t val_len, uint32_t timeout_ms)
+static rak_err_t cmd_raw_(rak_t *r, const char *cmd, char *val, size_t val_len, uint32_t timeout_ms)
 {
     if (val != NULL && val_len > 0) {
         val[0] = '\0';
@@ -262,6 +262,9 @@ static rak_err_t cmd_raw(rak_t *r, const char *cmd, char *val, size_t val_len, u
         int c = r->io.getc(r->io.ctx);
         if (c < 0) {
             if ((uint32_t)(r->io.ms(r->io.ctx) - t0) >= timeout_ms) {
+#ifdef LORA_DIAG
+                printf("    (시간 넘김: 줄 버퍼 %u 글자 '%.*s')\n", (unsigned)r->line_len, (int)r->line_len, r->line);
+#endif
                 return RAK_E_TIMEOUT;
             }
             continue;
@@ -271,6 +274,9 @@ static rak_err_t cmd_raw(rak_t *r, const char *cmd, char *val, size_t val_len, u
         }
         char line[RAK_LINE_MAX];
         take_line(r, line, sizeof(line));
+#ifdef LORA_DIAG
+        printf("    < %s\n", line);
+#endif
 
         if (strcmp(line, cmd) == 0) {
             continue;                                /* 메아리(ATE 켜짐) */
@@ -300,6 +306,16 @@ static rak_err_t cmd_raw(rak_t *r, const char *cmd, char *val, size_t val_len, u
         }
         /* 그 밖의 줄(시작 문구 · 도움말)은 버림 */
     }
+}
+
+/* 벤치 진단(-DLORA_DIAG=ON): 명령마다 결과 한 줄 */
+static rak_err_t cmd_raw(rak_t *r, const char *cmd, char *val, size_t val_len, uint32_t timeout_ms)
+{
+    const rak_err_t e = cmd_raw_(r, cmd, val, val_len, timeout_ms);
+#ifdef LORA_DIAG
+    printf("  LoRa > %s → %d%s%s\n", cmd, (int)e, (val != NULL && val[0]) ? " · " : "", (val != NULL) ? val : "");
+#endif
+    return e;
 }
 
 rak_err_t rak_wake(rak_t *r)

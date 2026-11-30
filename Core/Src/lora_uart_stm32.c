@@ -8,6 +8,9 @@ lora_uart_t g_lora_uart;
 static int io_write(void *ctx, const char *s, size_t n)
 {
     lora_uart_t *u = ctx;
+    while ((uint32_t)(HAL_GetTick() - u->last_rx_ms) < LORA_TX_GAP_MS) {
+        /* 모듈이 막 답한 참이면 잠깐 기다림 (LORA_TX_GAP_MS 설명) */
+    }
     return HAL_UART_Transmit(&u->h, (const uint8_t *)s, (uint16_t)n, TX_TIMEOUT_MS) == HAL_OK ? 0 : -1;
 }
 
@@ -62,6 +65,7 @@ HAL_StatusTypeDef lora_uart_init(lora_uart_t *u, uint32_t baud)
 
     u->head = u->tail = 0;
     u->overruns = 0;
+    u->last_rx_ms = HAL_GetTick() - LORA_TX_GAP_MS;
 
     /* 커널 클럭: 9600 이하는 LSE(Stop 중에도 받음, BRR 874 · 오차 −213 ppm), 그보다 빠르면 PCLK3 */
     const bool lse = baud <= LORA_LSE_MAX_BAUD;
@@ -121,6 +125,7 @@ void lora_uart_irq(lora_uart_t *u)
     }
     while (r->ISR & USART_ISR_RXNE_RXFNE) {
         const uint8_t c = (uint8_t)r->RDR;
+        u->last_rx_ms = HAL_GetTick();
         const uint16_t next = (uint16_t)((u->head + 1u) & (LORA_RX_BUF - 1u));
         if (next != u->tail) {           /* 꽉 차면 새 글자를 버림 */
             u->buf[u->head] = c;

@@ -45,6 +45,9 @@ static nvlog_t s_nv_set, s_nv_ctr;
 static flash_ops_t s_cal_ops;          /* 교정값 — 외부 플래시 */
 static nvlog_t s_nv_cal;
 static rak_t s_rak;
+#ifdef LORA_DIAG
+static void lora_diag(void);
+#endif
 static lte_t s_lte;
 static app_t s_app;
 static volatile bool s_btn_irq;
@@ -355,6 +358,9 @@ int main(void)
     }
     rak_init(&s_rak, &g_lora_uart.io);
     wdg_kick();
+#ifdef LORA_DIAG
+    lora_diag();
+#endif
     printf("LoRa: %d\n", (int)app_lora_start(&s_app));
 
     /* LTE (1차: 켜고 · 망 확인 · 끄기만). 평소엔 꺼 둠 — LoRa 명령 02 로 한 번 시험.
@@ -466,6 +472,72 @@ static void gpio_init(void)
     HAL_NVIC_SetPriority(EXTI13_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(EXTI13_IRQn);
 }
+
+
+#ifdef LORA_DIAG
+/* 벤치용: 모듈과 주고받은 날 글자를 그대로 찍음 (-DLORA_DIAG=ON). 리셋 뒤 시작 문구 · "AT" · "AT+VER=?" 를 두 속도로 */
+static void lora_diag_dump(const char *what, uint32_t ms)
+{
+    const uint32_t t0 = HAL_GetTick();
+    char hex[3 * 64 + 1];
+    char asc[64 + 1];
+    size_t n = 0;
+    uint32_t total = 0, first = 0, last = 0;
+    while ((HAL_GetTick() - t0) < ms) {
+        const int c = g_lora_uart.io.getc(&g_lora_uart);
+        if (c < 0) {
+            continue;
+        }
+        if (total == 0) {
+            first = HAL_GetTick() - t0;
+        }
+        last = HAL_GetTick() - t0;
+        total++;
+        if (n < 64u) {
+            snprintf(&hex[3 * n], 4, "%02X ", (unsigned)c);
+            asc[n] = (c >= 0x20 && c < 0x7F) ? (char)c : '.';
+            n++;
+        }
+    }
+    hex[3 * n] = '\0';
+    asc[n] = '\0';
+    printf("LoRa 진단 %s: %lu 바이트 (%lu–%lu ms) · 넘침 %lu\n  %s\n  [%s]\n", what, (unsigned long)total, (unsigned long)first, (unsigned long)last,
+           (unsigned long)g_lora_uart.overruns, hex, asc);
+}
+
+static void lora_diag(void)
+{
+    static const uint32_t bauds[2] = {115200u, 9600u};
+    for (int i = 0; i < 2; i++) {
+        g_lora_uart.io.set_baud(&g_lora_uart, bauds[i]);
+        printf("LoRa 진단: %lu bps · RST 핀 %d · RX 핀 %d\n", (unsigned long)bauds[i],
+               (int)HAL_GPIO_ReadPin(MODEM_RST_PORT, MODEM_RST_PIN), (int)HAL_GPIO_ReadPin(MODEM_TX_PORT, MODEM_TX_PIN));
+        g_lora_uart.io.rst(&g_lora_uart, false);
+        HAL_Delay(5);
+        g_lora_uart.io.rst(&g_lora_uart, true);
+        lora_diag_dump("리셋 뒤 2 s", 2000u);
+        wdg_kick();
+        g_lora_uart.io.write(&g_lora_uart, "AT\r\n", 4);
+        lora_diag_dump("AT", 600u);
+        g_lora_uart.io.write(&g_lora_uart, "AT+VER=?\r\n", 10);
+        lora_diag_dump("AT+VER=?", 600u);
+        g_lora_uart.io.write(&g_lora_uart, "AT+NWM=?\r\n", 10);
+        lora_diag_dump("AT+NWM=?", 2000u);
+        g_lora_uart.io.write(&g_lora_uart, "AT+BAND=?\r\n", 11);
+        lora_diag_dump("AT+BAND=?", 1000u);
+        g_lora_uart.io.write(&g_lora_uart, "AT+LPM=?\r\n", 10);
+        lora_diag_dump("AT+LPM=?", 1000u);
+        /* 드라이버처럼: AT → 바로 다음 명령(명령 · 줄바꿈 따로 보냄) */
+        g_lora_uart.io.write(&g_lora_uart, "AT\r\n", 4);
+        lora_diag_dump("AT (연달아 1)", 150u);
+        g_lora_uart.io.write(&g_lora_uart, "AT+NWM=?", 8);
+        g_lora_uart.io.write(&g_lora_uart, "\r\n", 2);
+        lora_diag_dump("AT+NWM=? (연달아 2)", 2500u);
+        wdg_kick();
+    }
+    g_lora_uart.io.set_baud(&g_lora_uart, APP_LORA_BAUD);
+}
+#endif
 
 /* LSE(32.768 kHz 크리스털, PC14/PC15) 켜기 — RTC · 잠에서 깨우기 · LoRa UART 9600 의 시계 */
 static HAL_StatusTypeDef lse_start(void)

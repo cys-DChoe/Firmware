@@ -7,11 +7,15 @@
 
 #define LORA_RX_BUF  1024u   /* 2의 거듭제곱 */
 #define LORA_LSE_MAX_BAUD  9600u   /* LSE 32.768 kHz 로 낼 수 있는 가장 빠른 속도 (lowpower.h) */
+/* 모듈이 보낸 마지막 글자 뒤 이만큼 지나야 보냄. RUI 4.2.4 · LPM=1 은 답(OK) 직후 수 ms 안에 온 명령을 통째로 버림
+ * (11/30 PCB3_2 실측: 바로 보낸 "AT+NWM=?" 무응답 → 50 ms 쉬니 설정 · 가입까지 됨) */
+#define LORA_TX_GAP_MS     50u
 
 typedef struct {
     UART_HandleTypeDef h;
     volatile uint16_t head, tail;
     volatile uint32_t overruns;
+    volatile uint32_t last_rx_ms;   /* 마지막으로 글자를 받은 HAL 틱 */
     uint8_t buf[LORA_RX_BUF];
     rak_io_t io;
 } lora_uart_t;
