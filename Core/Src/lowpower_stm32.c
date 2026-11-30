@@ -83,6 +83,25 @@ lp_wake_t lp_sleep_ms(uint32_t ms)
     return s_timer_fired ? LP_WAKE_TIMER : LP_WAKE_OTHER;
 }
 
+lp_wake_t lp_nap_ms(uint32_t ms)
+{
+    uint32_t reload;
+    if (!lp_wut_reload(ms, &reload)) {
+        return LP_WAKE_OTHER;
+    }
+    s_timer_fired = false;
+    if (HAL_RTCEx_SetWakeUpTimer_IT(&g_rtc, reload, RTC_WAKEUPCLOCK_RTCCLK_DIV16, 0) != HAL_OK) {
+        return LP_WAKE_OTHER;
+    }
+    /* SysTick(1 ms) · UART 인터럽트가 깨워도 타이머가 울릴 때까지 다시 잠. 타이머가 안 울려도 틱으로 빠져나옴 */
+    const uint32_t t0 = HAL_GetTick();
+    while (!s_timer_fired && (uint32_t)(HAL_GetTick() - t0) < ms + 50u) {
+        __WFI();
+    }
+    HAL_RTCEx_DeactivateWakeUpTimer(&g_rtc);
+    return LP_WAKE_TIMER;
+}
+
 uint32_t lp_time_unix(void)
 {
     RTC_TimeTypeDef t;

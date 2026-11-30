@@ -17,6 +17,8 @@ ChirpStack 쪽 설정: Applications → gasmeter → Integrations → HTTP
 """
 import base64
 import csv
+import hmac
+import secrets
 import ipaddress
 import json
 import os
@@ -38,6 +40,27 @@ LATEST = os.path.join(LOG_DIR, "latest.json")
 RECENT_MAX = 240          # 기기마다 쌓아 두는 최근 보고 수 (1분 보고면 4시간)
 LIVE_MAX = 720            # 빠른 보고(포트 5, 벤치 빌드) 쌓아 두는 수 (5초면 1시간)
 BODY_MAX = 64 * 1024      # 이보다 큰 요청은 버림
+# LTE 길 (11/30): 계량기가 LTE 로 직접 보내는 보고. 바깥(터널)에서 오는 요청은 /lte/<토큰> 만 받음.
+# 토큰은 처음 켤 때 이 파일 옆 lte_token.txt 에 만들어 둠 (git 에 안 올림 · 펌웨어 빌드 때 이 값을 넣음)
+TOKEN_FILE = os.path.join(_HERE, "lte_token.txt")
+
+
+def _token():
+    try:
+        with open(TOKEN_FILE, encoding="utf-8") as f:
+            t = f.read().strip()
+        if len(t) >= 16:
+            return t
+    except OSError:
+        pass
+    t = secrets.token_urlsafe(18)
+    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+        f.write(t + "\n")
+    os.chmod(TOKEN_FILE, 0o600)
+    return t
+
+
+TOKEN = _token()
 CSV_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c",
             "patm_pa", "batt_mv", "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "hex"]
 
@@ -83,10 +106,10 @@ LIVE_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "live_seq", "dp_pa", "pg_pa",
              "rssi", "snr", "hex"]
 
 
-def _csv_live(row, eui, name):
-    """빠른 보고는 따로 lora/live-YYYY-MM-DD.csv 에"""
+def _csv_live(row, eui, name, via="lora"):
+    """빠른 보고는 따로 lora/live-YYYY-MM-DD.csv 에. LTE 로 온 것은 live-lte-YYYY-MM-DD.csv (rx_time = 그 길로 도착한 시각)"""
     os.makedirs(LOG_DIR, exist_ok=True)
-    path = os.path.join(LOG_DIR, "live-" + time.strftime("%Y-%m-%d", time.localtime(row["rx_ms"] / 1000)) + ".csv")
+    path = os.path.join(LOG_DIR, ("live-lte-" if via == "lte" else "live-") + time.strftime("%Y-%m-%d", time.localtime(row["rx_ms"] / 1000)) + ".csv")
     new = not os.path.exists(path)
     with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
         w = csv.writer(f)
@@ -108,7 +131,37 @@ def _eui_ok(s):
     return isinstance(s, str) and len(s) == 16 and all(c in "0123456789abcdefABCDEF" for c in s)
 
 
-def handle_event(event, body, now_ms=None):
+def _other_path(rows, row, via, now_ms, look=80):
+    """같은 보고(바이트가 같음)가 다른 길(LoRa ↔ LTE)로 이미 와 있으면 그 줄에 도착 시각만 적고 그 줄을 돌려줌.
+    같은 길로 또 온 것(다시 보냄)이면 "dup"."""
+    for r in reversed(rows[-look:]):
+        if r.get("hex") == row["hex"] and now_ms - r.get("rx_ms", 0) < 15 * 60 * 1000:
+            if r.get(via + "_ms") is not None:
+                return "dup"
+            r[via + "_ms"] = now_ms
+            return r
+    return None
+
+
+def handle_lte(text, now_ms=None):
+    """LTE 로 온 본문: 한 줄에 '<DevEUI 16진>,<포트>,<보고 16진>' (여러 줄 가능 — 나중에 묶어 보낼 때). 받은 줄 수를 돌려줌."""
+    n = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(",")
+        if len(parts) != 3 or not _eui_ok(parts[0]):
+            raise ValueError("줄 형식이 '<DevEUI>,<포트>,<16진>' 이 아님")
+        eui, port, hx = parts[0].lower(), int(parts[1]), bytes.fromhex(parts[2])
+        name = (_devices.get(eui) or {}).get("name") or eui
+        handle_event("up", {"deviceInfo": {"devEui": eui, "deviceName": name}, "fPort": port,
+                            "data": base64.b64encode(hx).decode()}, now_ms=now_ms, via="lte")
+        n += 1
+    return n
+
+
+def handle_event(event, body, now_ms=None, via="lora"):
     """ChirpStack 이벤트 하나 처리. 받아들였으면 짧은 설명 글, 무시했으면 None.
     형식이 이상하면 ValueError."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -135,10 +188,19 @@ def handle_event(event, body, now_ms=None):
         rx = [r for r in (_pick(body, "rxInfo", "rx_info") or []) if isinstance(r, dict)]
         best = max(rx, key=lambda r: r.get("rssi", -999)) if rx else {}
         row = {"rx_ms": now_ms, "fcnt": _pick(body, "fCnt", "f_cnt"), "port": port, "dr": _pick(body, "dr"),
-               "rssi": best.get("rssi"), "snr": best.get("snr"), "hex": raw.hex()}
-        last = dev.get("last") or {}
-        if port == 1 and row["fcnt"] is not None and row["fcnt"] == last.get("fcnt") and row["hex"] == last.get("hex"):
-            return None  # ChirpStack 이 같은 보고를 다시 보낸 것 (앞서 응답이 늦었거나 실패했을 때)
+               "rssi": best.get("rssi"), "snr": best.get("snr"), "hex": raw.hex(), "via": via, via + "_ms": now_ms}
+        if port in (1, 5):
+            # 두 길로 보내는 시험: 같은 보고가 다른 길로 먼저 와 있으면 새 줄을 안 만들고 도착 시각만 보탬
+            hit = _other_path(dev["recent"] if port == 1 else dev.setdefault("live", []), row, via, now_ms)
+            if hit is not None:
+                if hit != "dup":
+                    if via == "lora":   # LTE 로 먼저 온 줄에 전파 정보를 채움
+                        hit.update({k: row[k] for k in ("fcnt", "dr", "rssi", "snr")})
+                    dev["rx_total"] = int(dev.get("rx_total") or 0) + 1
+                    if port == 5:
+                        _csv_live(dict(hit, rx_ms=now_ms), eui, name, via)
+                    _save(now_ms)
+                return None
         if port == 1:
             row.update(report_decode.decode(raw))
             dev["last"] = row
@@ -147,14 +209,11 @@ def handle_event(event, body, now_ms=None):
             _csv(row, eui, name)
             what = f"{name} 보고 #{row['seq']}"
         elif port == 5:
-            if dev.get("live_dup") == [row["fcnt"], row["hex"]]:
-                return None  # 다시 보낸 것
             row.update(report_decode.decode_live(raw))
             live = dev.setdefault("live", [])
             live.append(row)
             del live[:-LIVE_MAX]
-            dev["live_dup"] = [row["fcnt"], row["hex"]]
-            _csv_live(row, eui, name)
+            _csv_live(row, eui, name, via)
             what = None  # 5초마다라 화면 로그는 안 찍음
         elif port == 2:
             row.update(report_decode.decode_lte(raw))
@@ -195,7 +254,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _outside(self):
+        """터널(cloudflared)을 거쳐 바깥에서 온 요청인가 — 터널은 이 맥 안에서 붙으므로 주소로는 구분이 안 됨"""
+        return any(self.headers.get(h) for h in ("CF-Connecting-IP", "Cf-Ray", "Cdn-Loop", "X-Forwarded-For"))
+
     def do_GET(self):  # 살아 있는지 보기용
+        if self._outside():
+            return self._reply(404, {"error": "not found"})
         if not _lan(self.client_address[0]):
             return self._reply(403, {"error": "lan only"})
         with _lock:
@@ -212,6 +277,18 @@ class Handler(BaseHTTPRequestHandler):
         if n <= 0 or n > BODY_MAX:
             return self._reply(413, {"error": "bad length"})
         raw = self.rfile.read(n)
+        path = urlparse(self.path).path
+        if path.startswith("/lte/"):
+            if not hmac.compare_digest(path[5:].encode(), TOKEN.encode()):
+                return self._reply(404, {"error": "not found"})
+            try:
+                cnt = handle_lte(raw.decode("ascii"))   # 잠금은 handle_event 안에서 잡음
+            except Exception as e:
+                print(time.strftime("%H:%M:%S"), "LTE 버림:", type(e).__name__, e, flush=True)
+                return self._reply(400, {"error": "bad body"})
+            return self._reply(200, {"ok": True, "n": cnt})
+        if self._outside():
+            return self._reply(404, {"error": "not found"})   # 바깥에서는 /lte/<토큰> 만
         event = (parse_qs(urlparse(self.path).query).get("event") or [""])[0]
         try:
             body = json.loads(raw)

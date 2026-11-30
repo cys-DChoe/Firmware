@@ -50,3 +50,6 @@ __pycache__/
 
 # 실시간 페이지 글꼴 원본 (5 MB, build_page.py 가 안내하는 주소에서 받음)
 bench/claude-page/web/fonts/
+
+# LTE 수신 토큰 (수신기가 만듦)
+bench/server/lte_token.txt

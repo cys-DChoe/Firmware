@@ -64,6 +64,12 @@ print("  빠른 보고 파이썬 풀기 대조:", "통과" if not bad else f"다
 l = d.decode_lte(bytes([1, 0, 1, 1, 20, 0x00, 0x2D]))   # 망 등록됨 · QPOWD · 집 망 · CSQ 20 · 45 초
 lbad = [k for k, w in {"ok": True, "code_name": "망 등록됨", "off_name": "AT+QPOWD 로 꺼짐", "reg_name": "집 망", "dbm": -73, "secs": 45}.items() if l[k] != w]
 l2 = d.decode_lte(bytes([2, 0, 1, 5, 15, 0x00, 0x2D, 1, 4, 4, 5]))   # test_lte.c 형식 2: 데이터 ping 받음 4/4 · 45 ms → 5
+l3 = d.decode_lte(bytes([2, 0, 1, 5, 15, 0x00, 0x2D, 8, 0x02, 0x43, 4]))   # test_lte.c 보고 연결: TLS 못 엶 · 579 · 다시 4
+assert l3["link"] and l3["data_name"] == "TLS 못 엶" and l3["link_err"] == 579 and l3["link_reopens"] == 4 and not l3["data_ok"] and l3["ping_ms"] is None, l3
+l4 = d.decode_lte(bytes([2, 0, 1, 5, 15, 0x00, 0x2D, 7, 0, 0, 0]))
+assert l4["link"] and l4["data_ok"] and l4["data_name"] == "보고 연결 열림", l4
+l5 = d.decode_lte(bytes([2, 5, 1, 2, 12, 0x00, 0xC0, 0, 0x00, 0x0F, 1]))   # test_lte.c 망 등록 실패 · 사유 15 · APN 비움
+assert l5["rej"] == 15 and l5["apn_reset"] and l5["ping_ms"] is None and not l5["data_ok"], l5
 lbad += [k for k, w in {"reg_name": "로밍", "dbm": -83, "data_name": "ping 받음", "data_ok": True, "ping_sent": 4, "ping_rcvd": 4, "ping_ms": 50}.items() if l2[k] != w]
 print("  LTE 결과 파이썬 풀기:", "통과" if not lbad else f"다름 {lbad}")
 sys.exit(1 if bad or lbad else 0)

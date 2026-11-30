@@ -19,16 +19,43 @@ typedef struct {
     uint8_t creg_stat;             /* 2G 등록 상태 (+CREG) — 0 = 안 됨 */
     bool qpowd_ignored, key_off_ignored, key_ignored_until_reset;
     /* 데이터 시험 (11/30) */
-    bool apn_reject, act_fail, no_qping, ping_lost;   /* APN 거절 · 연결 실패 · QPING 없음 · 대답 없음 */
+    bool apn_reject, act_fail, no_qping, ping_lost;   /* APN 설정 거절 · 연결 실패 · QPING 없음 · 대답 없음 */
+    char apn[32];                  /* 모듈에 저장된 1번 연결 설정 APN (11/30: "data.mono" 면 망이 붙기를 받아 주지 않음 — 실물 흉내) */
+    bool apn_blocks;               /* 위 흉내를 켬 */
+    uint16_t reject_cause;         /* 붙기 거절 사유 (+CEREG 3 의 reject_cause, 0 = 없음) */
+    bool cereg3;                   /* AT+CEREG=3 받음 */
+    int cfun_cmds, qicsgp_sets;
+    uint32_t cfun_t;               /* 마지막 AT+CFUN=1 시각 (붙기를 다시 시작) */
     uint32_t act_delay;            /* AT+QIACT 가 OK 까지 걸리는 초 */
     uint32_t act_ok_at;            /* 이 시각에 OK (0 = 없음) */
     bool act_open, ping_due;
     uint32_t ping_at;
     int qping_cmds, qideact_cmds;
+    /* 보고 연결 (11/30): TLS 소켓 · HTTP 서버 흉내 */
+    unsigned tls_err;              /* +QSSLOPEN: 0,<이 값> (0 = 열림) */
+    int tls_fail_first;            /* 처음 이만큼은 579(핸드셰이크 실패)로 */
+    uint32_t tls_delay;            /* AT+QSSLOPEN 뒤 결과 URC 까지 초 */
+    bool tls_no_urc;               /* 결과 URC 가 끝내 안 옴 */
+    bool sni_reject;               /* "sni" 설정을 모르는 펌웨어 */
+    unsigned http_status;          /* 서버 대답 상태 (기본 200) */
+    uint32_t resp_delay;           /* 보낸 뒤 대답까지 초 */
+    bool no_reply;                 /* 서버가 대답을 안 함 */
+    int close_after_posts;         /* 이만큼 POST 를 받으면 서버가 끊음 (0 = 안 끊음) */
+    bool send_fail;                /* AT+QSSLSEND 가 SEND FAIL */
+    bool tls_open;
+    uint32_t tls_urc_at, resp_at;
+    int resp_due;                  /* 아직 안 준 대답 수 */
+    int raw_left;                  /* '>' 뒤 받을 글자 수 */
+    char req[768];                 /* 마지막으로 받은 POST 전문 */
+    int req_len;
+    char sock[4096];               /* 모듈에 쌓인 서버 대답 */
+    int sock_len;
+    char tls_host[80];
+    int sslopen_cmds, sslclose_cmds, sslcfg_cmds, posts, recv_cmds;
     int presses, resets, cmds;
-    char rx[512];
+    char rx[8192];
     int rx_head, rx_tail;
-    char tx[128];
+    char tx[160];
     int tx_len;
 } fake_lte_t;
 

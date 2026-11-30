@@ -381,6 +381,14 @@ int main(void)
     lte_board_init(&g_lte_uart);
     lte_init(&s_lte, &g_lte_uart.io);
     app_set_lte(&s_app, &s_lte);
+#if defined(LTE_POST_HOST) && defined(LTE_POST_PATH)
+    /* 벤치: -DLTE_POST_HOST=… -DLTE_POST_PATH=/lte/<토큰> 으로 빌드하면 빠른 보고를 LTE 로도 보냄 (LoRa 와 맞대 보기).
+     * LTE 모듈을 켜 둔 채라 배터리를 많이 씀 — 끝나면 두 값을 비워 다시 빌드. 길은 -DLIVE_PATHS=1(LoRa) · 2(LTE) · 3(둘 다, 기본) */
+    (void)app_set_lte_link(&s_app, LTE_POST_HOST, LTE_POST_PATH);
+#if defined(LIVE_PATHS)
+    app_set_live_paths(&s_app, (uint8_t)(LIVE_PATHS));
+#endif
+#endif
     s_app.no_baro = !BOARD_HAS_BARO;
 #ifdef LTE_TEST_AT_BOOT
     printf("LTE 시험: %s\n", app_lte_test(&s_app) ? "시작" : "안 함");
@@ -401,7 +409,8 @@ int main(void)
             s_btn_irq = false;
             button_check();
         }
-        if (lp_sleep_ms(ms) == LP_WAKE_TIMER && !healthy) {
+        /* LTE UART 가 켜져 있으면 Stop 대신 얕은 잠 — Stop 중엔 USART6 가 글자를 못 받음 (모듈 알림 · 서버 대답을 놓침) */
+        if ((g_lte_uart.up ? lp_nap_ms(ms) : lp_sleep_ms(ms)) == LP_WAKE_TIMER && !healthy) {
             slept_ms += ms;
         }
     }

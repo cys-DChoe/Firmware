@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "fake_lte.h"
 
@@ -11,6 +12,9 @@ void fake_lte_new(fake_lte_t *f, uint32_t *now)
     f->reg_stat = 1;
     f->qpowd_delay = 3;
     f->act_delay = 3;
+    f->tls_delay = 2;
+    f->http_status = 200;
+    f->resp_delay = 1;
 }
 
 static uint32_t T(fake_lte_t *f) { return *f->now; }
@@ -35,9 +39,48 @@ static void tick(fake_lte_t *f)
             say(f, "\r\n+QPING: 0,4,4,0,40,52,45\r\n");
         }
     }
+    if (f->on && f->tls_urc_at != 0u && T(f) >= f->tls_urc_at) {
+        f->tls_urc_at = 0;
+        unsigned err = f->tls_err;
+        if (f->tls_fail_first > 0) {
+            f->tls_fail_first--;
+            err = 579;
+        }
+        if (!f->tls_no_urc) {
+            char b[40];
+            snprintf(b, sizeof(b), "\r\n+QSSLOPEN: 0,%u\r\n", err);
+            say(f, b);
+            f->tls_open = err == 0u;
+        }
+    }
+    if (f->on && f->tls_open && f->resp_due > 0 && !f->no_reply && T(f) >= f->resp_at) {
+        /* 서버 대답 (터널 앞단이 붙이는 머리글 흉내 — 128자를 넘는 줄도 있음) */
+        while (f->resp_due > 0) {
+            f->resp_due--;
+            const bool was_empty = f->sock_len == 0;
+            f->sock_len += snprintf(f->sock + f->sock_len, sizeof(f->sock) - (size_t)f->sock_len,
+                "HTTP/1.1 %u %s\r\nDate: Mon, 30 Nov 2026 07:42:00 GMT\r\nContent-Type: application/json; charset=utf-8\r\n"
+                "Content-Length: 20\r\nConnection: keep-alive\r\n"
+                "Report-To: {\"endpoints\":[{\"url\":\"https:\\/\\/a.nel.cloudflare.com\\/report\\/v4?s=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz\"}],\"group\":\"cf-nel\",\"max_age\":604800}\r\n"
+                "NEL: {\"success_fraction\":0,\"report_to\":\"cf-nel\",\"max_age\":604800}\r\nServer: cloudflare\r\n"
+                "CF-RAY: a62836852e0bdd08-ICN\r\nalt-svc: h3=\":443\"; ma=86400\r\n\r\n{\"ok\": true, \"n\": 1}",
+                f->http_status, f->http_status == 200u ? "OK" : "Not Found");
+            if (was_empty) {
+                say(f, "\r\n+QSSLURC: \"recv\",0\r\n");
+            }
+        }
+        if (f->close_after_posts > 0 && f->posts >= f->close_after_posts) {
+            f->close_after_posts = 0;
+            f->tls_open = false;
+            say(f, "\r\n+QSSLURC: \"closed\",0\r\n");
+        }
+    }
     if (f->on && f->off_at != 0u && T(f) >= f->off_at) {
         f->on = false;
         f->io = false;
+        f->tls_open = false;
+        f->sock_len = 0;
+        f->resp_due = 0;
         if (f->key_down) {
             f->key_t = f->off_at;       /* 꺼진 뒤에도 눌려 있으면 그때부터 '켜기 누름'으로 셈 (2 s 넘으면 다시 켜짐) */
         }
@@ -66,10 +109,42 @@ static void handle(fake_lte_t *f, const char *c)
         say(f, "\r\nOK\r\n");
     } else if (strcmp(c, "AT+CPIN?") == 0) {
         say(f, f->sim ? "\r\n+CPIN: READY\r\n\r\nOK\r\n" : "\r\n+CME ERROR: 10\r\n");
+    } else if (strcmp(c, "AT+CEREG=3") == 0) {
+        f->cereg3 = true;
+        say(f, "\r\nOK\r\n");
     } else if (strcmp(c, "AT+CEREG?") == 0) {
-        const unsigned st = (T(f) - f->boot_t >= f->reg_after) ? f->reg_stat : 2u;
-        snprintf(b, sizeof(b), "\r\n+CEREG: 0,%u\r\n\r\nOK\r\n", st);
+        const uint32_t t0 = f->cfun_t > f->boot_t ? f->cfun_t : f->boot_t;
+        const bool blocked = f->apn_blocks && strcmp(f->apn, "data.mono") == 0;
+        const unsigned st = (!blocked && T(f) - t0 >= f->reg_after) ? f->reg_stat : 2u;
+        if (f->cereg3 && st != 1u && st != 5u && f->reject_cause != 0u) {
+            snprintf(b, sizeof(b), "\r\n+CEREG: 3,%u,\"2E1C\",\"0B3A9F01\",7,0,%u\r\n\r\nOK\r\n", st, (unsigned)f->reject_cause);
+        } else if (f->cereg3) {
+            snprintf(b, sizeof(b), "\r\n+CEREG: 3,%u,\"2E1C\",\"0B3A9F01\",7\r\n\r\nOK\r\n", st);
+        } else {
+            snprintf(b, sizeof(b), "\r\n+CEREG: 0,%u\r\n\r\nOK\r\n", st);
+        }
         say(f, b);
+    } else if (strcmp(c, "AT+QICSGP=1") == 0) {
+        snprintf(b, sizeof(b), "\r\n+QICSGP: 1,\"%s\",\"\",\"\",0\r\n\r\nOK\r\n", f->apn);
+        say(f, b);
+    } else if (strncmp(c, "AT+QICSGP=1,", 12) == 0) {
+        f->qicsgp_sets++;
+        if (f->apn_reject) {
+            say(f, "\r\nERROR\r\n");
+        } else {
+            const char *q1 = strchr(c, '"');
+            const char *q2 = q1 != NULL ? strchr(q1 + 1, '"') : NULL;
+            const size_t n = (q1 && q2) ? (size_t)(q2 - q1 - 1) : 0u;
+            memcpy(f->apn, q1 ? q1 + 1 : "", n < sizeof(f->apn) - 1u ? n : sizeof(f->apn) - 1u);
+            f->apn[n < sizeof(f->apn) - 1u ? n : sizeof(f->apn) - 1u] = '\0';
+            say(f, "\r\nOK\r\n");
+        }
+    } else if (strncmp(c, "AT+CFUN=", 8) == 0) {
+        f->cfun_cmds++;
+        if (c[8] == '1') {
+            f->cfun_t = T(f);
+        }
+        say(f, "\r\nOK\r\n");
     } else if (strcmp(c, "AT+CREG?") == 0) {
         snprintf(b, sizeof(b), "\r\n+CREG: 0,%u\r\n\r\nOK\r\n", (unsigned)f->creg_stat);
         say(f, b);
@@ -77,8 +152,6 @@ static void handle(fake_lte_t *f, const char *c)
         say(f, "\r\n+CSQ: 18,99\r\n\r\nOK\r\n");
     } else if (strcmp(c, "AT+COPS?") == 0) {
         say(f, "\r\n+COPS: 0,0,\"SKTelecom\",7\r\n\r\nOK\r\n");
-    } else if (strncmp(c, "AT+QICSGP=1,1,", 14) == 0) {
-        say(f, f->apn_reject ? "\r\nERROR\r\n" : "\r\nOK\r\n");
     } else if (strcmp(c, "AT+QIACT=1") == 0) {
         f->act_ok_at = T(f) + f->act_delay;    /* OK 는 나중에 (tick) */
     } else if (strcmp(c, "AT+QIACT?") == 0) {
@@ -96,6 +169,55 @@ static void handle(fake_lte_t *f, const char *c)
         f->qideact_cmds++;
         f->act_open = false;
         say(f, "\r\nOK\r\n");
+    } else if (strncmp(c, "AT+QSSLCFG=", 11) == 0) {
+        f->sslcfg_cmds++;
+        say(f, (f->sni_reject && strstr(c, "\"sni\"") != NULL) ? "\r\nERROR\r\n" : "\r\nOK\r\n");
+    } else if (strncmp(c, "AT+QSSLOPEN=1,1,0,\"", 19) == 0) {
+        f->sslopen_cmds++;
+        const char *q = strchr(c + 19, '"');
+        const size_t n = q != NULL ? (size_t)(q - (c + 19)) : 0u;
+        memcpy(f->tls_host, c + 19, n < sizeof(f->tls_host) - 1u ? n : sizeof(f->tls_host) - 1u);
+        f->tls_host[n < sizeof(f->tls_host) - 1u ? n : sizeof(f->tls_host) - 1u] = '\0';
+        if (!f->act_open || f->tls_open) {
+            say(f, "\r\nERROR\r\n");                /* 데이터 연결이 없음 · 이미 열려 있음 */
+        } else {
+            say(f, "\r\nOK\r\n");
+            f->tls_urc_at = T(f) + f->tls_delay;
+        }
+    } else if (strncmp(c, "AT+QSSLSEND=0,", 14) == 0) {
+        if (!f->tls_open) {
+            say(f, "\r\nERROR\r\n");
+        } else {
+            f->raw_left = atoi(c + 14);
+            f->req_len = 0;
+            say(f, "\r\n> ");
+        }
+    } else if (strncmp(c, "AT+QSSLRECV=0,", 14) == 0) {
+        f->recv_cmds++;
+        if (!f->tls_open && f->sock_len == 0) {
+            say(f, "\r\nERROR\r\n");
+        } else {
+            int n = atoi(c + 14);
+            if (n > f->sock_len) {
+                n = f->sock_len;
+            }
+            snprintf(b, sizeof(b), "\r\n+QSSLRECV: %d\r\n", n);
+            say(f, b);
+            for (int i = 0; i < n; i++) {
+                const char one[2] = {f->sock[i], '\0'};
+                say(f, one);
+            }
+            memmove(f->sock, f->sock + n, (size_t)(f->sock_len - n));
+            f->sock_len -= n;
+            say(f, "\r\n\r\nOK\r\n");
+        }
+    } else if (strncmp(c, "AT+QSSLCLOSE=0", 14) == 0) {
+        f->sslclose_cmds++;
+        f->tls_open = false;
+        f->tls_urc_at = 0;
+        f->sock_len = 0;
+        f->resp_due = 0;
+        say(f, "\r\nOK\r\n");
     } else if (strcmp(c, "AT+QPOWD=1") == 0) {
         say(f, "\r\nOK\r\n");
         if (!f->qpowd_ignored) {
@@ -111,6 +233,24 @@ static int w(void *ctx, const char *s, size_t n)
     fake_lte_t *f = ctx;
     tick(f);
     for (size_t i = 0; i < n; i++) {
+        if (f->raw_left > 0) {                  /* '>' 뒤: 본문을 그대로 받음 */
+            if (f->req_len < (int)sizeof(f->req) - 1) {
+                f->req[f->req_len++] = s[i];
+                f->req[f->req_len] = '\0';
+            }
+            if (--f->raw_left == 0) {
+                if (f->send_fail) {
+                    say(f, "\r\nSEND FAIL\r\n");
+                } else {
+                    say(f, "\r\nSEND OK\r\n");
+                    f->posts++;
+                    if (f->resp_due++ == 0) {
+                        f->resp_at = T(f) + f->resp_delay;
+                    }
+                }
+            }
+            continue;
+        }
         if (s[i] == '\r') {
             continue;
         }

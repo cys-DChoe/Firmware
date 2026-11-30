@@ -28,23 +28,64 @@ static uint32_t since(const lte_t *l, uint32_t now)
 
 /* ---------- 줄 받기 · 명령 ---------- */
 
+/* 보고 연결 중: 줄이 완성될 때마다 봄 — 누가 읽든(명령 대답을 기다리는 중이든 · 버리는 중이든) 알림과 서버 대답을 놓치지 않게 */
+static void link_note(lte_t *l)
+{
+    const char *s = l->line;
+    if (strncmp(s, "+QSSLURC: \"recv\"", 16) == 0) {
+        l->rx_pending = true;
+    } else if (strncmp(s, "+QSSLURC: \"closed\"", 18) == 0) {
+        l->closed = true;
+    } else if (strncmp(s, "+QIURC: \"pdpdeact\"", 18) == 0) {
+        l->pdp_lost = true;
+    } else if (strncmp(s, "HTTP/1.", 7) == 0 && strlen(s) >= 12u) {
+        const unsigned st = (unsigned)atoi(s + 9);          /* "HTTP/1.1 200 OK" */
+        l->link_last_http = (uint16_t)st;
+        if (st == 200u) {
+            l->link_ok++;
+            l->http_bad_run = 0;
+        } else {
+            l->link_http_err++;
+            if (l->http_bad_run < 255u) {
+                l->http_bad_run++;
+            }
+        }
+        if (l->awaiting > 0u) {
+            l->awaiting--;
+        }
+        l->t_sent = l->t_now;
+    }
+}
+
+/* 받은 글자 하나를 줄에 보탬. 줄이 완성되면 true */
+static bool feed(lte_t *l, int c)
+{
+    if (c == '\r') {
+        return false;
+    }
+    if (c == '\n') {
+        if (l->line_len == 0u) {
+            return false;
+        }
+        l->line[l->line_len] = '\0';
+        l->line_len = 0;
+        if (l->link_on) {
+            link_note(l);
+        }
+        return true;
+    }
+    if (l->line_len < LTE_LINE_MAX - 1u) {
+        l->line[l->line_len++] = (char)c;
+    }
+    return false;
+}
+
 static bool read_line(lte_t *l)
 {
     int c;
     while ((c = l->io.getc(l->io.ctx)) >= 0) {
-        if (c == '\r') {
-            continue;
-        }
-        if (c == '\n') {
-            if (l->line_len == 0u) {
-                continue;
-            }
-            l->line[l->line_len] = '\0';
-            l->line_len = 0;
+        if (feed(l, c)) {
             return true;
-        }
-        if (l->line_len < LTE_LINE_MAX - 1u) {
-            l->line[l->line_len++] = (char)c;
         }
     }
     return false;
@@ -101,6 +142,7 @@ static void begin(lte_t *l, uint32_t now)
     l->abort = l->reset_done = l->done = false;
     l->off_way = LTE_OFF_NONE;
     l->t_start = now;
+    l->link_on = l->link_evt = false;
 }
 
 bool lte_is_on(const lte_t *l)
@@ -122,6 +164,55 @@ bool lte_start(lte_t *l, uint32_t now)
     }
     l->io.pwrkey(l->io.ctx, true);
     go(l, LTE_S_PRESS, now);
+    return true;
+}
+
+bool lte_link_cfg(lte_t *l, const char *host, const char *path)
+{
+    if (host == NULL || path == NULL || host[0] == '\0' || path[0] != '/' || strlen(host) >= LTE_LINK_HOST_MAX ||
+        strlen(path) >= LTE_LINK_PATH_MAX || strchr(host, '"') != NULL) {
+        return false;
+    }
+    strcpy(l->host, host);
+    strcpy(l->path, path);
+    return true;
+}
+
+bool lte_link_start(lte_t *l, uint32_t now)
+{
+    if (l->host[0] == '\0' || !lte_start(l, now)) {
+        return false;
+    }
+    l->link_on = true;
+    l->rx_pending = l->closed = l->pdp_lost = l->was_up = false;
+    l->open_fails = l->http_bad_run = 0;
+    l->awaiting = 0;
+    l->link_last_http = 0;
+    l->link_posts = l->link_ok = l->link_http_err = l->link_reopens = l->link_dropped = 0;
+    l->tx_len = 0;
+    return true;
+}
+
+bool lte_link_up(const lte_t *l)
+{
+    return l->link_on && l->state == LTE_S_LINK;
+}
+
+bool lte_link_put(lte_t *l, const char *line, size_t n)
+{
+    if (!l->link_on || !lte_busy(l) || l->abort || n == 0u || n + 1u > LTE_LINK_BUF) {
+        return false;
+    }
+    while (l->tx_len + n + 1u > LTE_LINK_BUF) {         /* 꽉 참 → 가장 오래된 줄을 버림 */
+        const char *nl = memchr(l->tx, '\n', l->tx_len);
+        const size_t cut = nl != NULL ? (size_t)(nl - l->tx) + 1u : l->tx_len;
+        memmove(l->tx, l->tx + cut, l->tx_len - cut);
+        l->tx_len -= cut;
+        l->link_dropped++;
+    }
+    memcpy(l->tx + l->tx_len, line, n);
+    l->tx_len += n;
+    l->tx[l->tx_len++] = '\n';
     return true;
 }
 
@@ -162,6 +253,7 @@ static void finish(lte_t *l, uint32_t now)
 {
     l->io.io_on(l->io.ctx, false);
     l->res.off = l->io.status(l->io.ctx) ? LTE_OFF_FAILED : l->off_way;
+    l->res.link_reopens = (uint8_t)(l->link_on ? (l->link_reopens > 255u ? 255u : l->link_reopens) : 0u);
     l->res.secs = (uint16_t)((now - l->t_start) > 65535u ? 65535u : (now - l->t_start));
     l->done = true;
     go(l, LTE_S_IDLE, now);
@@ -171,7 +263,13 @@ static void finish(lte_t *l, uint32_t now)
 static bool talking(lte_state_t s)
 {
     return s == LTE_S_AT || s == LTE_S_SIM || s == LTE_S_REG || s == LTE_S_INFO ||
-           s == LTE_S_APN || s == LTE_S_ACT_WAIT || s == LTE_S_PING_WAIT || s == LTE_S_DEACT_WAIT;
+           s == LTE_S_APN || s == LTE_S_ACT_WAIT || s == LTE_S_PING_WAIT || s == LTE_S_DEACT_WAIT ||
+           s == LTE_S_TLS_CFG || s == LTE_S_TLS_WAIT || s == LTE_S_LINK;
+}
+
+static bool linking(lte_state_t s)
+{
+    return s == LTE_S_TLS_CFG || s == LTE_S_TLS_WAIT || s == LTE_S_LINK;
 }
 
 /* 대답을 기다리지 않고 명령만 보냄 (오래 걸리는 명령 · 결과가 나중 URC 로 오는 명령) */
@@ -190,7 +288,7 @@ static bool is_err(const char *s) { return strcmp(s, "ERROR") == 0 || strncmp(s,
 /* 데이터 시험을 끝내고 연결이 열렸으면 닫음 */
 static void data_end(lte_t *l, lte_data_t d, bool opened, uint32_t now)
 {
-    if (l->res.data == LTE_D_NONE) {
+    if (l->res.data == LTE_D_NONE || l->link_on) {
         l->res.data = d;
     }
     if (opened) {
@@ -201,8 +299,94 @@ static void data_end(lte_t *l, lte_data_t d, bool opened, uint32_t now)
     }
 }
 
+/* ---------- 보고 연결 ---------- */
+
+/* 보고 연결을 끝냄: TLS · 데이터 연결을 닫고 끄는 쪽으로 */
+static void link_end(lte_t *l, lte_data_t d, uint32_t now)
+{
+    (void)lte_cmd(l, "AT+QSSLCLOSE=0", NULL, NULL, 0, LTE_CMD_MS);
+    data_end(l, d, true, now);
+}
+
+/* TLS 를 못 열었음 → 조금 쉬고 다시, 잇달아 못 열면 끔 */
+static void link_retry(lte_t *l, uint32_t now)
+{
+    l->link_reopens++;
+    if (++l->open_fails >= LTE_LINK_RETRY_MAX) {
+        link_end(l, l->was_up ? LTE_D_LINK_LOST : LTE_D_TLS_FAIL, now);
+        return;
+    }
+    (void)lte_cmd(l, "AT+QSSLCLOSE=0", NULL, NULL, 0, LTE_CMD_MS);
+    go(l, LTE_S_TLS_CFG, now);
+}
+
+/* 모듈에 쌓인 서버 대답을 읽어 냄 — HTTP 상태 줄은 link_note 가 셈. 안 읽으면 모듈 버퍼가 차서 연결이 막힘 */
+static void link_recv(lte_t *l)
+{
+    char v[16];
+    l->rx_pending = false;
+    const int r = lte_cmd(l, "AT+QSSLRECV=0,1500", "+QSSLRECV:", v, sizeof(v), LTE_CMD_MS);
+    if (r == -2) {
+        l->closed = true;                       /* 소켓이 없음 */
+    } else if (r == 0 && (unsigned)atoi(v) >= LTE_RECV_CHUNK) {
+        l->rx_pending = true;                   /* 더 남았을 수 있음 */
+    }
+}
+
+/* 쌓인 줄을 POST 하나로 보냄. 0 = 모듈이 받음(SEND OK) */
+static int link_send(lte_t *l)
+{
+    char h[LTE_LINK_HOST_MAX + LTE_LINK_PATH_MAX + 80u];
+    const int hn = snprintf(h, sizeof(h), "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: gm\r\nContent-Length: %u\r\n\r\n",
+                            l->path, l->host, (unsigned)l->tx_len);
+    if (hn <= 0 || (size_t)hn >= sizeof(h)) {
+        return -1;
+    }
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "AT+QSSLSEND=0,%u", (unsigned)((size_t)hn + l->tx_len));
+    send_only(l, cmd);
+    uint32_t t0 = l->io.ms(l->io.ctx);
+    for (;;) {                                  /* '>' 를 기다림 (줄바꿈 없이 옴) */
+        const int c = l->io.getc(l->io.ctx);
+        if (c < 0) {
+            if ((uint32_t)(l->io.ms(l->io.ctx) - t0) >= LTE_CMD_MS) {
+                return -1;
+            }
+            continue;
+        }
+        if (c == '>' && l->line_len == 0u) {
+            break;
+        }
+        if (feed(l, c) && is_err(l->line)) {
+            return -1;
+        }
+    }
+    if (l->io.write(l->io.ctx, h, (size_t)hn) != 0 || l->io.write(l->io.ctx, l->tx, l->tx_len) != 0) {
+        return -1;
+    }
+    t0 = l->io.ms(l->io.ctx);
+    for (;;) {
+        if (!read_line(l)) {
+            if ((uint32_t)(l->io.ms(l->io.ctx) - t0) >= LTE_CMD_MS) {
+                return -1;
+            }
+            continue;
+        }
+        if (strstr(l->line, "SEND OK") != NULL) {
+            break;
+        }
+        if (strstr(l->line, "SEND FAIL") != NULL || is_err(l->line)) {
+            return -1;
+        }
+    }
+    l->tx_len = 0;
+    l->link_posts++;
+    return 0;
+}
+
 bool lte_step(lte_t *l, uint32_t now)
 {
+    l->t_now = now;
     if (talking(l->state) && !l->io.status(l->io.ctx)) {
         /* 말이 통하던 모듈이 스스로 꺼짐 (셀 처짐 · 내부 리셋 등) — 끌 것 없이 결과만 남김 */
         fail(l, LTE_R_DROPPED);
@@ -211,9 +395,13 @@ bool lte_step(lte_t *l, uint32_t now)
         return false;
     }
     if (l->abort && talking(l->state)) {
-        fail(l, LTE_R_ABORTED);
-        if (l->state == LTE_S_APN || l->state == LTE_S_ACT_WAIT || l->state == LTE_S_PING_WAIT) {
-            l->res.data = LTE_D_ABORTED;
+        if (l->link_on && linking(l->state)) {
+            l->res.data = LTE_D_LINK_STOP;      /* 열려 있던 보고 연결을 시켜서 닫음 — 실패가 아님 */
+        } else {
+            fail(l, LTE_R_ABORTED);
+            if (l->state == LTE_S_APN || l->state == LTE_S_ACT_WAIT || l->state == LTE_S_PING_WAIT) {
+                l->res.data = LTE_D_ABORTED;
+            }
         }
         go(l, LTE_S_QPOWD, now);                /* AT+QPOWD 는 열린 데이터 연결도 같이 닫음 */
     }
@@ -269,6 +457,17 @@ bool lte_step(lte_t *l, uint32_t now)
 
     case LTE_S_SIM:
         if (lte_cmd(l, "AT+CPIN?", "+CPIN:", v, sizeof(v), LTE_CMD_MS) == 0 && strstr(v, "READY") != NULL) {
+            (void)lte_cmd(l, "AT+CEREG=3", NULL, NULL, 0, LTE_CMD_MS);   /* +CEREG? 에 거절 사유까지 */
+            /* 1번 연결 설정: +QICSGP: <형식>,"<APN>","<이름>","<암호>",<인증> — APN 이 있으면 비우고 다시 붙게 함 (lte.h 11/30) */
+            if (lte_cmd(l, "AT+QICSGP=1", "+QICSGP:", v, sizeof(v), LTE_CMD_MS) == 0) {
+                const char *q1 = strchr(v, '"');
+                if (q1 != NULL && q1[1] != '"' && q1[1] != '\0' &&
+                    lte_cmd(l, "AT+QICSGP=1,3,\"\",\"\",\"\",0", NULL, NULL, 0, LTE_CMD_MS) == 0) {
+                    l->res.apn_reset = true;
+                    (void)lte_cmd(l, "AT+CFUN=4", NULL, NULL, 0, LTE_CFUN_MS);   /* 비행 모드 → 다시 켜서 새 설정으로 붙기 */
+                    (void)lte_cmd(l, "AT+CFUN=1", NULL, NULL, 0, LTE_CFUN_MS);
+                }
+            }
             go(l, LTE_S_REG, now);
         } else if (since(l, now) >= LTE_SIM_S) {
             fail(l, LTE_R_NO_SIM);
@@ -278,9 +477,19 @@ bool lte_step(lte_t *l, uint32_t now)
 
     case LTE_S_REG:
         if (lte_cmd(l, "AT+CEREG?", "+CEREG:", v, sizeof(v), LTE_CMD_MS) == 0) {
-            const char *comma = strchr(v, ',');   /* "+CEREG: n,stat[,...]" */
+            const char *comma = strchr(v, ',');   /* "+CEREG: n,stat[,tac,ci,AcT[,cause_type,reject_cause]]" */
             if (comma != NULL) {
                 l->res.reg = (uint8_t)atoi(comma + 1);
+            }
+            const char *f = v;
+            for (int k = 0; k < 6 && f != NULL; k++) {
+                f = strchr(f, ',');
+                if (f != NULL) {
+                    f++;
+                }
+            }
+            if (f != NULL && atoi(f) > 0) {
+                l->res.rej = (uint16_t)atoi(f);   /* 마지막 거절 사유를 남김 (등록되면 그대로 두어 지난 거절을 봄) */
             }
         }
         if (l->res.reg != 1u && l->res.reg != 5u &&
@@ -316,16 +525,13 @@ bool lte_step(lte_t *l, uint32_t now)
                 l->res.oper[n] = '\0';
             }
         }
-        go(l, (l->data_on && (l->res.reg == 1u || l->res.reg == 5u)) ? LTE_S_APN : LTE_S_QPOWD, now);
+        go(l, ((l->data_on || l->link_on) && (l->res.reg == 1u || l->res.reg == 5u)) ? LTE_S_APN : LTE_S_QPOWD, now);
         break;
 
     case LTE_S_APN:
-        if (lte_cmd(l, "AT+QICSGP=1,1,\"" LTE_APN "\",\"\",\"\",0", NULL, NULL, 0, LTE_CMD_MS) == 0) {
-            send_only(l, "AT+QIACT=1");
-            go(l, LTE_S_ACT_WAIT, now);
-        } else {
-            data_end(l, LTE_D_APN_FAIL, false, now);
-        }
+        /* 1번 설정을 그대로 엶 — 망 붙기 때 생긴 기본 연결을 씀 (APN 을 다시 쓰지 않음, lte.h 11/30) */
+        send_only(l, "AT+QIACT=1");
+        go(l, LTE_S_ACT_WAIT, now);
         break;
 
     case LTE_S_ACT_WAIT:
@@ -338,6 +544,10 @@ bool lte_step(lte_t *l, uint32_t now)
                         memcpy(l->res.ip, q1 + 1, (size_t)(q2 - q1 - 1));
                         l->res.ip[q2 - q1 - 1] = '\0';
                     }
+                }
+                if (l->link_on) {
+                    go(l, LTE_S_TLS_CFG, now);      /* 보고 연결: ping 대신 TLS 를 엶 */
+                    break;
                 }
                 l->res.ping_sent = 0;
                 send_only(l, "AT+QPING=1,\"" LTE_PING_HOST "\",4,4");
@@ -386,6 +596,95 @@ bool lte_step(lte_t *l, uint32_t now)
         }
         if (l->state == LTE_S_DEACT_WAIT && since(l, now) >= LTE_DEACT_S) {
             go(l, LTE_S_QPOWD, now);            /* 못 닫아도 AT+QPOWD 가 닫음 */
+        }
+        break;
+
+    case LTE_S_TLS_CFG: {
+        if (since(l, now) < (uint32_t)l->open_fails * LTE_TLS_BACKOFF_S) {
+            break;                              /* 못 열 때마다 조금씩 더 쉼 */
+        }
+        (void)lte_cmd(l, "AT+QSSLCFG=\"sslversion\",1,4", NULL, NULL, 0, LTE_CMD_MS);
+        (void)lte_cmd(l, "AT+QSSLCFG=\"ciphersuite\",1,0XFFFF", NULL, NULL, 0, LTE_CMD_MS);
+        /* 서버 인증서를 확인하지 않음 [시험용 — 실제 서버를 정하면 인증서를 넣고 1 로] */
+        (void)lte_cmd(l, "AT+QSSLCFG=\"seclevel\",1,0", NULL, NULL, 0, LTE_CMD_MS);
+        /* 호스트 이름을 실어 보냄(SNI) — 터널 · 가상 호스트는 이게 있어야 맞는 서버로 감 */
+        (void)lte_cmd(l, "AT+QSSLCFG=\"sni\",1,1", NULL, NULL, 0, LTE_CMD_MS);
+        char cmd[LTE_LINK_HOST_MAX + 40u];
+        snprintf(cmd, sizeof(cmd), "AT+QSSLOPEN=1,1,0,\"%s\",443,0", l->host);
+        l->rx_pending = l->closed = false;
+        l->awaiting = 0;
+        send_only(l, cmd);
+        go(l, LTE_S_TLS_WAIT, now);
+        break;
+    }
+
+    case LTE_S_TLS_WAIT:
+        /* OK 뒤에 URC: +QSSLOPEN: 0,<err> (0 = 열림) */
+        while (l->state == LTE_S_TLS_WAIT && read_line(l)) {
+            if (strncmp(l->line, "+QSSLOPEN:", 10) == 0) {
+                const char *comma = strchr(l->line, ',');
+                const unsigned err = comma != NULL ? (unsigned)atoi(comma + 1) : 1u;
+                if (err == 0u) {
+                    l->open_fails = 0;
+                    l->was_up = true;
+                    l->res.data = LTE_D_LINK_UP;
+                    l->res.link_err = 0;
+                    l->res.link_reopens = (uint8_t)(l->link_reopens > 255u ? 255u : l->link_reopens);
+                    l->res.secs = (uint16_t)((now - l->t_start) > 65535u ? 65535u : (now - l->t_start));
+                    l->link_evt = true;
+                    go(l, LTE_S_LINK, now);
+                } else {
+                    l->res.link_err = (uint16_t)(err > 65535u ? 65535u : err);
+                    link_retry(l, now);
+                }
+            } else if (is_err(l->line)) {
+                l->res.link_err = 1u;
+                link_retry(l, now);
+            }
+        }
+        if (l->state == LTE_S_TLS_WAIT && since(l, now) >= LTE_TLS_S) {
+            l->res.link_err = 2u;
+            link_retry(l, now);
+        }
+        break;
+
+    case LTE_S_LINK:
+        while (read_line(l)) {
+            /* 알림 · 대답은 link_note 가 표시해 둠 */
+        }
+        if (l->pdp_lost) {
+            l->pdp_lost = l->closed = false;    /* 데이터 연결이 끊김 → 연결부터 다시 */
+            l->link_reopens++;
+            l->awaiting = 0;
+            go(l, LTE_S_APN, now);
+            break;
+        }
+        for (int i = 0; i < 3 && l->rx_pending && !l->closed; i++) {
+            link_recv(l);
+        }
+        if (!l->closed && l->http_bad_run >= LTE_LINK_HTTP_BAD_MAX) {
+            l->res.link_err = l->link_last_http;
+            link_end(l, LTE_D_HTTP_FAIL, now);
+            break;
+        }
+        if (!l->closed && l->tx_len > 0u && l->awaiting < 2u) {
+            if (link_send(l) == 0) {
+                if (l->awaiting++ == 0u) {
+                    l->t_sent = now;
+                }
+            } else {
+                l->closed = true;               /* 보낼 줄은 그대로 — 다시 연 뒤 보냄 (두 번 가면 서버가 걸러 냄) */
+            }
+        }
+        if (!l->closed && l->awaiting > 0u && now - l->t_sent >= LTE_LINK_REPLY_S) {
+            l->closed = true;                   /* 대답이 없음 — 죽은 연결로 봄 */
+        }
+        if (l->closed) {
+            l->closed = false;
+            l->link_reopens++;
+            l->awaiting = 0;
+            (void)lte_cmd(l, "AT+QSSLCLOSE=0", NULL, NULL, 0, LTE_CMD_MS);
+            go(l, LTE_S_TLS_CFG, now);
         }
         break;
 
@@ -454,6 +753,18 @@ size_t lte_result_encode(const lte_result_t *r, uint8_t out[LTE_RESULT_LEN])
     out[5] = (uint8_t)(r->secs >> 8);
     out[6] = (uint8_t)r->secs;
     out[7] = (uint8_t)r->data;
+    if (r->data == LTE_D_NONE) {                /* 데이터 안 함: 망 거절 사유 2 · APN 비움 표시 */
+        out[8] = (uint8_t)(r->rej >> 8);
+        out[9] = (uint8_t)r->rej;
+        out[10] = r->apn_reset ? 1u : 0u;
+        return LTE_RESULT_LEN;
+    }
+    if (r->data >= LTE_D_LINK_UP) {             /* 보고 연결: 오류 번호 2 · 다시 연 횟수 */
+        out[8] = (uint8_t)(r->link_err >> 8);
+        out[9] = (uint8_t)r->link_err;
+        out[10] = r->link_reopens;
+        return LTE_RESULT_LEN;
+    }
     out[8] = r->ping_sent;
     out[9] = r->ping_rcvd;
     out[10] = (uint8_t)((r->ping_ms + 5u) / 10u > 255u ? 255u : (r->ping_ms + 5u) / 10u);   /* 10 ms 단위 */
@@ -470,6 +781,11 @@ const char *lte_data_name(lte_data_t d)
     case LTE_D_NO_REPLY: return "ping 대답 없음";
     case LTE_D_PING_ERR: return "ping 명령 안 됨";
     case LTE_D_ABORTED:  return "중간에 멈춤";
+    case LTE_D_LINK_UP:  return "보고 연결 열림";
+    case LTE_D_TLS_FAIL: return "TLS 못 엶";
+    case LTE_D_LINK_LOST: return "연결 끊김";
+    case LTE_D_HTTP_FAIL: return "서버가 거절";
+    case LTE_D_LINK_STOP: return "보고 연결 닫음";
     default:             return "모름";
     }
 }

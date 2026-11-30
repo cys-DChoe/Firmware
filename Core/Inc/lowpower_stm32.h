@@ -14,6 +14,9 @@ typedef enum {
 
 HAL_StatusTypeDef lp_init(void);                  /* LSE 켜진 뒤 부름: RTC · Stop 설정 */
 lp_wake_t lp_sleep_ms(uint32_t ms);               /* ms 동안 Stop (최대 32 s), 일찍 깨면 LP_WAKE_OTHER */
+/* ms 동안 얕은 잠(Sleep — 클럭은 그대로라 주변 장치가 계속 돎). LTE UART(USART6, 115200)는 Stop 중엔 클럭이 없어
+ * 글자를 못 받으므로, LTE 가 켜져 있는 동안은 이것으로 쉼 (11/30). 전류는 Stop 보다 훨씬 큼 — LTE 가 켜진 동안만 */
+lp_wake_t lp_nap_ms(uint32_t ms);
 uint32_t lp_time_unix(void);
 uint32_t lp_time_ms(void);                        /* RTC 시각을 ms 로 (32비트라 49일마다 돌아감 — 차이로만 씀, 눈금 약 4 ms) */
 HAL_StatusTypeDef lp_set_time_unix(uint32_t t);   /* LoRa 망 시각 등으로 맞출 때 */

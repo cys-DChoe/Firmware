@@ -92,6 +92,9 @@ option(LTE_TEST_AT_BOOT "켤 때 LTE 시험을 한 번 함 (벤치용)" OFF)
 option(RESET_TOTALS "켤 때 누적 사용량 · 횟수를 0 으로 (벤치용 — 끝나면 OFF 로 다시 구울 것)" OFF)
 option(LORA_DIAG "켤 때 LoRa 모듈과 주고받은 날 글자를 로그에 찍음 (벤치용)" OFF)
 set(LIVE_REPORT_S 0 CACHE STRING "빠른 보고 간격 s (0 = 끔, 5 이상, 벤치용 — 늘 1 s 측정이라 배터리를 많이 씀, 끝나면 0 으로)")
+set(LTE_POST_HOST "" CACHE STRING "빠른 보고를 LTE 로도 보낼 서버 이름 (https, 비우면 안 보냄 — 벤치용, LTE 를 켜 둬서 배터리를 많이 씀)")
+set(LTE_POST_PATH "" CACHE STRING "그 서버의 경로 (예: /lte/<수신기 토큰> — 토큰은 저장소에 올리지 말 것)")
+set(LIVE_PATHS 3 CACHE STRING "빠른 보고를 보내는 길: 1 = LoRa · 2 = LTE · 3 = 둘 다 (LTE_POST_HOST 가 있을 때만 뜻이 있음)")
 set(BATT_CAL_ACTUAL_MV 0 CACHE STRING "셀 보정: 멀티미터로 잰 셀 전압 mV (0 = 안 함, 벤치용 — 끝나면 0 으로)")
 set(LDSCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/boards/STM32H563ZGTX_FLASH.ld)   # 두 판 같은 MCU · 같은 링커 스크립트
 
@@ -114,6 +117,9 @@ function(add_gasmeter BOARD)
   endif()
   if(BATT_CAL_ACTUAL_MV GREATER 0)
     target_compile_definitions(${T} PRIVATE BATT_CAL_ACTUAL_MV=${BATT_CAL_ACTUAL_MV})
+  endif()
+  if(LTE_POST_HOST AND LTE_POST_PATH)
+    target_compile_definitions(${T} PRIVATE "LTE_POST_HOST=\"${LTE_POST_HOST}\"" "LTE_POST_PATH=\"${LTE_POST_PATH}\"" LIVE_PATHS=${LIVE_PATHS})
   endif()
   target_include_directories(${T} PRIVATE
     boards/${BOARD}

@@ -198,11 +198,31 @@ int main(void)
     lte_result_encode(&L.res, b);
     ok("11 바이트: 데이터 1 · 보냄 4 · 받음 4 · 45 ms → 5 (10 ms 단위)", b[7] == 1 && b[8] == 4 && b[9] == 4 && b[10] == 5);
 
-    printf("데이터 시험: APN 거절\n");
-    fresh(); L.data_on = true; F.apn_reject = true;
+    printf("데이터 시험: 1번 연결 설정에 APN 이 남아 망이 안 받아 줌 (11/30 실물) → 비우고 다시 붙음\n");
+    fresh(); L.data_on = true; F.apn_blocks = true; strcpy(F.apn, "data.mono");
     lte_start(&L, now); run(600);
-    ok("등록은 됨 · 데이터 'APN 거절' · 연결 안 열어서 닫기 없음 · 꺼짐", L.res.code == LTE_R_OK && L.res.data == LTE_D_APN_FAIL &&
-                                                                         F.qideact_cmds == 0 && !F.on);
+    ok("APN 을 비움 · 비행 모드 껐다 켬 · 등록 · ping 받음", F.apn[0] == '\0' && F.qicsgp_sets == 1 && F.cfun_cmds == 2 &&
+       L.res.code == LTE_R_OK && L.res.data == LTE_D_OK && L.res.apn_reset);
+    ok("데이터 연결 땐 APN 을 다시 안 씀 (QICSGP 쓰기 1번뿐)", F.qicsgp_sets == 1);
+    printf("데이터 시험: APN 이 이미 비어 있으면 아무것도 안 바꿈\n");
+    fresh(); L.data_on = true;
+    lte_start(&L, now); run(600);
+    ok("쓰기 · 비행 모드 없음 · 표시 없음", F.qicsgp_sets == 0 && F.cfun_cmds == 0 && !L.res.apn_reset && L.res.data == LTE_D_OK);
+    printf("데이터 시험: APN 비우기가 거절돼도 하던 대로 계속\n");
+    fresh(); L.data_on = true; F.apn_reject = true; strcpy(F.apn, "data.mono");
+    lte_start(&L, now); run(600);
+    ok("비행 모드 안 함 · 등록 · ping 받음 (막는 흉내는 꺼 둠)", F.cfun_cmds == 0 && !L.res.apn_reset && L.res.data == LTE_D_OK);
+
+    printf("망 등록 실패: 거절 사유를 결과에 실음\n");
+    fresh(); F.reg_after = 100000; F.reject_cause = 15;
+    lte_start(&L, now); run(900);
+    ok("등록 안 됨 · 거절 사유 15 (+CEREG=3 켬)", F.cereg3 && L.res.code == LTE_R_NO_NET && L.res.rej == 15u);
+    lte_result_encode(&L.res, b);
+    ok("11 바이트: 데이터 0 · 사유 00 0F · APN 비움 0", b[7] == 0 && b[8] == 0 && b[9] == 15 && b[10] == 0);
+    printf("APN 이 막혀 있고 비우기도 거절 → 등록 못 함 · 표시로 보임\n");
+    fresh(); F.apn_blocks = true; F.apn_reject = true; strcpy(F.apn, "data.mono"); F.reject_cause = 19;
+    lte_start(&L, now); run(900);
+    ok("등록 안 됨 · 사유 19 · APN 비움 표시 없음", L.res.code == LTE_R_NO_NET && L.res.rej == 19u && !L.res.apn_reset);
 
     printf("데이터 시험: 데이터 연결 실패\n");
     fresh(); L.data_on = true; F.act_fail = true;
@@ -232,6 +252,153 @@ int main(void)
     lte_start(&L, now); run(40);
     lte_stop(&L); run(600);
     ok("'중간에 멈춤' · 데이터도 '중간에 멈춤' · AT+QPOWD 로 끔", L.res.code == LTE_R_ABORTED && L.res.data == LTE_D_ABORTED && !F.on);
+
+    /* ───── 보고 연결 (11/30): 켜 둔 채 TLS 소켓으로 HTTP POST ───── */
+    printf("보고 연결: 켜고 → 등록 → 데이터 연결 → TLS 열기 → 켜 둠\n");
+    fresh();
+    ok("주소 없이는 시작 안 됨", !lte_link_start(&L, now) && !lte_busy(&L));
+    ok("주소가 이상하면 거절 (경로가 / 로 안 시작 · 너무 긺 · 따옴표)", !lte_link_cfg(&L, "a.example.com", "lte") &&
+       !lte_link_cfg(&L, "a\"b", "/x") &&
+       !lte_link_cfg(&L, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com", "/x"));
+    ok("주소 넣음", lte_link_cfg(&L, "tunnel-name.trycloudflare.com", "/lte/AbCdEfGhIjKlMnOpQrStUvWx"));
+    ok("시작", lte_link_start(&L, now));
+    ok("여는 중엔 아직 '열림' 아님", !lte_link_up(&L));
+    run(60);
+    ok("TLS 열림 · 모듈은 켜진 채 · 하는 중", lte_link_up(&L) && F.on && F.tls_open && lte_busy(&L) && !L.done);
+    ok("열림 알림(link_evt) · 결과: 등록됨 · 데이터 '보고 연결 열림' · IP", L.link_evt && L.res.code == LTE_R_OK &&
+       L.res.data == LTE_D_LINK_UP && strcmp(L.res.ip, "10.64.12.7") == 0);
+    ok("ping 은 안 함 · TLS 설정 4개 · 서버 이름을 그대로 엶", F.qping_cmds == 0 && F.sslcfg_cmds == 4 && F.sslopen_cmds == 1 &&
+       strcmp(F.tls_host, "tunnel-name.trycloudflare.com") == 0);
+    lte_result_encode(&L.res, b);
+    ok("11 바이트: 데이터 7 · 오류 0 · 다시 엶 0", b[7] == 7 && b[8] == 0 && b[9] == 0 && b[10] == 0);
+    L.link_evt = false;
+
+    printf("보고 연결: 한 줄 보내기\n");
+    const char *ln = "8992A03278A79D8B,5,0200DD00000000000000000000F2000A0000000000";
+    ok("줄 쌓기", lte_link_put(&L, ln, strlen(ln)));
+    now++; lte_step(&L, now);
+    ok("POST 하나 나감 · 쌓인 줄 비움", F.posts == 1 && L.link_posts == 1u && L.tx_len == 0u && L.awaiting == 1u);
+    ok("요청: POST 경로 · Host · 길이 · 본문 한 줄(줄바꿈으로 끝)",
+       strncmp(F.req, "POST /lte/AbCdEfGhIjKlMnOpQrStUvWx HTTP/1.1\r\n", 44) == 0 &&
+       strstr(F.req, "\r\nHost: tunnel-name.trycloudflare.com\r\n") != NULL &&
+       strstr(F.req, "\r\nContent-Length: 62\r\n\r\n8992A03278A79D8B,5,0200DD") != NULL && F.req[F.req_len - 1] == '\n');
+    now++; lte_step(&L, now); now++; lte_step(&L, now); now++; lte_step(&L, now);
+    ok("대답 200 을 읽어 셈 · 기다리는 것 없음 · 모듈 버퍼 비움", L.link_ok == 1u && L.awaiting == 0u && F.sock_len == 0 && F.recv_cmds >= 1 &&
+       L.link_last_http == 200u);
+    ok("그대로 켜져 있음", lte_link_up(&L) && F.on);
+
+    printf("보고 연결: 5초마다 60번 (5분)\n");
+    for (int i = 0; i < 300; i++) {
+        if (i % 5 == 0) {
+            lte_link_put(&L, ln, strlen(ln));
+        }
+        now++; lte_step(&L, now);
+    }
+    now += 3; lte_step(&L, now); now++; lte_step(&L, now);
+    ok("POST 61 · 200 대답 61 · 다시 엶 0 · 버린 줄 0", F.posts == 61 && L.link_posts == 61u && L.link_ok == 61u && L.link_reopens == 0u &&
+       L.link_dropped == 0u);
+    printf("       (POST %d · 200 %lu · 읽기 명령 %d)\n", F.posts, (unsigned long)L.link_ok, F.recv_cmds);
+
+    printf("보고 연결: 서버가 끊음 → 다시 엶 · 그 사이 줄은 모았다가 한 번에\n");
+    F.close_after_posts = F.posts + 1;
+    lte_link_put(&L, ln, strlen(ln));
+    for (int i = 0; i < 4; i++) { now++; lte_step(&L, now); }
+    ok("끊긴 것을 알고 다시 여는 중", !lte_link_up(&L) && lte_busy(&L) && L.link_reopens == 1u);
+    ok("여는 중에도 줄이 쌓임 (2줄)", lte_link_put(&L, ln, strlen(ln)) && lte_link_put(&L, ln, strlen(ln)) && L.tx_len == 2u * 62u);
+    for (int i = 0; i < 10; i++) { now++; lte_step(&L, now); }
+    ok("다시 열림 · 쌓인 2줄을 POST 하나로 보냄 (길이 124)", lte_link_up(&L) && F.sslopen_cmds == 2 && L.tx_len == 0u &&
+       strstr(F.req, "Content-Length: 124\r\n") != NULL);
+    ok("다시 열린 것은 알림(link_evt)으로 또 올림", L.link_evt);
+    L.link_evt = false;
+
+    printf("보고 연결: 줄이 넘치면 오래된 것부터 버림\n");
+    F.no_reply = true;                               /* 대답이 없어 보내기가 밀림 */
+    for (int i = 0; i < 8; i++) { char t[80]; snprintf(t, sizeof(t), "8992A03278A79D8B,5,%02d00DD00000000000000000000F2000A0000000000", i); lte_link_put(&L, t, strlen(t)); now++; lte_step(&L, now); }
+    ok("칸(256 B)을 안 넘김 · 버린 줄을 셈", L.tx_len <= LTE_LINK_BUF && L.link_dropped > 0u);
+    ok("남은 맨 앞 줄이 온전함 (줄 머리에서 시작)", strncmp(L.tx, "8992A03278A79D8B,5,", 19) == 0);
+    printf("       (버린 줄 %lu)\n", (unsigned long)L.link_dropped);
+
+    printf("보고 연결: 대답이 30 s 없으면 닫고 다시 엶\n");
+    const uint32_t re0 = L.link_reopens;
+    for (int i = 0; i < 40; i++) { now++; lte_step(&L, now); }
+    ok("다시 엶", L.link_reopens > re0 && F.sslclose_cmds >= 1);
+    F.no_reply = false;
+    for (int i = 0; i < 20; i++) { now++; lte_step(&L, now); }
+    ok("대답이 돌아오면 다시 정상", lte_link_up(&L) && L.awaiting == 0u);
+
+    printf("보고 연결: 멈춤 (길에서 뺌 · 셀 낮음)\n");
+    lte_stop(&L);
+    ok("멈추는 중엔 줄을 안 받음", !lte_link_put(&L, ln, strlen(ln)));
+    run(120);
+    ok("끝 · 꺼짐 · 결과: 등록됨 그대로 · 데이터 '보고 연결 닫음'", L.done && !F.on && L.res.code == LTE_R_OK && L.res.data == LTE_D_LINK_STOP &&
+       L.res.off == LTE_OFF_QPOWD);
+    lte_result_encode(&L.res, b);
+    ok("11 바이트: 데이터 11 · 다시 연 횟수", b[7] == 11 && b[10] == (uint8_t)L.link_reopens);
+    ok("끈 뒤엔 '열림' 아님 · 줄 안 받음", !lte_link_up(&L) && !lte_link_put(&L, ln, strlen(ln)));
+
+    printf("보고 연결: TLS 가 처음 두 번 실패(579) → 쉬었다 다시 → 열림\n");
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.tls_fail_first = 2;
+    lte_link_start(&L, now); run(120);
+    ok("세 번째에 열림 · 다시 엶 2", lte_link_up(&L) && F.sslopen_cmds == 3 && L.link_reopens == 2u && L.res.data == LTE_D_LINK_UP);
+    lte_stop(&L); run(120);
+
+    printf("보고 연결: TLS 가 계속 실패 → 5번 뒤 끔 · 오류 번호를 남김\n");
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.tls_err = 579;
+    lte_link_start(&L, now); run(900);
+    ok("'TLS 못 엶' · 오류 579 · 5번 해 봄 · 닫고 꺼짐", L.done && L.res.data == LTE_D_TLS_FAIL && L.res.link_err == 579u && F.sslopen_cmds == 5 &&
+       F.qideact_cmds == 1 && !F.on);
+    lte_result_encode(&L.res, b);
+    ok("11 바이트: 데이터 8 · 오류 0x0243", b[7] == 8 && b[8] == 0x02 && b[9] == 0x43);
+    ok("열린 적이 없어 열림 알림은 없음", !L.link_evt);
+
+    printf("보고 연결: TLS 결과가 끝내 안 옴\n");
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.tls_no_urc = true;
+    lte_link_start(&L, now); run(1200);
+    ok("'TLS 못 엶' · 오류 2(대답 없음) · 꺼짐", L.done && L.res.data == LTE_D_TLS_FAIL && L.res.link_err == 2u && !F.on);
+
+    printf("보고 연결: 'sni' 설정을 모르는 모듈 펌웨어\n");
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.sni_reject = true;
+    lte_link_start(&L, now); run(60);
+    ok("그래도 열기는 해 봄", lte_link_up(&L));
+    lte_stop(&L); run(120);
+
+    printf("보고 연결: 서버가 계속 404 (주소가 바뀜 · 토큰 틀림)\n");
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.http_status = 404;
+    lte_link_start(&L, now); run(60);
+    for (int i = 0; i < 100 && lte_busy(&L); i++) {
+        if (i % 5 == 0) {
+            lte_link_put(&L, ln, strlen(ln));
+        }
+        now++; lte_step(&L, now);
+    }
+    run(120);
+    ok("8번 뒤 '서버가 거절' · 오류 404 · 닫고 꺼짐 (계속 보내지 않음)", L.done && L.res.data == LTE_D_HTTP_FAIL && L.res.link_err == 404u &&
+       L.link_http_err == 8u && !F.on);
+
+    printf("보고 연결: 보내기가 SEND FAIL\n");
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
+    lte_link_start(&L, now); run(60);
+    F.send_fail = true;
+    lte_link_put(&L, ln, strlen(ln)); now++; lte_step(&L, now);
+    ok("닫고 다시 엶 · 줄은 그대로 둠", !lte_link_up(&L) && L.tx_len == 62u && L.link_reopens == 1u);
+    F.send_fail = false;
+    for (int i = 0; i < 12; i++) { now++; lte_step(&L, now); }
+    ok("다시 열려 그 줄을 보냄", lte_link_up(&L) && L.tx_len == 0u && F.posts == 1);
+    lte_stop(&L); run(120);
+
+    printf("보고 연결: 망 등록을 못 함 · 데이터 연결을 못 엶\n");
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.reg_after = 100000;
+    lte_link_start(&L, now); run(900);
+    ok("등록 안 됨 → TLS 안 엶 · 꺼짐", L.done && L.res.code == LTE_R_NO_NET && F.sslopen_cmds == 0 && !F.on);
+    fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.act_fail = true;
+    lte_link_start(&L, now); run(900);
+    ok("데이터 '연결 못 엶' · TLS 안 엶 · 꺼짐", L.done && L.res.data == LTE_D_ACT_FAIL && F.sslopen_cmds == 0 && !F.on);
+
+    printf("보고 연결 뒤의 보통 시험은 예전 그대로 (ping)\n");
+    lte_link_cfg(&L, "h.example.com", "/lte/t"); F.act_fail = false; L.data_on = true; L.done = false;
+    ok("시작", lte_start(&L, now));
+    run(600);
+    ok("ping 4/4 · 보고 연결 아님 · 꺼짐", L.res.data == LTE_D_OK && L.res.ping_rcvd == 4u && !L.link_on && F.sslopen_cmds == 0 && !F.on);
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
     return fails ? 1 : 0;

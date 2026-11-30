@@ -30,13 +30,32 @@
 #define LTE_LINE_MAX        128u
 /* 데이터 시험 (11/30): 망 등록 뒤 데이터 연결을 열고 ping 을 보내 실제로 데이터가 오가는지 봄 — lte_t.data_on 일 때만.
  * EG915U TCP/IP AT: AT+QICSGP(APN) → AT+QIACT(연결, 최대 150 s) → AT+QPING(URC 로 결과) → AT+QIDEACT(닫기, 최대 40 s) */
-#define LTE_APN             "data.mono"   /* Monogoto 유심 APN [가정 — 유심 설정에서 확인] */
+#define LTE_APN             "data.mono"   /* Monogoto 유심 APN — 11/30 부터 모듈에 쓰지 않음 (아래) */
+/* 11/30 17:02 실물: 16:21 시험이 AT+QICSGP=1,1,"data.mono" 로 1번 연결 설정을 바꾼 뒤(모듈에 저장됨) 망 붙기가 계속 실패 —
+ * Monogoto 기록엔 HSS 위치 등록 SUCCESS 만 되풀이되고 데이터 세션이 안 생김. 1번 설정은 망 붙기(attach) 때 기본 연결에도 쓰임.
+ * → 유심을 읽은 뒤 1번 설정의 APN 이 비어 있지 않으면 비우고(IPv4v6, APN 은 망이 정함) 비행 모드를 껐다 켜 다시 붙게 함.
+ *   데이터 연결은 1번을 그대로 AT+QIACT=1 로 엶 (APN 을 다시 쓰지 않음) [추정 원인 — 보드에서 확인] */
+#define LTE_CFUN_MS         15000u        /* AT+CFUN 대답 최대 (Quectel: 15 s) */
 #define LTE_PING_HOST       "8.8.8.8"
 #define LTE_PING_N          4u
 #define LTE_ACT_S           150u
 #define LTE_PING_S          40u
 #define LTE_DEACT_S         40u
 #define LTE_RESULT_LEN      11u           /* 형식 2 (형식 1 = 앞 7 B) */
+/* 보고 보내기 (11/30): 망 등록 · 데이터 연결 뒤 TLS 소켓을 열어 두고 HTTP POST 로 보고를 보냄 — lte_link_cfg 로 주소를 준 뒤 lte_link_start.
+ * EG915U SSL AT: AT+QSSLCFG(sslversion · ciphersuite · seclevel · sni) → AT+QSSLOPEN=1,1,0,"host",443,0 (버퍼 방식 · 결과는 URC +QSSLOPEN: 0,<err>)
+ *   → AT+QSSLSEND=0,<len> ('>' 뒤 본문 → SEND OK) · 대답은 URC +QSSLURC: "recv",0 뒤 AT+QSSLRECV=0,<n> 으로 읽음 · 끊기면 +QSSLURC: "closed",0
+ * [가정 — SSL Application Note 원문은 못 봄(로그인 필요), 같은 계열 문법 · 포럼 글 기준. 보드에서 확인]
+ * 소켓을 열어 두므로 모듈이 계속 켜져 있음 (배터리를 많이 씀 — 시험용) */
+#define LTE_LINK_BUF        256u          /* 보낼 줄을 모아 두는 칸 (한 줄 62 B 쯤 → 4줄. 넘치면 오래된 줄부터 버림) */
+#define LTE_LINK_HOST_MAX   64u
+#define LTE_LINK_PATH_MAX   48u
+#define LTE_TLS_S           60u           /* TLS 가 열리길 기다림 */
+#define LTE_TLS_BACKOFF_S   5u            /* 못 열 때마다 이만큼씩 더 쉬고 다시 */
+#define LTE_LINK_RETRY_MAX  5u            /* 잇달아 이만큼 못 열면 끔 (부르는 쪽이 나중에 다시 켬) */
+#define LTE_LINK_REPLY_S    30u           /* 보낸 뒤 대답이 이만큼 없으면 닫고 다시 엶 */
+#define LTE_LINK_HTTP_BAD_MAX 8u          /* 200 아닌 대답이 잇달아 이만큼이면 끔 (주소가 바뀜 · 토큰 틀림 — 계속 보내 봐야 셀만 씀) */
+#define LTE_RECV_CHUNK      1500u
 
 typedef enum {
     LTE_R_OK = 0,           /* 망에 등록됨 */
@@ -67,6 +86,11 @@ typedef enum {
     LTE_D_NO_REPLY,         /* 연결은 됐는데 ping 대답 없음 */
     LTE_D_PING_ERR,         /* ping 명령이 거절됨 (모듈이 지원 안 함 등) */
     LTE_D_ABORTED,          /* 중간에 멈춤 */
+    LTE_D_LINK_UP,          /* 7: 보고 연결 열림 — 보고를 보내는 중 */
+    LTE_D_TLS_FAIL,         /* 8: TLS 를 못 엶 (link_err = +QSSLOPEN 오류 번호 · 1 = 명령 거절 · 2 = 대답 없음) */
+    LTE_D_LINK_LOST,        /* 9: 열렸던 연결이 끊긴 뒤 다시 못 엶 */
+    LTE_D_HTTP_FAIL,        /* 10: 서버가 계속 200 아닌 대답 (link_err = HTTP 상태) */
+    LTE_D_LINK_STOP,        /* 11: 시켜서 닫음 */
 } lte_data_t;
 
 typedef struct {
@@ -76,6 +100,10 @@ typedef struct {
     uint8_t ping_sent, ping_rcvd;
     uint16_t ping_ms;       /* 평균 왕복 ms */
     char ip[16];            /* 받은 IP (로그용) */
+    uint16_t rej;           /* 망이 붙기를 거절한 사유 (+CEREG reject_cause, 0 = 없음 · 모름) */
+    bool apn_reset;         /* 이번에 1번 연결 설정의 APN 을 비움 */
+    uint16_t link_err;      /* 보고 연결: 오류 번호 (lte_data_t 설명) */
+    uint8_t link_reopens;   /* 보고 연결: 다시 연 횟수 */
     uint8_t reg;            /* 등록 상태: 1 = 집 망, 5 = 로밍, 2 = 찾는 중, 3 = 거절, 0 = 안 찾음 (+CEREG, 안 되면 +CREG 2G) */
     uint8_t csq;            /* +CSQ rssi 0–31 (99 = 모름) — dBm = −113 + 2 × csq */
     char oper[20];          /* +COPS 이름 */
@@ -98,6 +126,7 @@ typedef enum {
     LTE_S_PRESS, LTE_S_WAIT_STATUS, LTE_S_IO, LTE_S_AT, LTE_S_SIM, LTE_S_REG, LTE_S_INFO,
     LTE_S_QPOWD, LTE_S_WAIT_OFF, LTE_S_KEY_OFF, LTE_S_RESET,
     LTE_S_APN, LTE_S_ACT_WAIT, LTE_S_PING_WAIT, LTE_S_DEACT_WAIT,
+    LTE_S_TLS_CFG, LTE_S_TLS_WAIT, LTE_S_LINK,
 } lte_state_t;
 
 typedef struct {
@@ -111,6 +140,18 @@ typedef struct {
     uint32_t tests;
     char line[LTE_LINE_MAX];
     size_t line_len;
+    /* 보고 연결 */
+    bool link_on;                   /* 이번에 켠 것은 보고 보내기용 (lte_link_start) */
+    bool link_evt;                  /* 연결이 막 열림 — res 에 결과 (부르는 쪽이 읽고 지움) */
+    bool rx_pending, closed, pdp_lost, was_up;
+    uint8_t open_fails, http_bad_run;
+    uint16_t awaiting;              /* 보냈는데 아직 대답을 못 받은 POST 수 */
+    uint16_t link_last_http;
+    uint32_t t_now, t_sent;
+    uint32_t link_posts, link_ok, link_http_err, link_reopens, link_dropped;   /* 이번 연결에서: 보낸 POST · 200 대답 · 다른 대답 · 다시 엶 · 버린 줄 */
+    char host[LTE_LINK_HOST_MAX], path[LTE_LINK_PATH_MAX];
+    char tx[LTE_LINK_BUF];
+    size_t tx_len;
 } lte_t;
 
 void lte_init(lte_t *l, const lte_io_t *io);
@@ -118,6 +159,15 @@ bool lte_busy(const lte_t *l);
 /* 켜기 시작 (이미 하는 중이면 false). 셀 3.6 V 확인은 부르는 쪽이 함.
  * 모듈이 이미 켜져 있으면(STATUS 높음) PWRKEY 를 누르지 않고 바로 다음 단계로 감 — 켜진 모듈에 누르면 꺼짐 */
 bool lte_start(lte_t *l, uint32_t now_s);
+/* 보고 연결: 보낼 곳 (https://host/path). 너무 길거나 비었으면 false */
+bool lte_link_cfg(lte_t *l, const char *host, const char *path);
+/* 보고 연결 켜기 시작: 켜고 → 망 등록 → 데이터 연결 → TLS 열기, 그 뒤 lte_stop 할 때까지 켜 둠. 주소가 없거나 하는 중이면 false */
+bool lte_link_start(lte_t *l, uint32_t now_s);
+/* TLS 가 열려 있어 지금 보낼 수 있나 */
+bool lte_link_up(const lte_t *l);
+/* 보낼 줄 하나를 쌓음 (줄바꿈은 여기서 붙임). 다음 lte_step 에서 쌓인 줄을 POST 하나로 보냄.
+ * 연결을 여는 중 · 다시 여는 중에도 쌓임 (넘치면 오래된 줄부터 버림). 보고 연결이 아니면 false */
+bool lte_link_put(lte_t *l, const char *line, size_t n);
 /* 지금 켜져 있나 (STATUS) */
 bool lte_is_on(const lte_t *l);
 /* 켜져 있는 모듈을 끄기만 함 (PWRKEY → 안 되면 리셋 뒤 PWRKEY). 꺼져 있거나 하는 중이면 false */
@@ -127,7 +177,9 @@ bool lte_step(lte_t *l, uint32_t now_s);
 /* 셀이 낮아 쉬기 전 등: 가능한 빨리 끄는 쪽으로 (끝날 때까지 lte_step 계속 부를 것) */
 void lte_stop(lte_t *l);
 /* LoRa 로 올릴 결과 11 바이트 (형식 2, 11/30): 형식 · 결과 · 끈 방법 · 등록 상태 · 신호 · 걸린 초 2(큰 쪽 먼저) ·
- * 데이터 결과(lte_data_t) · ping 보냄 · ping 받음 · 평균 왕복 10 ms 단위(0–2550 ms, 넘으면 255) */
+ * 데이터 결과(lte_data_t) · ping 보냄 · ping 받음 · 평균 왕복 10 ms 단위(0–2550 ms, 넘으면 255)
+ * 데이터 결과가 0(안 함)이면 뒤 3 바이트는: 망 거절 사유 2(큰 쪽 먼저) · APN 비움 표시(1) — 망 등록 실패를 원격으로 보려고
+ * 데이터 결과가 보고 연결(7 이상)이면 뒤 3 바이트는: 오류 번호 2(큰 쪽 먼저) · 다시 연 횟수 */
 size_t lte_result_encode(const lte_result_t *r, uint8_t out[LTE_RESULT_LEN]);
 const char *lte_code_name(lte_code_t c);
 const char *lte_data_name(lte_data_t d);

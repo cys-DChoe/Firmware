@@ -22,9 +22,9 @@ RECENT_MAX = 240     # 1분 보고 (4시간)
 LIVE_MAX = 720       # 5초 빠른 보고 (1시간)
 LIVE_FIRST = 360     # 처음 부를 때 빠른 보고는 30분치만 (응답이 너무 크면 앱 다리를 못 넘음)
 RECENT_KEYS = ("rx_ms", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c", "patm_pa", "batt_mv",
-               "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr")
+               "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "via", "lora_ms", "lte_ms")
 LIVE_KEYS = ("rx_ms", "fcnt", "live_seq", "dp_pa", "pg_pa", "flow_nm3h", "total_nm3", "total_m3", "t_c", "state", "flowing",
-             "zero_unset", "read_miss", "n", "rssi", "snr")
+             "zero_unset", "read_miss", "n", "rssi", "snr", "via", "lora_ms", "lte_ms")
 
 mcp = FastMCP("gasmeter-lora")
 _cache = {"mtime": None, "data": None}

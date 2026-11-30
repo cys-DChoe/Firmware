@@ -19,7 +19,7 @@ TPL = os.path.join(HERE, "meter.tpl.html")
 OUT = os.path.join(HERE, "..", "meter.html")
 FONT = os.path.join(HERE, "fonts", "PretendardGOVVariable.woff2")
 LOGO = os.path.join(HERE, "samton_logo_paths.txt")
-EXTRA_TEXT = [os.path.join(HERE, "..", "meter_server.py")]
+EXTRA_TEXT = [os.path.join(HERE, "..", "meter_server.py"), os.path.join(HERE, "..", "breadboard_server.py")]
 
 
 def logo_paths():
@@ -57,6 +57,11 @@ def main():
     if not os.path.exists(FONT):
         raise SystemExit(f"글꼴 파일이 없음: {FONT}\n받을 곳: {FONT_URL} (5.4 MB, OFL) → web/fonts/ 에 두고 다시 실행")
     tpl = open(TPL, encoding="utf-8").read()
+    # 브레드보드 탭 조각(옛 벤투리 벤치 모니터)을 끼움: bb.css · bb.body.html · bb.app.js
+    for mark_, name in (("/*BB_CSS*/", "bb.css"), ("<!--BB_HTML-->", "bb.body.html"), ("/*BB_JS*/", "bb.app.js")):
+        if tpl.count(mark_) != 1:
+            raise SystemExit(f"템플릿에 {mark_} 자리가 하나여야 함")
+        tpl = tpl.replace(mark_, open(os.path.join(HERE, name), encoding="utf-8").read())
     text = tpl
     for p in EXTRA_TEXT:
         try:

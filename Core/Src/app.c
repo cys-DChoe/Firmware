@@ -6,7 +6,7 @@
 
 static void boot_zero(app_t *a);
 static void live_take(app_t *a, bool got, const meter_sample_t *s);
-static bool live_work(app_t *a, uint32_t now);
+static bool live_work(app_t *a, uint32_t now, bool lora_idle);
 
 static void say(app_t *a, const char *m)
 {
@@ -373,6 +373,30 @@ bool app_downlink(app_t *a, uint8_t port, const uint8_t *d, uint8_t len)
         (void)app_lte_test(a);
         return true;
     }
+    if (d[0] == APP_CFG_PATHS && len == 4u) {
+        const uint32_t secs = (uint32_t)((d[2] << 8) | d[3]);
+        if (d[1] > (APP_PATH_LORA | APP_PATH_LTE) || (secs != 0u && (secs < APP_LIVE_MIN_S || secs > APP_LIVE_MAX_S))) {
+            say(a, "설정: 보내는 길 · 간격 범위 밖 — 무시");
+            return false;
+        }
+        if ((d[1] & APP_PATH_LTE) != 0u && !a->lte_link_set) {
+            say(a, "설정: LTE 로 보낼 곳이 없는 빌드 — 무시");
+            return false;
+        }
+        if (d[1] == 0u) {
+            app_set_live(a, 0u);
+            say(a, "설정: 빠른 보고 끔");
+            return true;
+        }
+        if (secs != 0u || a->live_s == 0u) {
+            app_set_live(a, secs != 0u ? secs : APP_LIVE_MIN_S);
+        }
+        app_set_live_paths(a, d[1]);
+        char m[112];
+        snprintf(m, sizeof(m), "설정: 빠른 보고 길 %u (1 LoRa · 2 LTE · 3 둘 다) · %lu 초마다", (unsigned)d[1], (unsigned long)a->live_s);
+        say(a, m);
+        return true;
+    }
     say(a, "설정: 모르는 명령");
     return false;
 }
@@ -387,6 +411,10 @@ void app_set_lte(app_t *a, lte_t *lte)
 
 bool app_lte_test(app_t *a)
 {
+    if (a->lte != NULL && a->lte->link_on && lte_busy(a->lte)) {
+        say(a, "LTE: 보고 연결을 쓰는 중 — 시험 안 함");
+        return false;
+    }
     if (a->lte == NULL || lte_busy(a->lte) || a->lte_want || a->batt_off) {
         return false;
     }
@@ -417,6 +445,21 @@ static void lte_work(app_t *a, bool report)
         a->lte_want = false;
         (void)lte_start(a->lte, now);
     }
+    const bool link_want = a->lte_link_set && a->live_s != 0u && (a->live_paths & APP_PATH_LTE) != 0u && !a->batt_off;
+    if (link_want && !lte_busy(a->lte) && !a->lte->done && (int32_t)(now - a->lte_link_next_s) >= 0) {
+        a->lte_link_next_s = now + APP_LTE_LINK_RETRY_S;    /* 못 열고 꺼지면 이때 다시 */
+        const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
+        if (mv < APP_LTE_MIN_MV) {
+            a->lte_refused++;
+            say(a, "LTE: 셀이 3.65 V 아래 — 보고 연결 안 켬");
+        } else if (lte_link_start(a->lte, now)) {
+            a->lte_link_starts++;
+            say(a, "LTE: 보고 연결 켜기 시작");
+        }
+    }
+    if (!link_want && a->lte->link_on && lte_busy(a->lte)) {
+        lte_stop(a->lte);                       /* 길에서 LTE 를 뺐거나 빠른 보고를 끔 → 닫고 끔 */
+    }
     if (!lte_busy(a->lte) && !a->lte->done && (int32_t)(now - a->next_lte_guard) >= 0) {
         /* 켤 때 한 번 + 10분마다: 시키지 않았는데 켜져 있으면 끔
          * (워치독 · 오류로 MCU 만 다시 켜진 뒤, 또는 지난번에 못 껐을 때 — 켜진 채면 12.5 mA 가 계속 흐름) */
@@ -429,6 +472,15 @@ static void lte_work(app_t *a, bool report)
     if (lte_busy(a->lte)) {
         (void)lte_step(a->lte, now);
     }
+    if (a->lte->link_evt) {
+        a->lte->link_evt = false;               /* 보고 연결이 열림 — 켜 둔 채로 결과를 한 번 올림 */
+        a->lte_last = a->lte->res;
+        a->lte_report_pending = report;
+        char m[120];
+        snprintf(m, sizeof(m), "LTE: 보고 연결 열림 · 신호 %u · %s · %u s · IP %s", (unsigned)a->lte_last.csq, a->lte_last.oper,
+                 (unsigned)a->lte_last.secs, a->lte_last.ip[0] ? a->lte_last.ip : "-");
+        say(a, m);
+    }
     if (a->lte->done) {
         a->lte->done = false;
         a->lte_last = a->lte->res;
@@ -440,7 +492,37 @@ static void lte_work(app_t *a, bool report)
                  (unsigned)a->lte_last.ping_rcvd, (unsigned)a->lte_last.ping_sent, (unsigned)a->lte_last.ping_ms,
                  a->lte_last.ip[0] ? a->lte_last.ip : "-");
         say(a, m);
+        if (a->lte_last.rej != 0u || a->lte_last.apn_reset) {
+            snprintf(m, sizeof(m), "LTE: 망 거절 사유 %u%s", (unsigned)a->lte_last.rej, a->lte_last.apn_reset ? " · 1번 연결 APN 비움" : "");
+            say(a, m);
+        }
+        if (a->lte->link_on) {
+            snprintf(m, sizeof(m), "LTE 연결 끝: %s · 오류 %u · POST %lu · 200 %lu · 그 밖 %lu · 다시 %lu · 버림 %lu",
+                     lte_data_name(a->lte_last.data), (unsigned)a->lte_last.link_err, (unsigned long)a->lte->link_posts,
+                     (unsigned long)a->lte->link_ok, (unsigned long)a->lte->link_http_err, (unsigned long)a->lte->link_reopens,
+                     (unsigned long)a->lte->link_dropped);
+            say(a, m);
+        }
     }
+}
+
+bool app_set_lte_link(app_t *a, const char *host, const char *path)
+{
+    if (a->lte == NULL || !lte_link_cfg(a->lte, host, path)) {
+        say(a, "LTE: 보고 보낼 곳이 이상함 — 안 씀");
+        return false;
+    }
+    a->lte_link_set = true;
+    a->live_paths = APP_PATH_LORA | APP_PATH_LTE;   /* 기본은 두 길 다 (빌드 옵션 LIVE_PATHS · 명령 06 으로 바꿈) */
+    a->lte_link_next_s = a->up_s;
+    say(a, "LTE: 빠른 보고를 LTE 로도 보냄 (벤치 빌드)");
+    return true;
+}
+
+void app_set_live_paths(app_t *a, uint8_t paths)
+{
+    a->live_paths = (uint8_t)(paths & (APP_PATH_LORA | APP_PATH_LTE));
+    a->lte_link_next_s = a->up_s;               /* LTE 를 넣었으면 바로 켬 (빼면 lte_work 가 닫음) */
 }
 
 void app_set_boot(app_t *a, bool abnormal)
@@ -908,7 +990,7 @@ static void lora_work(app_t *a, uint32_t now)
         a->next_resend_s = now + APP_RESEND_GAP_S;
     }
     if (!a->tx_live && !a->rak->tx_pending) {
-        (void)live_work(a, now);
+        (void)live_work(a, now, true);
     }
 }
 
@@ -1085,6 +1167,7 @@ uint32_t app_step(app_t *a)
         }
     }
     lora_work(a, now);                  /* 쉬러 가더라도 마지막 보고 송신은 여기서 시작 */
+    (void)live_work(a, now, false);     /* LoRa 가 못 보내는 때(가입 전 · 바쁨 · 길에서 뺌)에도 LTE 로는 보냄 */
     lte_work(a, true);
     if (!a->batt_off) {
         led_tick(a, now);
@@ -1101,8 +1184,11 @@ uint32_t app_step(app_t *a)
 /* ── 빠른 보고 (app.h APP_LIVE_PORT) ── */
 void app_set_live(app_t *a, uint32_t secs)
 {
-    a->live_s = secs == 0u ? 0u : (secs < APP_LIVE_MIN_S ? APP_LIVE_MIN_S : secs);
+    a->live_s = secs == 0u ? 0u : (secs < APP_LIVE_MIN_S ? APP_LIVE_MIN_S : secs > APP_LIVE_MAX_S ? APP_LIVE_MAX_S : secs);
     a->live_next_s = 0u;
+    if ((a->live_paths & (APP_PATH_LORA | APP_PATH_LTE)) == 0u) {
+        a->live_paths = APP_PATH_LORA;
+    }
     a->live_dp_sum = a->live_pg_sum = a->live_flow_sum = a->live_t_sum = 0.0;
     a->live_n = 0u;
     a->live_miss = false;
@@ -1181,11 +1267,24 @@ static void live_take(app_t *a, bool got, const meter_sample_t *s)
     a->live_n++;
 }
 
-/* 보낼 때가 됐으면 보냄 (모듈이 놀 때만 부름). 보냈으면 true */
-static bool live_work(app_t *a, uint32_t now)
+/* 보낼 때가 됐으면 한 번 묶어 켜진 길로 보냄. 보냈으면 true.
+ * lora_idle: LoRa 모듈이 지금 보낼 수 있음 (가입돼 있고 놀고 있음 — lora_work 가 부를 때만 true) */
+static bool live_work(app_t *a, uint32_t now, bool lora_idle)
 {
     if (a->live_s == 0u || a->batt_off || a->live_n == 0u || (int32_t)(now - a->live_next_s) < 0) {
         return false;
+    }
+    const bool want_lora = (a->live_paths & APP_PATH_LORA) != 0u;
+    const bool lte_ok = (a->live_paths & APP_PATH_LTE) != 0u && a->lte != NULL && lte_link_up(a->lte);
+    if (!lora_idle) {
+        /* LoRa 는 지금 못 보냄. LTE 로만 보낼지: LoRa 를 안 쓰거나 · 가입이 안 돼 있거나 · 바쁜 채로 한참 밀렸을 때만
+         * (조금 기다리면 두 길에 같은 보고가 가서 서버가 견줄 수 있음) */
+        const bool lora_avail = a->rak != NULL && a->lora_ready && a->rak->joined;
+        if (!lte_ok || (want_lora && lora_avail && a->live_next_s != 0u && now - a->live_next_s < APP_LIVE_LORA_WAIT_S)) {
+            return false;
+        }
+    } else if (!want_lora && !lte_ok) {
+        return false;                       /* LTE 만 쓰는데 연결이 아직 안 열림 — 모은 값은 그대로 */
     }
     const double n = (double)a->live_n;
     uint8_t st = 0u;
@@ -1196,23 +1295,40 @@ static bool live_work(app_t *a, uint32_t now)
     (void)app_live_encode(b, a->live_seq, a->live_dp_sum / n, a->live_pg_sum / n, a->live_flow_sum / n, a->meter.total_nm3,
                           a->live_t_sum / n, st, (uint8_t)(a->live_n > 255u ? 255u : a->live_n), a->meter.total_m3);
     a->live_next_s = now + a->live_s;      /* 실패해도 다음 차례까지 기다림 */
-    const rak_err_t se = rak_send_start(a->rak, APP_LIVE_PORT, b, APP_LIVE_LEN);
-    if (se != RAK_OK) {
-        if (no_answer(se)) {
+    bool sent = false;
+    if (lte_ok) {
+        char line[16 + 3 + 2 * APP_LIVE_LEN + 1];
+        hex(a->settings.dev_eui, 8, line);
+        line[16] = ',';
+        line[17] = (char)('0' + APP_LIVE_PORT);
+        line[18] = ',';
+        hex(b, APP_LIVE_LEN, line + 19);
+        if (lte_link_put(a->lte, line, 19u + 2u * APP_LIVE_LEN)) {
+            a->live_lte_sent++;
+            sent = true;
+        }
+    }
+    if (lora_idle && want_lora) {
+        const rak_err_t se = rak_send_start(a->rak, APP_LIVE_PORT, b, APP_LIVE_LEN);
+        if (se == RAK_OK) {
+            a->tx_live = true;
+            a->tx_is_live = true;
+            a->tx_is_lte = false;
+            a->tx_is_cnt = false;
+            a->tx_is_cal = false;
+            a->tx_start_s = now;
+            sent = true;
+        } else if (no_answer(se)) {
             a->lora_misses++;
         }
+    }
+    if (!sent) {
         return false;                       /* 모은 값은 그대로 — 다음 차례에 더 긴 평균으로 */
     }
     a->live_seq++;
     a->live_dp_sum = a->live_pg_sum = a->live_flow_sum = a->live_t_sum = 0.0;
     a->live_n = 0u;
     a->live_miss = false;
-    a->tx_live = true;
-    a->tx_is_live = true;
-    a->tx_is_lte = false;
-    a->tx_is_cnt = false;
-    a->tx_is_cal = false;
-    a->tx_start_s = now;
     return true;
 }
 

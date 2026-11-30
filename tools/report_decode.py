@@ -92,13 +92,17 @@ LTE_CODES = ["망 등록됨", "안 켜짐", "1.8 V 안 올라옴", "AT 대답 �
              "켜져 있어서 끔", "셀 낮아 안 함", "도중에 꺼짐"]          # Core/Src/lte.c lte_code_name 과 같은 순서
 LTE_OFFS = ["켜진 적 없음", "AT+QPOWD 로 꺼짐", "PWRKEY 로 꺼짐", "리셋 뒤 PWRKEY 로 꺼짐", "못 끔 (셀 계속 씀)"]
 LTE_REGS = {0: "안 찾음", 1: "집 망", 2: "찾는 중", 3: "거절", 4: "모름", 5: "로밍"}
-LTE_DATA = ["안 함", "ping 받음", "APN 거절", "데이터 연결 못 엶", "ping 대답 없음", "ping 명령 안 됨", "중간에 멈춤"]  # lte_data_name
+LTE_DATA = ["안 함", "ping 받음", "APN 거절", "데이터 연결 못 엶", "ping 대답 없음", "ping 명령 안 됨", "중간에 멈춤",
+            "보고 연결 열림", "TLS 못 엶", "연결 끊김", "서버가 거절", "보고 연결 닫음"]  # lte_data_name
+LTE_D_LINK_UP = 7     # 이 번호부터는 보고 연결 (빠른 보고를 LTE 로 — 11/30): 뒤 3 B 가 오류 번호 2 · 다시 연 횟수
 
 
 def decode_lte(buf: bytes) -> dict:
     """포트 2 LTE 시험 결과 (Core/Src/lte.c lte_result_encode): 설정 명령 02(포트 10) 나 벤치 빌드 LTE_TEST_AT_BOOT 로 켜 볼 때마다 옴.
     형식 1 = 7 B: 형식 · 결과 · 끈 방법 · 등록 상태 · CSQ · 걸린 초 2.
-    형식 2 = 11 B (11/30): 형식 1 + 데이터 결과 · ping 보냄 · ping 받음 · 평균 왕복(10 ms 단위)."""
+    형식 2 = 11 B (11/30): 형식 1 + 데이터 결과 · ping 보냄 · ping 받음 · 평균 왕복(10 ms 단위).
+    데이터 결과가 0(안 함)이면 뒤 3 B 는 망 거절 사유 2(EMM 사유, 0 = 없음) · 1번 연결 APN 을 비웠으면 1.
+    데이터 결과가 7 이상(보고 연결)이면 뒤 3 B 는 오류 번호 2(+QSSLOPEN 오류 · HTTP 상태 · 1 명령 거절 · 2 대답 없음) · 다시 연 횟수."""
     if (len(buf), buf[0] if buf else None) not in ((7, 1), (11, 2)):
         raise ValueError(f"길이 {len(buf)} · 형식 {buf[0] if buf else '-'} 가 안 맞음 (7 B 형식 1 · 11 B 형식 2)")
     code, off, reg, csq = buf[1], buf[2], buf[3], buf[4]
@@ -107,11 +111,17 @@ def decode_lte(buf: bytes) -> dict:
          "off": off, "off_name": LTE_OFFS[off] if off < len(LTE_OFFS) else "모름",
          "reg": reg, "reg_name": LTE_REGS.get(reg, "모름"), "csq": csq,
          "dbm": None if csq >= 99 or csq > 31 else -113 + 2 * csq, "secs": secs,
-         "data": None, "data_name": None, "data_ok": None, "ping_sent": None, "ping_rcvd": None, "ping_ms": None}
+         "data": None, "data_name": None, "data_ok": None, "ping_sent": None, "ping_rcvd": None, "ping_ms": None,
+         "link": False, "link_err": None, "link_reopens": None, "rej": None, "apn_reset": None}
     if buf[0] == 2:
         dc = buf[7]
-        d.update(data=dc, data_name=LTE_DATA[dc] if dc < len(LTE_DATA) else "모름", data_ok=dc == 1,
-                 ping_sent=buf[8], ping_rcvd=buf[9], ping_ms=None if buf[8] == 0 else buf[10] * 10)
+        d.update(data=dc, data_name=LTE_DATA[dc] if dc < len(LTE_DATA) else "모름")
+        if dc == 0:   # 데이터 안 함: 망 거절 사유 2 · APN 비움 표시 (11/30, 옛 펌웨어는 0 0 0)
+            d.update(data_ok=False, rej=(buf[8] << 8) | buf[9], apn_reset=bool(buf[10]))
+        elif dc >= LTE_D_LINK_UP:
+            d.update(link=True, data_ok=dc in (LTE_D_LINK_UP, LTE_D_LINK_UP + 4), link_err=(buf[8] << 8) | buf[9], link_reopens=buf[10])
+        else:
+            d.update(data_ok=dc == 1, ping_sent=buf[8], ping_rcvd=buf[9], ping_ms=None if buf[8] == 0 else buf[10] * 10)
     return d
 
 

@@ -1,0 +1,164 @@
+  <header class="top">
+    <div class="brand">
+      <div>
+        <h1>벤투리 벤치 모니터</h1>
+        <p>NUCLEO-H563ZI · 입구 16 mm / 목 4 mm · 0.1초 측정</p>
+      </div>
+    </div>
+    <div class="controls">
+      <span class="pill" id="conn" data-state="offline">연결 전</span>
+      <button class="btn" type="button" id="live" aria-pressed="true">실시간 1초</button>
+      <button class="btn" type="button" id="refresh">지금 읽기</button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner" hidden></div>
+
+  <div class="body">
+    <aside class="rail" aria-label="채널">
+      <p class="eyebrow">채널</p>
+      <ul id="rail">
+        <li><button class="ch" type="button" id="ch-abp2" data-k="abp2" aria-pressed="false"><span class="nm"><span class="dot" id="r-abp2-dot"></span>ABP2</span><span class="v num" id="r-abp2-v">—</span><span class="sb" id="r-abp2-sb">정압</span><svg viewBox="0 0 68 20" preserveAspectRatio="none" aria-hidden="true"><path id="r-abp2-sp" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg></button></li>
+        <li><button class="ch" type="button" id="ch-hsc" data-k="hsc" aria-pressed="false"><span class="nm"><span class="dot" id="r-hsc-dot"></span>HSC</span><span class="v num" id="r-hsc-v">—</span><span class="sb" id="r-hsc-sb">차압</span><svg viewBox="0 0 68 20" preserveAspectRatio="none" aria-hidden="true"><path id="r-hsc-sp" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg></button></li>
+        <li><button class="ch" type="button" id="ch-sdp" data-k="sdp" aria-pressed="false"><span class="nm"><span class="dot" id="r-sdp-dot"></span>SDP810</span><span class="v num" id="r-sdp-v">—</span><span class="sb" id="r-sdp-sb">차압</span><svg viewBox="0 0 68 20" preserveAspectRatio="none" aria-hidden="true"><path id="r-sdp-sp" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg></button></li>
+        <li><button class="ch" type="button" id="ch-fhsc" data-k="fhsc" aria-pressed="false"><span class="nm"><span class="dot" id="r-fhsc-dot"></span>유량 · HSC</span><span class="v num" id="r-fhsc-v">—</span><span class="sb" id="r-fhsc-sb">벤투리</span><svg viewBox="0 0 68 20" preserveAspectRatio="none" aria-hidden="true"><path id="r-fhsc-sp" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg></button></li>
+        <li><button class="ch" type="button" id="ch-fsdp" data-k="fsdp" aria-pressed="false"><span class="nm"><span class="dot" id="r-fsdp-dot"></span>유량 · SDP810</span><span class="v num" id="r-fsdp-v">—</span><span class="sb" id="r-fsdp-sb">벤투리</span><svg viewBox="0 0 68 20" preserveAspectRatio="none" aria-hidden="true"><path id="r-fsdp-sp" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg></button></li>
+        <li><button class="ch" type="button" id="ch-patm" data-k="patm" aria-pressed="false"><span class="nm"><span class="dot" id="r-patm-dot"></span>BME280</span><span class="v num" id="r-patm-v">—</span><span class="sb" id="r-patm-sb">대기압</span><svg viewBox="0 0 68 20" preserveAspectRatio="none" aria-hidden="true"><path id="r-patm-sp" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg></button></li>
+        <li><button class="ch" type="button" id="ch-tgas" data-k="tgas" aria-pressed="false"><span class="nm"><span class="dot" id="r-tgas-dot"></span>DS18B20</span><span class="v num" id="r-tgas-v">—</span><span class="sb" id="r-tgas-sb">가스 온도</span><svg viewBox="0 0 68 20" preserveAspectRatio="none" aria-hidden="true"><path id="r-tgas-sp" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg></button></li>
+      </ul>
+      <p id="timing" hidden>보드 측정 주기 —</p>
+      <p id="share" hidden></p>
+      <section class="tmr" id="timer" aria-label="구간 적산 타이머">
+        <div class="tmr-h"><p class="eyebrow">구간 적산 타이머</p><span class="tmr-st" id="tm-state">대기</span></div>
+        <div class="tmr-pre ranges" role="group" aria-label="잴 시간" id="tm-presets">
+          <button type="button" data-min="1">1분</button>
+          <button type="button" data-min="5">5분</button>
+          <button type="button" data-min="10">10분</button>
+          <button type="button" data-min="30">30분</button>
+          <button type="button" data-min="60">60분</button>
+          <label class="tm-in" title="직접 넣기 (분)"><input id="tm-min" type="number" min="0.1" max="1440" step="0.5" value="5" inputmode="decimal" aria-label="직접 넣기 (분)"></label>
+        </div>
+        <div class="tmr-clock">
+          <div class="tm-time num" id="tm-time">05:00</div>
+          <div class="tmr-btns">
+            <button type="button" class="btn primary" id="tm-start">시작</button>
+            <button type="button" class="btn" id="tm-stop" hidden>멈춤</button>
+            <button type="button" class="btn" id="tm-clear" hidden>지우기</button>
+          </div>
+        </div>
+        <div class="tm-bar"><i id="tm-bar"></i></div>
+        <p class="tmr-note num" id="tm-span">시작을 누르면 그때부터 셈</p>
+        <div class="tmr-res num">
+          <div><span>적산 · HSC</span><b id="tm-hsc">—</b><small id="tm-hsc-n">—</small></div>
+          <div><span>적산 · SDP810</span><b id="tm-sdp">—</b><small id="tm-sdp-n">—</small></div>
+          <div><span>평균 · HSC</span><b id="tm-qh">—</b><small id="tm-n">—</small></div>
+          <div><span>평균 · SDP810</span><b id="tm-qs">—</b><small id="tm-miss">—</small></div>
+        </div>
+        <div class="tmr-meter" id="tm-meter-row" hidden>
+          <label class="tm-in" for="tm-meter">계량기 실제</label>
+          <input id="tm-meter" type="number" min="0" step="0.1" inputmode="decimal" placeholder="적산 L" aria-label="계량기 실제 적산 (L)">
+          <span class="tm-in">L</span>
+        </div>
+        <div class="tmr-res num" id="tm-err-row" hidden>
+          <div><span>오차 · HSC</span><b id="tm-eh">—</b><small id="tm-eh-d">—</small></div>
+          <div><span>오차 · SDP810</span><b id="tm-es">—</b><small id="tm-es-d">—</small></div>
+        </div>
+        <div class="tmr-save" id="tm-save-row" hidden>
+          <button type="button" class="btn" id="tm-save">CSV 저장 · 1초 간격</button>
+          <button type="button" class="btn" id="tm-cal" hidden>교정에 넣기</button>
+        </div>
+        <p class="tmr-note" id="tm-note" hidden></p>
+      </section>
+    </aside>
+
+    <main class="focus" aria-live="off">
+      <div class="focus-head">
+        <div>
+          <p class="eyebrow" id="f-eyebrow">—</p>
+          <div class="big"><span class="val num" id="f-val">—</span><span class="unit" id="f-unit"></span><span class="chg num" id="f-chg" hidden></span></div>
+          <p class="f-sub num" id="f-sub">측정값을 기다리는 중</p>
+        </div>
+        <div class="ranges" id="view-ranges" role="group" aria-label="보는 구간">
+          <button type="button" data-span="10000">10초</button>
+          <button type="button" data-span="60000">1분</button>
+          <button type="button" data-span="180000">3분</button>
+          <button type="button" data-span="300000">5분</button>
+          <button type="button" data-span="Infinity">전체</button>
+        </div>
+      </div>
+      <dl class="stats num">
+        <div><dt>구간 시작</dt><dd id="s-open">—</dd></div>
+        <div><dt>최저</dt><dd id="s-low">—</dd></div>
+        <div><dt>최고</dt><dd id="s-high">—</dd></div>
+        <div><dt>평균</dt><dd id="s-mean">—</dd></div>
+        <div><dt>표준편차</dt><dd id="s-sd">—</dd></div>
+        <div><dt id="s-x-k">표본</dt><dd id="s-x">—</dd></div>
+      </dl>
+      <div class="chart-wrap"><canvas id="chart" class="chart-cv" aria-label="선택한 채널의 추이 그래프"></canvas></div>
+      <div class="brush-box">
+        <div class="brush-h num"><span>구간 선택 · 막대를 끌어 옮기거나, 빈 곳을 끌어 새로 고름</span><span id="brush-lbl">—</span></div>
+        <canvas id="brush" class="brush-cv" aria-label="전체 기록 중 보는 구간"></canvas>
+      </div>
+    </main>
+  </div>
+
+  <section class="summary" aria-label="적산 · 계산 조건">
+    <div class="tile">
+      <p class="eyebrow">적산 · HSC</p>
+      <div class="tv num" id="t-hsc">—</div>
+      <p class="ts num">오늘 <b id="t-hsc-day">—</b> · 표준상태 <b id="t-hsc-n">—</b></p>
+    </div>
+    <div class="tile">
+      <p class="eyebrow">적산 · SDP810</p>
+      <div class="tv num" id="t-sdp">—</div>
+      <p class="ts num">오늘 <b id="t-sdp-day">—</b> · 표준상태 <b id="t-sdp-n">—</b></p>
+    </div>
+    <div class="tile">
+      <p class="eyebrow">가스 밀도 · 공기</p>
+      <div class="tv num"><span id="g-rho">—</span><small>kg/m³</small></div>
+      <p class="ts num">대기압 <b id="g-pa">—</b> Pa · 정압 <b id="g-pg">—</b> Pa · 가스 <b id="g-t">—</b> °C</p>
+      <p class="ts num">주변 <b id="g-ta">—</b> °C · 습도 <b id="g-rh">—</b> %</p>
+    </div>
+    <div class="tile">
+      <p class="eyebrow">보드</p>
+      <div class="tv num"><span id="b-seq">—</span></div>
+      <p class="ts num" id="b-sub">측정 번호 · 마지막 줄 기준</p>
+    </div>
+  </section>
+  <p class="note">Q = C·Aₜ·√(2ΔP/ρ)/√(1−β⁴). 가스 밀도는 일반 공기 기준(28.965 g/mol). 입구 16 mm, 목 4 mm(β 0.25), C는 센서별 교정값(가스계량기 비교 시험 한 점으로 정함. 지금 쓰는 값과 시험 점은 아래 '교정'). 밀도의 압력은 BME280 대기압 + ABP2 정압, 온도는 DS18B20 가스 온도(11/20 22:01부터. 그 전에는 대기압 101,325 Pa 고정 · SDP810 칩 온도). 센서가 안 읽히면 괄호로 대신 쓴 값을 표시함. 습도는 건조 공기 기준이라 계산에 안 씀. 적산은 수집기가 유량 × 측정 주기를 더한 값, <b id="tot-since">—</b> 부터. 0.5 Pa 미만 차압은 흐름 0으로 셈.</p>
+
+  <section class="hist cal" id="cal" aria-label="교정">
+    <h2>교정 · 계량기 비교 시험으로 유출계수 정하기</h2>
+    <p class="cal-now num" id="cal-now">지금 식 —</p>
+    <p class="hist-note">구간 적산 타이머로 잰 뒤 '계량기 실제'를 넣고 '교정에 넣기'를 누르면 점이 쌓임. 오차 칸은 그 시험을 그 식으로 다시 계산했을 때 센서가 계량기보다 얼마나 많이(+) · 적게(−) 나오는지. '기준 한계'는 계량기 눈금 읽기(±0.1 L 두 번)와 시작 · 끝 맞춤(±1초씩)에서 오는 그 시험 자체의 한계라, 이보다 작은 오차는 구분이 안 됨. 유량점마다 100 L 넘게 흘리면 한계가 약 ±0.5 % 아래로 내려감.</p>
+    <p class="hist-note">'고름'에서 시험 하나를 고르면 그 시험의 값이 그대로 C 가 됨. 그 유량(목 Re) 근처에서 맞고, 다른 유량에서는 '새 식' 칸의 오차만큼 벗어남. 쓰려는 유량에서, 한계가 작은(오래 잰) 시험을 고를 것.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>고름</th><th>시험</th><th>유량 m³/h</th><th>목 Re</th><th>계량기 L</th><th>기준 한계</th><th>HSC 지금 식</th><th>HSC 새 식</th><th>SDP810 지금 식</th><th>SDP810 새 식</th><th></th></tr></thead>
+        <tbody id="cal-rows"><tr><td class="empty" colspan="11">아직 교정 점이 없음</td></tr></tbody>
+        <tfoot id="cal-foot"></tfoot>
+      </table>
+    </div>
+    <div class="cal-act">
+      <p class="num" id="cal-new">새 식 —</p>
+      <button type="button" class="btn primary" id="cal-apply" disabled>새 식 적용</button>
+    </div>
+    <p class="tmr-note" id="cal-msg" hidden></p>
+  </section>
+
+  <div class="raw" id="raw">보드 원본 줄이 여기 표시됨</div>
+
+  <section class="hist">
+    <h2>초단위 기록</h2>
+    <p class="hist-note" id="hist-note">보드가 찍은 측정 줄을 하나도 빼지 않고 최근 것부터 보여 줌 (최근 120줄).</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>시각</th><th>번호</th><th>ABP2 Pa</th><th>ABP2 °C</th><th>HSC Pa</th><th>HSC °C</th><th>SDP810 Pa</th><th>SDP810 °C</th><th>유량 HSC m³/h</th></tr></thead>
+        <tbody id="hist"><tr><td class="empty" colspan="9">아직 읽은 값 없음</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <p>Claude 데스크톱 앱에서 열면 이 PC의 <code>nucleo-h563zi-breadboard</code> MCP 서버가 보드 줄을 최근 3,600줄(0.1초 측정이면 6분) 쌓아 둠. 보드는 랜선으로 PC의 MQTT 브로커에 보내고, 수집기가 <code>~/bench/server/logs/날짜/시.csv</code> 에 남김. 이 페이지는 1초마다 그 사이 새로 쌓인 줄만 받아 옴. 읽은 값은 약 5초마다 이 아티팩트의 공유 저장소에 올라가서, 공유받은 사람도 다른 기기에서 같은 값을 봄. 보드 PC에서 이 페이지를 닫으면 공유 값도 멈춤.</p>
+  </footer>

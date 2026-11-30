@@ -1417,6 +1417,131 @@ int main(int argc, char **argv)
         ok("끄면 쉴 때 다시 10 s", A.live_s == 0u && app_step(&A) == 10000u);
     }
 
+    printf("빠른 보고를 LTE 로도 (11/30): 같은 보고를 LoRa · LTE 두 길로\n");
+    {
+        fake_lte_new(&FL, &B.now);
+        lte_io_t lio;
+        fake_lte_io(&FL, &lio);
+        lte_init(&LT, &lio);
+        B.batt = 3800;
+        idle_gas();
+        const uint8_t c_lte[4] = {APP_CFG_PATHS, 2, 0, 0};
+        ok("보낼 곳이 없는 빌드에서 명령 06(LTE) → 무시", !app_downlink(&A, APP_CFG_PORT, c_lte, 4) && A.live_s == 0u);
+        ok("보낼 곳 넣기 · 기본은 두 길", app_set_lte_link(&A, "h.example.com", "/lte/tok") && A.live_paths == 3u);
+        run_ack(30);
+        ok("빠른 보고가 꺼져 있으면 LTE 도 안 켬", !lte_busy(&LT) && !FL.on && A.lte_link_starts == 0u);
+        app_set_live(&A, 5u);
+        ok("빠른 보고를 켜도 길은 그대로 둘 다", A.live_paths == 3u);
+        run_ack(90);
+        ok("LTE 를 켜서 연결을 열어 둠", A.lte_link_starts == 1u && lte_link_up(&LT) && FL.on && FL.tls_open);
+        ok("열림을 결과로 남기고 LoRa 로 올림 (데이터 7)", A.lte_last.data == LTE_D_LINK_UP && !A.lte_report_pending);
+        ok("켜 둔 동안 1 s 마다 깸", app_step(&A) == 1000u);
+
+        const uint32_t l0 = A.live_sent, t0 = A.live_lte_sent, rep0 = A.reports;
+        const int p0 = FL.posts;
+        run_ack(120);
+        const uint32_t nl = A.live_sent - l0, nt = A.live_lte_sent - t0;
+        printf("       (2분: LoRa %lu · LTE %lu · POST %d · 200 대답 %lu)\n", (unsigned long)nl, (unsigned long)nt, FL.posts - p0,
+               (unsigned long)LT.link_ok);
+        ok("2분에 두 길 모두 약 24번", nl >= 18u && nl <= 25u && nt >= 18u && nt <= 25u && FL.posts - p0 >= 18);
+        ok("서버 대답을 받아 셈 · 다시 엶 없음 · 버린 줄 없음", LT.link_ok + 2u >= LT.link_posts && LT.link_reopens == 0u && LT.link_dropped == 0u);
+        ok("1분 보고 · 측정은 그대로", A.reports >= rep0 + 2u);
+
+        /* 두 길에 같은 바이트가 가는지: LoRa 로 보낸 마지막 빠른 보고와 LTE 본문을 맞대 봄 */
+        F.nlog = 0;
+        run_ack(7);
+        char lora_hex[2 * APP_LIVE_LEN + 1] = "";
+        for (int i = F.nlog - 1; i >= 0; i--) {
+            if (strncmp(F.log[i], "AT+SEND=5:", 10) == 0) {
+                strncpy(lora_hex, F.log[i] + 10, sizeof(lora_hex) - 1u);
+                break;
+            }
+        }
+        char want_line[80];
+        snprintf(want_line, sizeof(want_line), "AC1F09FFFE0A1B2C,5,%s\n", lora_hex);
+        const char *body = strstr(FL.req, "\r\n\r\n");
+        ok("LTE 본문 한 줄 = DevEUI,5,<LoRa 로 보낸 것과 같은 16진>", lora_hex[0] != '\0' && body != NULL &&
+           strstr(body + 4, want_line) != NULL);
+        if (body == NULL || strstr(body + 4, want_line) == NULL) {
+            printf("       LoRa %s\n       LTE  %s\n", lora_hex, body != NULL ? body + 4 : "(없음)");
+        }
+        ok("LTE 요청 경로 · 서버 이름", strncmp(FL.req, "POST /lte/tok HTTP/1.1\r\n", 24) == 0 && strcmp(FL.tls_host, "h.example.com") == 0);
+
+        printf("보고 연결 중엔 LTE 시험(명령 02)을 안 받음\n");
+        ok("시험 거절 · 연결은 그대로", !app_lte_test(&A) && lte_link_up(&LT));
+
+        printf("명령 06: 길 · 간격 바꾸기\n");
+        const uint8_t c_bad1[4] = {APP_CFG_PATHS, 4, 0, 0}, c_bad2[4] = {APP_CFG_PATHS, 3, 0, 4}, c_bad3[3] = {APP_CFG_PATHS, 3, 0};
+        ok("범위 밖(길 4 · 간격 4 s · 길이 틀림) → 무시", !app_downlink(&A, APP_CFG_PORT, c_bad1, 4) && !app_downlink(&A, APP_CFG_PORT, c_bad2, 4) &&
+           !app_downlink(&A, APP_CFG_PORT, c_bad3, 3) && A.live_paths == 3u && A.live_s == 5u);
+        ok("06 02 0000 → LTE 만 (간격은 그대로)", app_downlink(&A, APP_CFG_PORT, c_lte, 4) && A.live_paths == 2u && A.live_s == 5u);
+        const uint32_t l1 = A.live_sent, t1 = A.live_lte_sent;
+        run_ack(60);
+        ok("1분 동안 LoRa 빠른 보고는 없고 LTE 로만 약 12번", A.live_sent <= l1 + 1u && A.live_lte_sent - t1 >= 9u && A.live_lte_sent - t1 <= 13u);
+        const uint8_t c_lora[4] = {APP_CFG_PATHS, 1, 0, 0};
+        ok("06 01 0000 → LoRa 만", app_downlink(&A, APP_CFG_PORT, c_lora, 4) && A.live_paths == 1u);
+        run_ack(90);
+        ok("LTE 연결을 닫고 모듈을 끔 · 결과 '보고 연결 닫음'", !lte_busy(&LT) && !FL.on && A.lte_last.data == LTE_D_LINK_STOP);
+        const uint32_t l2 = A.live_sent, t2 = A.live_lte_sent;
+        run_ack(60);
+        ok("LoRa 로만 약 12번", A.live_sent - l2 >= 9u && A.live_lte_sent == t2 && !FL.on);
+        const uint8_t c_both60[4] = {APP_CFG_PATHS, 3, 0x00, 0x3C};
+        ok("06 03 003C → 둘 다 · 1분마다", app_downlink(&A, APP_CFG_PORT, c_both60, 4) && A.live_paths == 3u && A.live_s == 60u);
+        const uint32_t l3 = A.live_sent, t3 = A.live_lte_sent, st3 = A.lte_link_starts;
+        run_ack(5 * 60);
+        ok("LTE 를 다시 켜서 5분에 두 길 모두 4–6번", A.lte_link_starts == st3 + 1u && lte_link_up(&LT) && A.live_sent - l3 >= 4u &&
+           A.live_sent - l3 <= 6u && A.live_lte_sent - t3 >= 3u && A.live_lte_sent - t3 <= 6u);
+        const uint8_t c_600[4] = {APP_CFG_PATHS, 3, 0x02, 0x58};
+        ok("06 03 0258 → 10분마다", app_downlink(&A, APP_CFG_PORT, c_600, 4) && A.live_s == 600u);
+        const uint8_t c_5[4] = {APP_CFG_PATHS, 3, 0x00, 0x05};
+        ok("06 03 0005 → 다시 5초", app_downlink(&A, APP_CFG_PORT, c_5, 4) && A.live_s == 5u);
+
+        printf("LoRa 가 끊겨도(가입 풀림) LTE 로는 계속 보냄\n");
+        run_ack(30);
+        R.joined = false;
+        F.joined = false;
+        const uint32_t t4 = A.live_lte_sent;
+        run_for(40);
+        ok("40 s 동안 LTE 로 6번 넘게", A.live_lte_sent - t4 >= 6u && lte_link_up(&LT));
+        push(&F, "+EVT:JOINED\r\n");
+        F.joined = true;
+        run_ack(60);
+
+        printf("TLS 를 못 여는 곳: 5번 해 보고 끔 → 5분 뒤 다시\n");
+        const uint8_t c_off[4] = {APP_CFG_PATHS, 0, 0, 0};
+        ok("06 00 → 빠른 보고 끔", app_downlink(&A, APP_CFG_PORT, c_off, 4) && A.live_s == 0u);
+        run_ack(90);
+        ok("LTE 도 닫고 끔", !lte_busy(&LT) && !FL.on);
+        FL.tls_err = 579;
+        const uint32_t st5 = A.lte_link_starts;
+        ok("06 03 0005 → 다시 둘 다 5초", app_downlink(&A, APP_CFG_PORT, c_5, 4) && A.live_s == 5u && A.live_paths == 3u);
+        run_ack(4 * 60);
+        ok("TLS 못 엶(579) 으로 끝나 꺼짐 · 결과를 올림", A.lte_link_starts == st5 + 1u && !lte_busy(&LT) && !FL.on &&
+           A.lte_last.data == LTE_D_TLS_FAIL && A.lte_last.link_err == 579u && !A.lte_report_pending);
+        const uint32_t l6 = A.live_sent;
+        run_ack(60);
+        ok("그동안 LoRa 빠른 보고는 그대로 · 5분이 되기 전엔 다시 안 켬", A.live_sent - l6 >= 9u && A.lte_link_starts == st5 + 1u);
+        FL.tls_err = 0;
+        run_ack(4 * 60);
+        ok("5분 뒤 다시 켜서 이번엔 열림", A.lte_link_starts == st5 + 2u && lte_link_up(&LT));
+
+        printf("셀이 낮으면 LTE 연결을 안 켬 · 쉬러 가면 닫음\n");
+        B.batt = 3240;
+        run_ack(3 * 60);
+        ok("쉬러 감 → LTE 닫고 끔", A.batt_off && !lte_busy(&LT) && !FL.on);
+        B.batt = 3600;
+        run_ack(11 * 60);
+        const uint32_t st7 = A.lte_link_starts;
+        run_ack(6 * 60);
+        ok("다시 시작했지만 셀 3.60 V 라 LTE 는 안 켬", !A.batt_off && A.lte_link_starts == st7 && !FL.on);
+        B.batt = 3800;
+        run_ack(6 * 60);
+        ok("셀이 3.65 V 를 넘으면 다시 켬", A.lte_link_starts == st7 + 1u && lte_link_up(&LT));
+        app_set_live(&A, 0u);
+        run_ack(90);
+        ok("빠른 보고를 끄면 LTE 도 끔", !lte_busy(&LT) && !FL.on);
+    }
+
     printf("\n%d / %d 통과\n", checks - fails, checks);
     if (g_vec != NULL) {
         fclose(g_vec);

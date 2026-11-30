@@ -43,6 +43,16 @@
 > - 페이지 서버 코드를 고치면 Claude 데스크톱 앱을 완전히 껐다 켜야 새 코드가 돎.
 >
 > **11/30 벤치 Nucleo 를 걷어냄.** 실시간 페이지는 가스 계량기 LoRa 모니터로 바뀜: `claude-page/meter_server.py`(MCP 서버 `gasmeter-lora`, 수신기 파일만 읽음, 도구 `get_meter`) + `claude-page/web/meter.tpl.html` → `meter.html`. 옛 `breadboard_server.py` · `breadboard.html` 은 지움(git 기록에 있음). 맥의 브로커 · 수집기 launchd 는 끄고 plist 를 `~/bench/disabled/` 로 옮김(Claude 앱 설정 백업도 거기). 위의 Nucleo · 브로커 · 수집기 안내는 옛 기록으로 남김.
+>
+> **11/30 오후 되돌림 — 페이지 하나에 탭 3개.** 페이지(`meter.html`, 아티팩트 "가스 계량기 모니터")는 탭 PCB3_2 · PCB3_3 · 브레드보드. 브레드보드 탭은 옛 Nucleo 페이지를 `web/bb.css` · `bb.body.html` · `bb.app.js` 로 나눠 `meter.tpl.html` 안에 넣음(`build_page.py` 가 합침). `breadboard_server.py` 도 되살려 Claude 앱 · `claude mcp` 에 다시 등록, 브로커 · 수집기 launchd 도 다시 켬(`deploy_mac.sh` 가 수집기도 다시 켬).
+>
+> **LTE 길 (11/30): 빠른 보고를 LoRa · LTE 두 길로 보내 맞대 봄.**
+> - 계량기 → LTE(유심 Monogoto) → 인터넷 → Cloudflare 빠른 터널(계정 없음, `cloudflared tunnel --url http://127.0.0.1:8091`, launchd `com.samton.bench.tunnel`, 로그 `~/bench/server/logs/tunnel.log`) → 이 맥 수신기 `POST /lte/<토큰>`. 토큰은 수신기가 처음 켤 때 `~/bench/server/lte_token.txt` 에 만듦(git 에 안 올림). 터널을 거친 요청은 이 주소만 받고 나머지는 404.
+> - **터널 주소(`*.trycloudflare.com`)는 cloudflared 가 다시 켜질 때마다(맥 재부팅 등) 바뀜** → 바뀌면 펌웨어를 새 주소로 다시 빌드 · 굽기. 지금 주소: `grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/bench/server/logs/tunnel.log | tail -1`. 늘 같은 주소가 필요하면 Cloudflare 계정 · 이름 있는 터널로(로그인은 사람이).
+> - 수신기는 LoRa 와 LTE 로 온 같은 바이트를 한 줄로 합쳐 `lora_ms` · `lte_ms`(길마다 도착 시각)를 붙임. LTE 로 온 빠른 보고 CSV 는 `logs/lora/live-lte-YYYY-MM-DD.csv`. 페이지 LTE 칸 아래 "두 길 비교"(최근 10분: 길마다 받은 수 · 둘 다 받은 비율 · 시차).
+> - 펌웨어 빌드: `cmake -S . -B build.nosync -DLIVE_REPORT_S=5 -DLTE_POST_HOST=<터널 이름> "-DLTE_POST_PATH=/lte/$(cat ~/bench/server/lte_token.txt)" -DLIVE_PATHS=3` (1 LoRa · 2 LTE · 3 둘 다). 끝나면 `-DLTE_POST_HOST= -DLTE_POST_PATH= -DLIVE_REPORT_S=0` 으로 다시 빌드 — LTE 를 켜 둬서 배터리를 많이 씀.
+> - 길 · 간격은 굽지 않고도 ChirpStack Queue(포트 10)로: `06 pp ssss` — `0603003C` 둘 다 1분 · `06030258` 둘 다 10분 · `06030005` 둘 다 5초 · `06010000` LoRa 만 · `06000000` 끔. 다시 켜면 빌드 값으로.
+> - 모듈 쪽은 TLS 소켓(`AT+QSSLOPEN` · 인증서 확인 안 함 · SNI 켬)을 열어 두고 HTTP/1.1 POST. SSL AT 문법은 원문(로그인 필요)을 못 보고 같은 계열 문법 · 포럼 글로 짰음 → **보드에서 첫 시험 때 확인**. LTE 가 켜진 동안 MCU 는 Stop 대신 얕은 잠(USART6 가 Stop 에서 글자를 못 받음).
 > - 구간 적산 타이머: 계량기 누적의 차(시작 뒤 첫 보고 → 끝 시각 뒤 첫 보고). 5초 빠른 보고(형식 2)엔 실제 부피 누적도 있어 가스계량기 L 과 바로 비교함.
 
 ---

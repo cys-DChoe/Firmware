@@ -69,6 +69,19 @@
 #define APP_LIVE_PORT        5u
 #define APP_LIVE_LEN         21u
 #define APP_LIVE_MIN_S       5u      /* 이보다 짧게는 안 보냄 — 한 번 보내면 수신 창 2개(1 s · 2 s) 동안 모듈이 묶임 */
+#define APP_LIVE_MAX_S       3600u
+/* 빠른 보고를 LTE 로도 (11/30, 벤치 빌드 옵션 LTE_POST_HOST · LTE_POST_PATH — app_set_lte_link):
+ * LoRa 와 LTE 두 길을 맞대 보려고 같은 보고(같은 바이트)를 두 길로 보냄. LTE 쪽은 모듈을 켜 둔 채 TLS 소켓으로
+ * HTTP POST, 본문 한 줄 "<DevEUI 16진>,5,<보고 16진>" (lte.h 보고 보내기). 서버가 같은 바이트를 한 줄로 합쳐 도착 시각을 견줌.
+ * 연결을 못 열면 APP_LTE_LINK_RETRY_S 뒤에 다시 켬. 셀이 낮으면(3.65 V 아래) 안 켬. 켜 두는 동안 LTE 시험(명령 02)은 안 받음.
+ *   06 pp ss ss : 보내는 길 · 간격을 바꿈 (다시 켜면 빌드 값으로 — 저장 안 함)
+ *     pp 길: 01 = LoRa 만 · 02 = LTE 만 · 03 = 둘 다 · 00 = 빠른 보고 끔(LTE 연결도 닫음)
+ *     ss ss 간격 s (큰 쪽 먼저, 5 – 3600, 0 = 지금 값 그대로) — 예: 06 03 00 3C = 둘 다 1분, 06 03 02 58 = 둘 다 10분 */
+#define APP_CFG_PATHS        0x06u
+#define APP_PATH_LORA        0x01u
+#define APP_PATH_LTE         0x02u
+#define APP_LTE_LINK_RETRY_S 300u
+#define APP_LIVE_LORA_WAIT_S 3u      /* 둘 다 보낼 때: LoRa 가 바쁘면 이만큼 기다렸다가 LTE 로만 먼저 보냄 */
 #define APP_CNT_GAP_S        600u
 #define APP_CNT_DAY_S        86400u
 #define APP_LTE_GUARD_S       600u    /* 시키지 않았는데 LTE 가 켜져 있는지 보는 간격 (켤 때 한 번 + 10분마다) */
@@ -186,6 +199,11 @@ typedef struct {
     uint16_t live_n;
     bool live_miss;             /* 이 사이 센서를 못 읽은 때가 있음 */
     uint32_t live_sent;         /* 보낸 빠른 보고 수 (시험용) */
+    uint8_t live_paths;         /* 빠른 보고를 보내는 길 (APP_PATH_*) */
+    bool lte_link_set;          /* LTE 로 보낼 곳이 정해져 있음 (app_set_lte_link) */
+    uint32_t lte_link_next_s;   /* 이때부터 연결을 (다시) 켬 — up_s 기준 */
+    uint32_t lte_link_starts;   /* 연결을 켠 횟수 */
+    uint32_t live_lte_sent;     /* LTE 쪽에 넘긴 빠른 보고 수 */
     report_counts_t cnt_sent;   /* 마지막으로 보내진 횟수 */
     report_counts_t cnt_sending;
     bool cnt_sent_valid;        /* 켠 뒤 한 번이라도 보냄 */
@@ -224,6 +242,10 @@ rak_err_t app_lora_start(app_t *a);
 uint32_t app_step(app_t *a);
 /* 빠른 보고 켜기 (벤치 빌드 옵션 LIVE_REPORT_S): secs 초마다 (APP_LIVE_MIN_S 보다 짧으면 그 값), 0 = 끔 */
 void app_set_live(app_t *a, uint32_t secs);
+/* 빠른 보고를 LTE 로도 보냄: https://host/path 로 POST (위 설명). 주소가 이상하거나 LTE 가 없으면 false. app_set_lte 뒤에 부름 */
+bool app_set_lte_link(app_t *a, const char *host, const char *path);
+/* 빠른 보고를 보내는 길 (APP_PATH_* 를 더한 값). LTE 를 빼면 열려 있는 연결을 닫음 */
+void app_set_live_paths(app_t *a, uint8_t paths);
 /* 빠른 보고 묶기 (시험 · 서버 풀기 대조용) — 돌려준 길이 = APP_LIVE_LEN */
 size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, double pg_pa, double flow_nm3h, double total_nm3,
                        double t_c, uint8_t state, uint8_t n, double total_m3);
