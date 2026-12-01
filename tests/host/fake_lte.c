@@ -172,7 +172,9 @@ static void handle(fake_lte_t *f, const char *c)
     } else if (strcmp(c, "AT+QIDEACT=1") == 0) {
         f->qideact_cmds++;
         f->act_open = false;
-        say(f, "\r\nOK\r\n");
+        if (!f->deact_silent) {
+            say(f, "\r\nOK\r\n");
+        }
     } else if (strncmp(c, "AT+QSSLCFG=", 11) == 0) {
         f->sslcfg_cmds++;
         say(f, (f->sni_reject && strstr(c, "\"sni\"") != NULL) ? "\r\nERROR\r\n" : "\r\nOK\r\n");

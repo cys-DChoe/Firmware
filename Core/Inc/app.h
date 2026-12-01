@@ -99,6 +99,7 @@
 #define APP_LORA_BAUD_OLD    115200u /* 모듈 공장값 */
 #define APP_TIMESYNC_S       86400u  /* 하루에 한 번 망 시각으로 다시 맞춤 */
 #define APP_TIME_STEP_S      2       /* 이만큼 넘게 어긋나면 RTC 를 고침 */
+#define APP_TIME_SANE_S      1767225600u  /* 2026-01-01 — RTC 가 이보다 앞이면 한 번도 안 맞춘 시계(전원이 완전히 나갔다 들어옴) */
 #define APP_PROBE_GRACE_S    120u    /* 켠 뒤 이만큼 DS18B20 값이 없으면 "없음"으로 봄 (첫 변환 + 60 s 간격 한 번 더) */
 #define APP_MAX_DT_S         60u     /* 한 번에 적산하는 최대 간격 (시계가 뛰었을 때 막음) */
 #define APP_TX_TIMEOUT_S     60u     /* 송신 시작 뒤 '끝' 소식을 기다리는 한도 (SF12 송신 + 수신 창 2개보다 넉넉히) */

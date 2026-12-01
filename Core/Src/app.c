@@ -791,6 +791,13 @@ static void time_sync(app_t *a, uint32_t now)
         a->next_batt_check_s += d;
         a->cnt_last_s += d;
         a->next_cnt_try_s += d;
+        if (a->live_next_s != 0u) {
+            a->live_next_s += d;
+        }
+        if (a->live_s != 0u && now < APP_TIME_SANE_S && t >= APP_TIME_SANE_S) {
+            /* 전원이 완전히 나가 RTC 가 2000년부터 돌던 중 — 그때 잡은 순번(늘 3456)은 다음에 또 그렇게 켜도 같아서 다시 잡음 (12/1 재검수 고칠 것 3) */
+            a->live_seq = (uint16_t)(t / APP_LIVE_MIN_S);
+        }
         char m[48];
         snprintf(m, sizeof(m), "시계 맞춤: %ld 초", (long)diff);
         say(a, m);
@@ -1197,6 +1204,7 @@ uint32_t app_step(app_t *a)
 /* ── 빠른 보고 (app.h APP_LIVE_PORT) ── */
 void app_set_live(app_t *a, uint32_t secs)
 {
+    const bool was_on = a->live_s != 0u;
     a->live_s = secs == 0u ? 0u : (secs < APP_LIVE_MIN_S ? APP_LIVE_MIN_S : secs > APP_LIVE_MAX_S ? APP_LIVE_MAX_S : secs);
     a->live_next_s = 0u;
     if ((a->live_paths & (APP_PATH_LORA | APP_PATH_LTE)) == 0u) {
@@ -1205,9 +1213,10 @@ void app_set_live(app_t *a, uint32_t secs)
     a->live_dp_sum = a->live_pg_sum = a->live_flow_sum = a->live_t_sum = 0.0;
     a->live_n = 0u;
     a->live_miss = false;
-    if (a->live_s != 0u && a->hw.now_s != NULL) {
-        /* 순번을 RTC 시각 ÷ 5 s 에서 시작: 한 번에 하나씩, 5 s 보다 자주 안 오르니 다시 켜도 전에 쓴 번호와 안 겹침
-         * (0 에서 시작하면 다시 켠 뒤 같은 바이트가 나와 수신기가 옛 보고로 봄 — 12/1 검수 고칠 것 2. 16비트라 3.8일에 한 바퀴) */
+    if (a->live_s != 0u && !was_on && a->hw.now_s != NULL) {
+        /* 꺼져 있다 켤 때만 순번을 RTC 시각 ÷ 5 s 에서 시작: 한 번에 하나씩, 5 s 보다 자주 안 오르니 다시 켜도 전에 쓴 번호와 안 겹침
+         * (0 에서 시작하면 다시 켠 뒤 같은 바이트가 나와 수신기가 옛 보고로 봄 — 12/1 검수 고칠 것 2. 16비트라 3.8일에 한 바퀴)
+         * 켜진 채 간격만 바꿀 땐 그대로 — 다시 잡으면 방금 쓴 번호가 또 나가거나 앞으로 뜀 (12/1 재검수 고칠 것 4) */
         a->live_seq = (uint16_t)(a->hw.now_s(a->hw.ctx) / APP_LIVE_MIN_S);
     }
     if (a->live_s != 0u) {

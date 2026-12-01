@@ -472,6 +472,28 @@ int main(void)
     ok("8번 뒤 '서버가 거절' · 오류 404 · 닫고 꺼짐 (계속 보내지 않음)", L.done && L.res.data == LTE_D_HTTP_FAIL && L.res.link_err == 404u &&
        L.link_http_err == 8u && !F.on);
 
+    printf("보고 연결: 서버 거절로 닫는 중에 멈춤 · 꺼짐 → 거절 결과(10)가 남음 (12/1 재검수 고칠 것 2)\n");
+    for (int k = 0; k < 2; k++) {
+        fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.http_status = 404; F.deact_silent = true;
+        lte_link_start(&L, now); run(60);
+        for (int i = 0; i < 100 && L.state != LTE_S_DEACT_WAIT; i++) {
+            if (i % 5 == 0) {
+                lte_link_put(&L, ln, strlen(ln));
+            }
+            now++; lte_step(&L, now);
+        }
+        ok(k == 0 ? "(닫는 중 — QIDEACT 대답 기다림)" : "(닫는 중)", L.state == LTE_S_DEACT_WAIT && L.res.data == LTE_D_HTTP_FAIL);
+        if (k == 0) {
+            lte_stop(&L);
+        } else {
+            F.off_at = now;
+        }
+        run(120);
+        printf("       (%s: done %d · code %d · data %d)\n", k == 0 ? "멈춤" : "꺼짐", L.done, (int)L.res.code, (int)L.res.data);
+        ok(k == 0 ? "닫는 중 멈춤 → 데이터 '서버가 거절'(10) 그대로" : "닫는 중 꺼짐 → 데이터 '서버가 거절'(10) 그대로 · 결과 '도중에 꺼짐'",
+           L.done && L.res.data == LTE_D_HTTP_FAIL && L.res.link_err == 404u && (k == 0 || L.res.code == LTE_R_DROPPED));
+    }
+
     printf("보고 연결: 보내기가 SEND FAIL\n");
     fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
     lte_link_start(&L, now); run(60);

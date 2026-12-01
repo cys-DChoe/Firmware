@@ -40,6 +40,7 @@ typedef struct {
     unsigned http_status;          /* 서버 대답 상태 (기본 200) */
     uint32_t resp_delay;           /* 보낸 뒤 대답까지 초 */
     bool no_reply;                 /* 서버가 대답을 안 함 */
+    bool deact_silent;             /* AT+QIDEACT=1 에 대답 안 함 (닫는 중에 머묾 — 12/1 재검수) */
     bool dead_conn;                /* 죽은 연결: SEND OK 는 오지만 서버엔 안 닿고 대답도 없음 (12/1 검수) */
     uint32_t got_mask;             /* 서버에 닿은 포트 5 줄 번호(보고 16진 앞 두 자리, 10진 0–31) 표시 */
     int close_after_posts;         /* 이만큼 POST 를 받으면 서버가 끊음 (0 = 안 끊음) */

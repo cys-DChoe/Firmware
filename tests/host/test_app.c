@@ -1352,6 +1352,13 @@ int main(int argc, char **argv)
         ok("5초보다 짧게 주면 5초로", A.live_s == 5u);
         ok("순번은 RTC 시각 ÷ 5 s 에서 시작 (다시 켜도 전에 쓴 번호와 안 겹침, 12/1 검수 고칠 것 2)",
            A.live_seq == (uint16_t)(A.hw.now_s(A.hw.ctx) / APP_LIVE_MIN_S));
+        {
+            A.live_seq = (uint16_t)(A.live_seq + 100u);    /* 시각 ÷ 5 와 다른 값 — 다시 잡으면 바로 보임 */
+            const uint16_t q = A.live_seq;
+            app_set_live(&A, 10u);
+            ok("켜진 채 간격만 바꾸면 순번 그대로 (12/1 재검수 고칠 것 4)", A.live_seq == q && A.live_s == 10u);
+            app_set_live(&A, 5u);
+        }
         ok("켜면 늘 1 s 측정", app_step(&A) == 1000u);
         const uint32_t l0 = A.live_sent, rep0 = A.reports;
         run_ack(120);
@@ -1418,9 +1425,12 @@ int main(int argc, char **argv)
         const uint16_t seq_used = A.live_seq;
         app_set_live(&A, 0u);
         ok("끄면 쉴 때 다시 10 s", A.live_s == 0u && app_step(&A) == 10000u);
+        (void)seq_used;
         run_ack(7);
+        A.live_seq = 7u;                                 /* 꺼진 동안의 값과 상관없이 */
         app_set_live(&A, 5u);
-        ok("다시 켜면 순번이 앞서 쓴 것보다 뒤에서 시작", (int16_t)(A.live_seq - seq_used) >= 0);
+        ok("껐다 다시 켜면 순번을 지금 시각 ÷ 5 s 로 다시 잡음", A.live_seq == (uint16_t)(A.hw.now_s(A.hw.ctx) / APP_LIVE_MIN_S) &&
+           A.live_seq != 7u);
         app_set_live(&A, 0u);
     }
 
@@ -1549,6 +1559,37 @@ int main(int argc, char **argv)
         app_set_live(&A, 0u);
         run_ack(90);
         ok("빠른 보고를 끄면 LTE 도 끔", !lte_busy(&LT) && !FL.on);
+    }
+
+    printf("전원이 완전히 나갔다 켜져 RTC 가 2000년 → 망 시각으로 처음 맞출 때 빠른 보고 순번을 다시 잡음 (12/1 재검수 고칠 것 3)\n");
+    {
+        const uint32_t real = B.now;
+        B.now = 946684800u + 100u;                 /* RTC 가 2000-01-01 부터 돎 */
+        A.last_s = B.now;
+        A.last_minute = B.now / 60u;
+        app_set_live(&A, 5u);
+        const uint16_t q0 = A.live_seq;
+        ok("(2000년 시각으로 잡은 순번)", q0 == (uint16_t)((946684800u + 100u) / APP_LIVE_MIN_S));
+        lp_civil_t c3;
+        lp_civil_from_unix(real, &c3);
+        snprintf(F.ltime, sizeof(F.ltime), "%02uh%02um%02us on %02u/%02u/%04u", c3.hour, c3.min, c3.sec, c3.month, c3.day, c3.year);
+        A.time_synced = false;
+        A.timereq_on = false;
+        const uint32_t syncs0 = A.time_syncs;
+        for (int i = 0; i < 600 && A.time_syncs == syncs0; i++) {
+            const uint32_t ms = app_step(&A);
+            if (R.tx_pending) {
+                push(&F, "+EVT:TX_DONE\r\n");
+            }
+            B.now += ms / 1000u;
+            F.clock += ms;
+        }
+        const uint16_t want = (uint16_t)(B.now / APP_LIVE_MIN_S);
+        printf("       (맞춘 횟수 +%lu · 순번 %u → %u · 지금 ÷ 5 = %u)\n", (unsigned long)(A.time_syncs - syncs0), (unsigned)q0,
+               (unsigned)A.live_seq, (unsigned)want);
+        ok("망 시각으로 맞춤 · 순번이 맞춘 시각 ÷ 5 s 근처로 옮겨짐 (2000년 값이 아님)", A.time_syncs > syncs0 && B.now >= APP_TIME_SANE_S &&
+           (uint16_t)(want - A.live_seq) <= 3u);
+        app_set_live(&A, 0u);
     }
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
