@@ -40,6 +40,8 @@ LATEST = os.path.join(LOG_DIR, "latest.json")
 RECENT_MAX = 240          # 기기마다 쌓아 두는 최근 보고 수 (1분 보고면 4시간)
 LIVE_MAX = 720            # 빠른 보고(포트 5, 벤치 빌드) 쌓아 두는 수 (5초면 1시간)
 BODY_MAX = 64 * 1024      # 이보다 큰 요청은 버림
+MERGE_LIVE_MS = 2 * 60 * 1000    # 두 길 합치기 창: 5초 보고 (LTE 쪽 칸이 4줄이라 이보다 늦을 일이 드묾)
+MERGE_MIN_MS = 15 * 60 * 1000    # 1분 보고 (순번 · 시각이 들어 있어 다시 켜도 같은 바이트가 안 나옴)
 # LTE 길 (11/30): 계량기가 LTE 로 직접 보내는 보고. 바깥(터널)에서 오는 요청은 /lte/<토큰> 만 받음.
 # 토큰은 처음 켤 때 이 파일 옆 lte_token.txt 에 만들어 둠 (git 에 안 올림 · 펌웨어 빌드 때 이 값을 넣음)
 TOKEN_FILE = os.path.join(_HERE, "lte_token.txt")
@@ -65,6 +67,7 @@ CSV_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "seq", "unix_s", "total_nm3", 
             "patm_pa", "batt_mv", "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "hex"]
 
 _lock = threading.Lock()
+_lte_src = {}  # LTE 요청이 어디서 왔나: 바깥 IP → [처음 ms, 마지막 ms, 수, 나라] (터널이 붙이는 CF-Connecting-IP · CF-IPCountry)
 _devices = {}  # dev_eui → {name, last, recent[], counts, cal, joined_ms, rx_total}
 
 
@@ -87,9 +90,16 @@ def _save(now_ms):
     os.replace(tmp, LATEST)
 
 
-def _csv(row, eui, name):
+RADIO_KEYS = ("fcnt", "dr", "rssi", "snr")   # LoRa 전파 칸 — LTE 로 온 줄의 CSV 엔 비움
+
+
+def _csv(row, eui, name, via="lora"):
+    """1분 보고: LoRa 로 온 것은 lora/YYYY-MM-DD.csv, LTE 로 온 것은 lora/lte-YYYY-MM-DD.csv (rx_time = 그 길로 도착한 시각).
+    두 길로 다 오면 두 파일에 한 줄씩 — LoRa 파일은 늘 전파 칸(fcnt · dr · rssi · snr)이 채워짐 (11/30 검수 고칠 것 2)"""
     os.makedirs(LOG_DIR, exist_ok=True)
-    path = os.path.join(LOG_DIR, time.strftime("%Y-%m-%d", time.localtime(row["rx_ms"] / 1000)) + ".csv")
+    if via == "lte":
+        row = dict(row, **{k: None for k in RADIO_KEYS})
+    path = os.path.join(LOG_DIR, ("lte-" if via == "lte" else "") + time.strftime("%Y-%m-%d", time.localtime(row["rx_ms"] / 1000)) + ".csv")
     new = not os.path.exists(path)
     with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
         w = csv.writer(f)
@@ -109,6 +119,8 @@ LIVE_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "live_seq", "dp_pa", "pg_pa",
 def _csv_live(row, eui, name, via="lora"):
     """빠른 보고는 따로 lora/live-YYYY-MM-DD.csv 에. LTE 로 온 것은 live-lte-YYYY-MM-DD.csv (rx_time = 그 길로 도착한 시각)"""
     os.makedirs(LOG_DIR, exist_ok=True)
+    if via == "lte":
+        row = dict(row, **{k: None for k in RADIO_KEYS})
     path = os.path.join(LOG_DIR, ("live-lte-" if via == "lte" else "live-") + time.strftime("%Y-%m-%d", time.localtime(row["rx_ms"] / 1000)) + ".csv")
     new = not os.path.exists(path)
     with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
@@ -131,11 +143,12 @@ def _eui_ok(s):
     return isinstance(s, str) and len(s) == 16 and all(c in "0123456789abcdefABCDEF" for c in s)
 
 
-def _other_path(rows, row, via, now_ms, look=80):
+def _other_path(rows, row, via, now_ms, win_ms, look=80):
     """같은 보고(바이트가 같음)가 다른 길(LoRa ↔ LTE)로 이미 와 있으면 그 줄에 도착 시각만 적고 그 줄을 돌려줌.
-    같은 길로 또 온 것(다시 보냄)이면 "dup"."""
+    같은 길로 또 온 것(다시 보냄)이면 "dup". win_ms 보다 오래된 줄과는 안 합침 — 5초 보고는 계량기를 다시 켜면 순번이 0 부터라
+    같은 바이트가 다시 나올 수 있어 창을 짧게 (11/30 검수 고칠 것 4)"""
     for r in reversed(rows[-look:]):
-        if r.get("hex") == row["hex"] and now_ms - r.get("rx_ms", 0) < 15 * 60 * 1000:
+        if r.get("hex") == row["hex"] and now_ms - r.get("rx_ms", 0) < win_ms:
             if r.get(via + "_ms") is not None:
                 return "dup"
             r[via + "_ms"] = now_ms
@@ -191,7 +204,8 @@ def handle_event(event, body, now_ms=None, via="lora"):
                "rssi": best.get("rssi"), "snr": best.get("snr"), "hex": raw.hex(), "via": via, via + "_ms": now_ms}
         if port in (1, 5):
             # 두 길로 보내는 시험: 같은 보고가 다른 길로 먼저 와 있으면 새 줄을 안 만들고 도착 시각만 보탬
-            hit = _other_path(dev["recent"] if port == 1 else dev.setdefault("live", []), row, via, now_ms)
+            hit = _other_path(dev["recent"] if port == 1 else dev.setdefault("live", []), row, via, now_ms,
+                              MERGE_MIN_MS if port == 1 else MERGE_LIVE_MS)
             if hit is not None:
                 if hit != "dup":
                     if via == "lora":   # LTE 로 먼저 온 줄에 전파 정보를 채움
@@ -199,6 +213,8 @@ def handle_event(event, body, now_ms=None, via="lora"):
                     dev["rx_total"] = int(dev.get("rx_total") or 0) + 1
                     if port == 5:
                         _csv_live(dict(hit, rx_ms=now_ms), eui, name, via)
+                    else:
+                        _csv(dict(hit, rx_ms=now_ms), eui, name, via)
                     _save(now_ms)
                 return None
         if port == 1:
@@ -206,7 +222,7 @@ def handle_event(event, body, now_ms=None, via="lora"):
             dev["last"] = row
             dev["recent"].append(row)
             del dev["recent"][:-RECENT_MAX]
-            _csv(row, eui, name)
+            _csv(row, eui, name, via)
             what = f"{name} 보고 #{row['seq']}"
         elif port == 5:
             row.update(report_decode.decode_live(raw))
@@ -281,6 +297,20 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/lte/"):
             if not hmac.compare_digest(path[5:].encode(), TOKEN.encode()):
                 return self._reply(404, {"error": "not found"})
+            src = self.headers.get("CF-Connecting-IP") or ("LAN " + self.client_address[0])
+            with _lock:
+                now_ms = int(time.time() * 1000)
+                rec = _lte_src.get(src)
+                if rec is None:
+                    _lte_src[src] = rec = [now_ms, now_ms, 0, self.headers.get("CF-IPCountry")]
+                    print(time.strftime("%H:%M:%S"), "LTE 새 출발지:", src, rec[3] or "", flush=True)
+                rec[1] = now_ms
+                rec[2] += 1
+                try:
+                    with open(os.path.join(LOG_DIR, "lte_src.json"), "w", encoding="utf-8") as f:
+                        json.dump(_lte_src, f)
+                except OSError:
+                    pass
             try:
                 cnt = handle_lte(raw.decode("ascii"))   # 잠금은 handle_event 안에서 잡음
             except Exception as e:

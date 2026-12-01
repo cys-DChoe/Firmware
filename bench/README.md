@@ -49,7 +49,7 @@
 > **LTE 길 (11/30): 빠른 보고를 LoRa · LTE 두 길로 보내 맞대 봄.**
 > - 계량기 → LTE(유심 Monogoto) → 인터넷 → Cloudflare 빠른 터널(계정 없음, `cloudflared tunnel --url http://127.0.0.1:8091`, launchd `com.samton.bench.tunnel`, 로그 `~/bench/server/logs/tunnel.log`) → 이 맥 수신기 `POST /lte/<토큰>`. 토큰은 수신기가 처음 켤 때 `~/bench/server/lte_token.txt` 에 만듦(git 에 안 올림). 터널을 거친 요청은 이 주소만 받고 나머지는 404.
 > - **터널 주소(`*.trycloudflare.com`)는 cloudflared 가 다시 켜질 때마다(맥 재부팅 등) 바뀜** → 바뀌면 펌웨어를 새 주소로 다시 빌드 · 굽기. 지금 주소: `grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' ~/bench/server/logs/tunnel.log | tail -1`. 늘 같은 주소가 필요하면 Cloudflare 계정 · 이름 있는 터널로(로그인은 사람이).
-> - 수신기는 LoRa 와 LTE 로 온 같은 바이트를 한 줄로 합쳐 `lora_ms` · `lte_ms`(길마다 도착 시각)를 붙임. LTE 로 온 빠른 보고 CSV 는 `logs/lora/live-lte-YYYY-MM-DD.csv`. 페이지 LTE 칸 아래 "두 길 비교"(최근 10분: 길마다 받은 수 · 둘 다 받은 비율 · 시차).
+> - 수신기는 LoRa 와 LTE 로 온 같은 바이트를 한 줄로 합쳐 `lora_ms` · `lte_ms`(길마다 도착 시각)를 붙임. LTE 로 온 보고 CSV 는 1분 `logs/lora/lte-YYYY-MM-DD.csv` · 5초 `logs/lora/live-lte-YYYY-MM-DD.csv` (LoRa 파일엔 LoRa 로 온 것만, 전파 칸이 늘 채워짐). 페이지 LTE 칸 아래 "두 길 비교"(최근 10분: 길마다 받은 수 · 둘 다 받은 비율 · 시차).
 > - 펌웨어 빌드: `cmake -S . -B build.nosync -DLIVE_REPORT_S=5 -DLTE_POST_HOST=<터널 이름> "-DLTE_POST_PATH=/lte/$(cat ~/bench/server/lte_token.txt)" -DLIVE_PATHS=3` (1 LoRa · 2 LTE · 3 둘 다). 끝나면 `-DLTE_POST_HOST= -DLTE_POST_PATH= -DLIVE_REPORT_S=0` 으로 다시 빌드 — LTE 를 켜 둬서 배터리를 많이 씀.
 > - 길 · 간격은 굽지 않고도 ChirpStack Queue(포트 10)로: `06 pp ssss` — `0603003C` 둘 다 1분 · `06030258` 둘 다 10분 · `06030005` 둘 다 5초 · `06010000` LoRa 만 · `06000000` 끔. 다시 켜면 빌드 값으로.
 > - 모듈 쪽은 TLS 소켓(`AT+QSSLOPEN` · 인증서 확인 안 함 · SNI 켬)을 열어 두고 HTTP/1.1 POST. SSL AT 문법은 원문(로그인 필요)을 못 보고 같은 계열 문법 · 포럼 글로 짰음 → **보드에서 첫 시험 때 확인**. LTE 가 켜진 동안 MCU 는 Stop 대신 얕은 잠(USART6 가 Stop 에서 글자를 못 받음).

@@ -153,6 +153,8 @@ typedef struct {
     char host[LTE_LINK_HOST_MAX], path[LTE_LINK_PATH_MAX];
     char tx[LTE_LINK_BUF];
     size_t tx_len;
+    size_t tx_sent;                 /* tx 앞쪽 이만큼은 보냈고 대답(HTTP 상태 줄)을 기다리는 중 — 대답 없이 연결이 닫히면 다시 보냄 (11/30 검수 고칠 것 1) */
+    size_t post_len[2];             /* 대답을 기다리는 POST 마다 본문 길이 (보낸 순서) */
 } lte_t;
 
 void lte_init(lte_t *l, const lte_io_t *io);

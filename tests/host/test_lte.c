@@ -1,5 +1,6 @@
 /* LTE 켜기 · 망 확인 · 끄기 맥 시험 (가짜 EG915U) */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "fake_lte.h"
 #include "lte.h"
@@ -277,7 +278,8 @@ int main(void)
     const char *ln = "8992A03278A79D8B,5,0200DD00000000000000000000F2000A0000000000";
     ok("줄 쌓기", lte_link_put(&L, ln, strlen(ln)));
     now++; lte_step(&L, now);
-    ok("POST 하나 나감 · 쌓인 줄 비움", F.posts == 1 && L.link_posts == 1u && L.tx_len == 0u && L.awaiting == 1u);
+    ok("POST 하나 나감 · 줄은 대답 올 때까지 칸에 남김", F.posts == 1 && L.link_posts == 1u && L.tx_len == 62u && L.tx_sent == 62u &&
+                                                     L.awaiting == 1u);
     ok("요청: POST 경로 · Host · 길이 · 본문 한 줄(줄바꿈으로 끝)",
        strncmp(F.req, "POST /lte/AbCdEfGhIjKlMnOpQrStUvWx HTTP/1.1\r\n", 44) == 0 &&
        strstr(F.req, "\r\nHost: tunnel-name.trycloudflare.com\r\n") != NULL &&
@@ -285,6 +287,7 @@ int main(void)
     now++; lte_step(&L, now); now++; lte_step(&L, now); now++; lte_step(&L, now);
     ok("대답 200 을 읽어 셈 · 기다리는 것 없음 · 모듈 버퍼 비움", L.link_ok == 1u && L.awaiting == 0u && F.sock_len == 0 && F.recv_cmds >= 1 &&
        L.link_last_http == 200u);
+    ok("대답을 받은 줄은 칸에서 빠짐", L.tx_len == 0u && L.tx_sent == 0u);
     ok("그대로 켜져 있음", lte_link_up(&L) && F.on);
 
     printf("보고 연결: 5초마다 60번 (5분)\n");
@@ -325,6 +328,59 @@ int main(void)
     F.no_reply = false;
     for (int i = 0; i < 20; i++) { now++; lte_step(&L, now); }
     ok("대답이 돌아오면 다시 정상", lte_link_up(&L) && L.awaiting == 0u);
+    ok("대답 못 받고 남은 줄을 다시 연 뒤 보냄 (마지막 줄 07 이 나감) · 칸 비움", strstr(F.req, ",5,0700DD") != NULL && L.tx_len == 0u &&
+       L.tx_sent == 0u);
+
+    printf("보고 연결: 대답 없이 닫힌 POST 는 다시 보냄 (11/30 검수 고칠 것 1)\n");
+    {
+        const char *u = "8992A03278A79D8B,5,0201AA00000000000000000000F2000A0000000000";
+        const int p0 = F.posts, l0 = F.lines_p5;
+        F.no_reply = true;
+        lte_link_put(&L, u, strlen(u));
+        now++; lte_step(&L, now);
+        ok("한 번 나감 · 대답 기다림", F.posts == p0 + 1 && L.awaiting == 1u && L.tx_sent == 62u);
+        const uint32_t r0 = L.link_reopens;
+        for (int i = 0; i < 35; i++) { now++; lte_step(&L, now); }
+        ok("30 s 대답 없음 → 다시 엶 · 같은 줄을 다시 보냄 (지우지 않음)", L.link_reopens > r0 && F.posts >= p0 + 2 && L.tx_len == 62u);
+        F.no_reply = false;
+        for (int i = 0; i < 40; i++) { now++; lte_step(&L, now); }
+        ok("대답이 돌아오면 그 줄이 대답을 받고 칸에서 빠짐", strstr(F.req, ",5,0201AA") != NULL && L.tx_len == 0u && L.awaiting == 0u &&
+           F.lines_p5 >= l0 + 2);
+    }
+
+    printf("보고 연결: 대답 기다리는 동안 다음 줄은 따로 POST (겹쳐 2개까지)\n");
+    {
+        const int p0 = F.posts;
+        F.resp_delay = 3;
+        lte_link_put(&L, ln, strlen(ln)); now++; lte_step(&L, now);
+        lte_link_put(&L, ln, strlen(ln)); now++; lte_step(&L, now);
+        ok("POST 2 · 둘 다 대답 기다림 · 칸 124", F.posts == p0 + 2 && L.awaiting == 2u && L.tx_len == 124u && L.tx_sent == 124u);
+        lte_link_put(&L, ln, strlen(ln)); now++; lte_step(&L, now);
+        ok("3번째 줄은 기다림 (겹침 2개까지)", F.posts == p0 + 2 && L.tx_len == 186u && L.tx_sent == 124u);
+        for (int i = 0; i < 12; i++) { now++; lte_step(&L, now); }
+        printf("       (posts %d · tx_len %u · awaiting %u)\n", F.posts - p0, (unsigned)L.tx_len, (unsigned)L.awaiting);
+        ok("대답 오면 앞 2줄 빠지고 3번째 나가서 다 비움", F.posts == p0 + 3 && L.tx_len == 0u && L.awaiting == 0u);
+        F.resp_delay = 1;
+    }
+
+    printf("보고 연결 중 모듈이 스스로 꺼짐 (11/30 검수 고칠 것 3)\n");
+    {
+        F.off_at = now;                              /* 셀 처짐 등 */
+        now++; lte_step(&L, now);
+        ok("끝 · 결과 '도중에 꺼짐' · 데이터 '연결 끊김'(9) — '열림' 으로 안 남음", L.done && L.res.code == LTE_R_DROPPED &&
+           L.res.data == LTE_D_LINK_LOST);
+        lte_result_encode(&L.res, b);
+        ok("11 바이트: 결과 9 · 데이터 9", b[1] == 9 && b[7] == 9);
+        L.done = false;
+        fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.tls_no_urc = true;
+        lte_link_start(&L, now); run(40);
+        ok("(TLS 대답 기다리는 중)", L.state == LTE_S_TLS_WAIT);
+        F.off_at = now; now++; lte_step(&L, now);
+        printf("       (done %d · code %d · data %d · state %d)\n", L.done, (int)L.res.code, (int)L.res.data, (int)L.state);
+        ok("열린 적 없이 TLS 기다리다 꺼짐 → 데이터 'TLS 못 엶'(8)", L.done && L.res.code == LTE_R_DROPPED && L.res.data == LTE_D_TLS_FAIL);
+        fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
+        lte_link_start(&L, now); run(60);
+    }
 
     printf("보고 연결: 멈춤 (길에서 뺌 · 셀 낮음)\n");
     lte_stop(&L);

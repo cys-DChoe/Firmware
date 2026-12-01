@@ -28,6 +28,35 @@ static uint32_t since(const lte_t *l, uint32_t now)
 
 /* ---------- 줄 받기 · 명령 ---------- */
 
+/* 서버 대답 하나: 상태 셈 · 그 POST 본문을 칸에서 뺌 */
+static void link_status(lte_t *l, unsigned st)
+{
+    l->link_last_http = (uint16_t)st;
+    if (st == 200u) {
+        l->link_ok++;
+        l->http_bad_run = 0;
+    } else {
+        l->link_http_err++;
+        if (l->http_bad_run < 255u) {
+            l->http_bad_run++;
+        }
+    }
+    if (l->awaiting > 0u) {
+        /* 이 대답의 POST 는 끝남 (200 이든 아니든 — 거절된 것은 다시 보내도 같음) → 그 본문을 칸에서 뺌 */
+        size_t n = l->post_len[0];
+        if (n > l->tx_sent) {
+            n = l->tx_sent;
+        }
+        memmove(l->tx, l->tx + n, l->tx_len - n);
+        l->tx_len -= n;
+        l->tx_sent -= n;
+        l->post_len[0] = l->post_len[1];
+        l->post_len[1] = 0;
+        l->awaiting--;
+    }
+    l->t_sent = l->t_now;
+}
+
 /* 보고 연결 중: 줄이 완성될 때마다 봄 — 누가 읽든(명령 대답을 기다리는 중이든 · 버리는 중이든) 알림과 서버 대답을 놓치지 않게 */
 static void link_note(lte_t *l)
 {
@@ -38,23 +67,24 @@ static void link_note(lte_t *l)
         l->closed = true;
     } else if (strncmp(s, "+QIURC: \"pdpdeact\"", 18) == 0) {
         l->pdp_lost = true;
-    } else if (strncmp(s, "HTTP/1.", 7) == 0 && strlen(s) >= 12u) {
-        const unsigned st = (unsigned)atoi(s + 9);          /* "HTTP/1.1 200 OK" */
-        l->link_last_http = (uint16_t)st;
-        if (st == 200u) {
-            l->link_ok++;
-            l->http_bad_run = 0;
-        } else {
-            l->link_http_err++;
-            if (l->http_bad_run < 255u) {
-                l->http_bad_run++;
+    } else {
+        /* 서버 대답 상태 줄 "HTTP/1.1 200 OK". 대답 두 개가 한 번에 오면 둘째 상태 줄이 첫째 본문 끝에 줄바꿈 없이 붙어
+         * 한 줄 안에 들어옴 (11/30 검수 중 발견) → 줄 머리만 보지 말고 줄 안을 다 찾음 */
+        for (const char *p = strstr(s, "HTTP/1."); p != NULL; p = strstr(p + 7, "HTTP/1.")) {
+            if (strlen(p) < 12u || p[8] != ' ') {
+                continue;
             }
+            link_status(l, (unsigned)atoi(p + 9));
         }
-        if (l->awaiting > 0u) {
-            l->awaiting--;
-        }
-        l->t_sent = l->t_now;
     }
+}
+
+/* 대답을 기다리던 POST 를 모두 '안 보냄'으로 되돌림 — 연결을 다시 연 뒤 칸에 남은 줄을 처음부터 다시 보냄 */
+static void inflight_reset(lte_t *l)
+{
+    l->awaiting = 0;
+    l->tx_sent = 0;
+    l->post_len[0] = l->post_len[1] = 0;
 }
 
 /* 받은 글자 하나를 줄에 보탬. 줄이 완성되면 true */
@@ -186,7 +216,7 @@ bool lte_link_start(lte_t *l, uint32_t now)
     l->link_on = true;
     l->rx_pending = l->closed = l->pdp_lost = l->was_up = false;
     l->open_fails = l->http_bad_run = 0;
-    l->awaiting = 0;
+    inflight_reset(l);
     l->link_last_http = 0;
     l->link_posts = l->link_ok = l->link_http_err = l->link_reopens = l->link_dropped = 0;
     l->tx_len = 0;
@@ -208,6 +238,13 @@ bool lte_link_put(lte_t *l, const char *line, size_t n)
         const size_t cut = nl != NULL ? (size_t)(nl - l->tx) + 1u : l->tx_len;
         memmove(l->tx, l->tx + cut, l->tx_len - cut);
         l->tx_len -= cut;
+        size_t d = cut < l->tx_sent ? cut : l->tx_sent;   /* 대답을 기다리던 줄을 버렸으면 그 셈도 줄임 */
+        l->tx_sent -= d;
+        for (int i = 0; i < 2 && d > 0u; i++) {
+            const size_t e = d < l->post_len[i] ? d : l->post_len[i];
+            l->post_len[i] -= e;
+            d -= e;
+        }
         l->link_dropped++;
     }
     memcpy(l->tx + l->tx_len, line, n);
@@ -337,13 +374,14 @@ static void link_recv(lte_t *l)
 static int link_send(lte_t *l)
 {
     char h[LTE_LINK_HOST_MAX + LTE_LINK_PATH_MAX + 80u];
+    const size_t body = l->tx_len - l->tx_sent;      /* 아직 안 보낸 줄만 (앞쪽은 대답을 기다리는 중) */
     const int hn = snprintf(h, sizeof(h), "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: gm\r\nContent-Length: %u\r\n\r\n",
-                            l->path, l->host, (unsigned)l->tx_len);
+                            l->path, l->host, (unsigned)body);
     if (hn <= 0 || (size_t)hn >= sizeof(h)) {
         return -1;
     }
     char cmd[32];
-    snprintf(cmd, sizeof(cmd), "AT+QSSLSEND=0,%u", (unsigned)((size_t)hn + l->tx_len));
+    snprintf(cmd, sizeof(cmd), "AT+QSSLSEND=0,%u", (unsigned)((size_t)hn + body));
     send_only(l, cmd);
     uint32_t t0 = l->io.ms(l->io.ctx);
     for (;;) {                                  /* '>' 를 기다림 (줄바꿈 없이 옴) */
@@ -361,7 +399,8 @@ static int link_send(lte_t *l)
             return -1;
         }
     }
-    if (l->io.write(l->io.ctx, h, (size_t)hn) != 0 || l->io.write(l->io.ctx, l->tx, l->tx_len) != 0) {
+    /* 기다리는 동안 앞 POST 의 대답이 와서 칸이 앞으로 당겨졌을 수 있어 지금 자리에서 씀 (길이는 그대로) */
+    if (l->io.write(l->io.ctx, h, (size_t)hn) != 0 || l->io.write(l->io.ctx, l->tx + l->tx_sent, body) != 0) {
         return -1;
     }
     t0 = l->io.ms(l->io.ctx);
@@ -379,7 +418,11 @@ static int link_send(lte_t *l)
             return -1;
         }
     }
-    l->tx_len = 0;
+    if (l->awaiting == 0u) {
+        l->t_sent = l->t_now;
+    }
+    l->post_len[l->awaiting++] = body;     /* 대답이 올 때까지 칸에 남겨 둠 */
+    l->tx_sent += body;
     l->link_posts++;
     return 0;
 }
@@ -408,6 +451,10 @@ bool lte_step(lte_t *l, uint32_t now)
     if (talking(l->state) && !l->io.status(l->io.ctx)) {
         /* 말이 통하던 모듈이 스스로 꺼짐 (셀 처짐 · 내부 리셋 등) — 끌 것 없이 결과만 남김 */
         fail(l, LTE_R_DROPPED);
+        if (l->link_on && linking(l->state)) {
+            /* 보고 연결 중이었으면 데이터 칸도 바로잡음 — '열림'(7) 그대로면 꺼졌는데 켜진 것처럼 보임 (11/30 검수 고칠 것 3) */
+            l->res.data = l->was_up ? LTE_D_LINK_LOST : LTE_D_TLS_FAIL;
+        }
         l->off_way = LTE_OFF_NONE;
         finish(l, now);
         return false;
@@ -630,7 +677,7 @@ bool lte_step(lte_t *l, uint32_t now)
         char cmd[LTE_LINK_HOST_MAX + 40u];
         snprintf(cmd, sizeof(cmd), "AT+QSSLOPEN=1,1,0,\"%s\",443,0", l->host);
         l->rx_pending = l->closed = false;
-        l->awaiting = 0;
+        inflight_reset(l);
         send_only(l, cmd);
         go(l, LTE_S_TLS_WAIT, now);
         break;
@@ -673,11 +720,11 @@ bool lte_step(lte_t *l, uint32_t now)
         if (l->pdp_lost) {
             l->pdp_lost = l->closed = false;    /* 데이터 연결이 끊김 → 연결부터 다시 */
             l->link_reopens++;
-            l->awaiting = 0;
+            inflight_reset(l);
             go(l, LTE_S_APN, now);
             break;
         }
-        for (int i = 0; i < 3 && l->rx_pending && !l->closed; i++) {
+        for (int i = 0; i < 3 && l->rx_pending; i++) {   /* 끊김 알림이 같이 왔어도 이미 받아 둔 대답은 먼저 읽음 */
             link_recv(l);
         }
         if (!l->closed && l->http_bad_run >= LTE_LINK_HTTP_BAD_MAX) {
@@ -685,12 +732,8 @@ bool lte_step(lte_t *l, uint32_t now)
             link_end(l, LTE_D_HTTP_FAIL, now);
             break;
         }
-        if (!l->closed && l->tx_len > 0u && l->awaiting < 2u) {
-            if (link_send(l) == 0) {
-                if (l->awaiting++ == 0u) {
-                    l->t_sent = now;
-                }
-            } else {
+        if (!l->closed && l->tx_len > l->tx_sent && l->awaiting < 2u) {
+            if (link_send(l) != 0) {
                 l->closed = true;               /* 보낼 줄은 그대로 — 다시 연 뒤 보냄 (두 번 가면 서버가 걸러 냄) */
             }
         }
@@ -700,7 +743,7 @@ bool lte_step(lte_t *l, uint32_t now)
         if (l->closed) {
             l->closed = false;
             l->link_reopens++;
-            l->awaiting = 0;
+            inflight_reset(l);                  /* 대답 못 받은 줄도 다시 연 뒤 다시 보냄 (두 번 가면 수신기가 걸러 냄) */
             (void)lte_cmd(l, "AT+QSSLCLOSE=0", NULL, NULL, 0, LTE_CMD_MS);
             go(l, LTE_S_TLS_CFG, now);
         }
