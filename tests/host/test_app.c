@@ -656,8 +656,8 @@ int main(int argc, char **argv)
         fake_lte_io(&FL, &lio);
         lte_init(&LT, &lio);
         const uint8_t cmd[1] = {APP_CFG_LTE_TEST};
-        B.batt = 3600;
-        ok("셀 3.60 V 면 안 함 (3.65 V 부터)", app_downlink(&A, APP_CFG_PORT, cmd, 1) && !lte_busy(&LT) && !A.lte_want &&
+        B.batt = 3290;
+        ok("셀 3.29 V 면 안 함 (3.30 V 부터)", app_downlink(&A, APP_CFG_PORT, cmd, 1) && !lte_busy(&LT) && !A.lte_want &&
                                                  A.lte_refused == 1u);
         F.nlog = 0;
         run_ack(30);
@@ -1548,17 +1548,32 @@ int main(int argc, char **argv)
         B.batt = 3240;
         run_ack(3 * 60);
         ok("쉬러 감 → LTE 닫고 끔", A.batt_off && !lte_busy(&LT) && !FL.on);
-        B.batt = 3600;
-        run_ack(11 * 60);
         const uint32_t st7 = A.lte_link_starts;
-        run_ack(6 * 60);
-        ok("다시 시작했지만 셀 3.60 V 라 LTE 는 안 켬", !A.batt_off && A.lte_link_starts == st7 && !FL.on);
-        B.batt = 3800;
-        run_ack(6 * 60);
-        ok("셀이 3.65 V 를 넘으면 다시 켬", A.lte_link_starts == st7 + 1u && lte_link_up(&LT));
+        B.batt = 3600;
+        run_ack(17 * 60);
+        ok("쉬기에서 나오면(3.45 V 위) 셀 3.60 V 에서 LTE 도 다시 켬 (3.30 V 부터)", !A.batt_off && A.lte_link_starts >= st7 + 1u && lte_link_up(&LT));
         app_set_live(&A, 0u);
         run_ack(90);
         ok("빠른 보고를 끄면 LTE 도 끔", !lte_busy(&LT) && !FL.on);
+
+        printf("1분 보고를 LTE 로도 (12/1, LTE_MINUTE): 빠른 보고 없이 보고 연결을 열어 둠\n");
+        app_set_lte_keep(&A, true);
+        run_ack(90);
+        ok("빠른 보고 꺼진 채 LTE 보고 연결 열림", A.live_s == 0u && lte_link_up(&LT) && FL.on);
+        const uint32_t m0 = A.minute_lte_sent, q0 = (uint32_t)FL.lines_p1, r0 = A.reports, lv0 = A.live_sent;
+        run_ack(3 * 60);
+        printf("       (1분 보고 %lu · LTE 로 %lu · 서버 줄 %d)\n", (unsigned long)(A.reports - r0), (unsigned long)(A.minute_lte_sent - m0), FL.lines_p1 - (int)q0);
+        ok("1분 보고가 LoRa 와 LTE 로 같이 나감 · 빠른 보고는 없음", A.reports - r0 >= 2u && A.minute_lte_sent - m0 >= 2u &&
+           (uint32_t)FL.lines_p1 - q0 >= 2u && A.live_sent == lv0);
+        B.batt = 3240;
+        run_ack(3 * 60);
+        ok("쉬러 가면 LTE 닫고 끔", A.batt_off && !lte_busy(&LT) && !FL.on);
+        B.batt = 3600;
+        run_ack(17 * 60);
+        ok("쉬기에서 나오면 다시 엶", !A.batt_off && lte_link_up(&LT));
+        app_set_lte_keep(&A, false);
+        run_ack(90);
+        ok("끄면 LTE 닫고 끔", !lte_busy(&LT) && !FL.on);
     }
 
     printf("전원이 완전히 나갔다 켜져 RTC 가 2000년 → 망 시각으로 처음 맞출 때 빠른 보고 순번을 다시 잡음 (12/1 재검수 고칠 것 3)\n");

@@ -53,7 +53,7 @@ def _slim(rows, keys, since_ms, cap):
 def get_meter(since_ms: int = 0) -> dict:
     """계량기 LoRa 보고. since_ms 보다 뒤에 받은 것만 (0 이면 최근 것 전부 — 1분 보고 4시간 · 5초 보고 30분).
     devices{devEui: {name, last(마지막 1분 보고), recent[1분 보고], live[5초 빠른 보고], lte(마지막 LTE 시험), lte_hist[],
-    counts(횟수 보고), cal(교정값 보고), joined_ms, rx_total}} — 각 줄의 rx_ms 는 맥이 받은 시각(ms).
+    counts(횟수 보고), cal(교정값 보고), joined_ms, rx_total, track(장시간 시험 추적)}} — 각 줄의 rx_ms 는 맥이 받은 시각(ms).
     receiver = {ok, age_s}: 수신기 파일이 마지막으로 바뀐 뒤 흐른 초."""
     data, mtime = _load()
     now = time.time()
@@ -73,6 +73,7 @@ def get_meter(since_ms: int = 0) -> dict:
             "cal": v.get("cal"),
             "joined_ms": v.get("joined_ms"),
             "rx_total": v.get("rx_total"),
+            "track": v.get("track"),
         }
     return {
         "now_ms": int(now * 1000),

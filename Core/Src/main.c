@@ -377,7 +377,7 @@ int main(void)
     printf("LoRa: %d\n", (int)app_lora_start(&s_app));
 
     /* LTE (1차: 켜고 · 망 확인 · 끄기만). 평소엔 꺼 둠 — LoRa 명령 02 로 한 번 시험.
-     * 벤치에서 서버 없이 볼 때는 -DLTE_TEST_AT_BOOT=ON 으로 빌드하면 켤 때 한 번 함 (셀 3.65 V 이상일 때) */
+     * 벤치에서 서버 없이 볼 때는 -DLTE_TEST_AT_BOOT=ON 으로 빌드하면 켤 때 한 번 함 (셀 3.30 V 이상일 때) */
     lte_board_init(&g_lte_uart);
     lte_init(&s_lte, &g_lte_uart.io);
     app_set_lte(&s_app, &s_lte);
@@ -385,6 +385,10 @@ int main(void)
     /* 벤치: -DLTE_POST_HOST=… -DLTE_POST_PATH=/lte/<토큰> 으로 빌드하면 빠른 보고를 LTE 로도 보냄 (LoRa 와 맞대 보기).
      * LTE 모듈을 켜 둔 채라 배터리를 많이 씀 — 끝나면 두 값을 비워 다시 빌드. 길은 -DLIVE_PATHS=1(LoRa) · 2(LTE) · 3(둘 다, 기본) */
     (void)app_set_lte_link(&s_app, LTE_POST_HOST, LTE_POST_PATH);
+#if defined(LTE_MINUTE)
+    /* -DLTE_MINUTE=ON: 빠른 보고 없이도 LTE 보고 연결을 열어 두고 1분 보고를 LoRa · LTE 두 길로 (12/1 장시간 시험) */
+    app_set_lte_keep(&s_app, true);
+#endif
 #if defined(LIVE_PATHS)
     app_set_live_paths(&s_app, (uint8_t)(LIVE_PATHS));
 #endif

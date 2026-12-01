@@ -421,7 +421,7 @@ bool app_lte_test(app_t *a)
     const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
     if (mv < APP_LTE_MIN_MV) {
         a->lte_refused++;
-        say(a, "LTE: 셀이 3.65 V 아래 — 시험 안 함");
+        say(a, "LTE: 셀이 3.30 V 아래 — 시험 안 함");
         memset(&a->lte_last, 0, sizeof(a->lte_last));
         a->lte_last.code = LTE_R_LOW_BATT;  /* 서버가 '셀 낮아 안 함'을 알게 결과로 올림 */
         a->lte_last.csq = 99;
@@ -445,20 +445,21 @@ static void lte_work(app_t *a, bool report)
         a->lte_want = false;
         (void)lte_start(a->lte, now);
     }
-    const bool link_want = a->lte_link_set && a->live_s != 0u && (a->live_paths & APP_PATH_LTE) != 0u && !a->batt_off;
+    const bool link_want = a->lte_link_set && !a->batt_off &&
+                           ((a->live_s != 0u && (a->live_paths & APP_PATH_LTE) != 0u) || a->lte_keep);
     if (link_want && !lte_busy(a->lte) && !a->lte->done && (int32_t)(now - a->lte_link_next_s) >= 0) {
         a->lte_link_next_s = now + APP_LTE_LINK_RETRY_S;    /* 못 열고 꺼지면 이때 다시 */
         const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
         if (mv < APP_LTE_MIN_MV) {
             a->lte_refused++;
-            say(a, "LTE: 셀이 3.65 V 아래 — 보고 연결 안 켬");
+            say(a, "LTE: 셀이 3.30 V 아래 — 보고 연결 안 켬");
         } else if (lte_link_start(a->lte, now)) {
             a->lte_link_starts++;
             say(a, "LTE: 보고 연결 켜기 시작");
         }
     }
     if (!link_want && a->lte->link_on && lte_busy(a->lte)) {
-        lte_stop(a->lte);                       /* 길에서 LTE 를 뺐거나 빠른 보고를 끔 → 닫고 끔 */
+        lte_stop(a->lte);                       /* 길에서 LTE 를 뺐거나 빠른 보고를 끔(1분 보고용으로 켜 둔 게 아니면) · 쉬러 감 → 닫고 끔 */
     }
     if (!lte_busy(a->lte) && !a->lte->done && (int32_t)(now - a->next_lte_guard) >= 0) {
         /* 켤 때 한 번 + 10분마다: 시키지 않았는데 켜져 있으면 끔
@@ -517,6 +518,14 @@ bool app_set_lte_link(app_t *a, const char *host, const char *path)
     a->lte_link_next_s = a->up_s;
     say(a, "LTE: 빠른 보고를 LTE 로도 보냄 (벤치 빌드)");
     return true;
+}
+
+void app_set_lte_keep(app_t *a, bool on)
+{
+    a->lte_keep = on;
+    if (on) {
+        a->lte_link_next_s = a->up_s;           /* 바로 켬 */
+    }
 }
 
 void app_set_live_paths(app_t *a, uint8_t paths)

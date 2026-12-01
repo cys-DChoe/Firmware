@@ -53,10 +53,11 @@
 /* 교정값 보고 (포트 4, 34 B): 형식 1 · 넣은 칸 표시(비트 k = 칸 k+1) · 지금 쓰는 값 8개 float32 큰 쪽 먼저(칸 01–08 순서) */
 #define APP_CAL_PORT         4u
 #define APP_CAL_LEN          34u
-/* LTE 1차 (설계서 5번): 켜고 · 망 등록 확인 · 끄기만. 셀 3.6 V 미만이면 안 함(펌웨어 주의 1절, 0.05 V 여유 → 3.65 V).
+/* LTE 1차 (설계서 5번): 켜고 · 망 등록 확인 · 끄기만. 셀이 EG915U 최저 전압(3.3 V) 아래면 안 함.
+ * (11/30 까지 3.65 V — 12/1 유섭님: 오래 켜 두고 칩이 언제 꺼지는지 보려고 3.30 V 로 내림. 쉬기 3.25 V 는 그대로)
  * 결과는 LoRa 포트 2 로 7 바이트 (lte_result_encode) — 1분 보고 링에는 안 넣음 */
 #define APP_LTE_PORT         2u
-#define APP_LTE_MIN_MV       3650u
+#define APP_LTE_MIN_MV       3300u
 /* 횟수 보고 (포트 3, report.h 표): 조리 · 고갈 · 누설 횟수가 바뀌면 보내되 10분에 한 번까지, 안 바뀌어도 하루에 한 번.
  * 방출 분은 방출 중 매분 늘어서 그것만으로는 안 보냄. 켠 뒤 가입하면 한 번 (새 계량기는 첫 1분 보고 뒤).
  * 1분 보고 · LTE 결과보다 뒤, 밀린 기록 다시 보내기보다 앞 */
@@ -74,7 +75,7 @@
  * 1분 보고는 본문 한 줄 "<DevEUI>,1,<보고 16진>" — LoRa 첫 송신과 같은 바이트. 링 · 다시 보내기는 LoRa 기준 그대로.
  * LoRa 와 LTE 두 길을 맞대 보려고 같은 보고(같은 바이트)를 두 길로 보냄. LTE 쪽은 모듈을 켜 둔 채 TLS 소켓으로
  * HTTP POST, 본문 한 줄 "<DevEUI 16진>,5,<보고 16진>" (lte.h 보고 보내기). 서버가 같은 바이트를 한 줄로 합쳐 도착 시각을 견줌.
- * 연결을 못 열면 APP_LTE_LINK_RETRY_S 뒤에 다시 켬. 셀이 낮으면(3.65 V 아래) 안 켬. 켜 두는 동안 LTE 시험(명령 02)은 안 받음.
+ * 연결을 못 열면 APP_LTE_LINK_RETRY_S 뒤에 다시 켬. 셀이 낮으면(APP_LTE_MIN_MV 아래) 안 켬. 켜 두는 동안 LTE 시험(명령 02)은 안 받음.
  *   06 pp ss ss : 보내는 길 · 간격을 바꿈 (다시 켜면 빌드 값으로 — 저장 안 함)
  *     pp 길: 01 = LoRa 만 · 02 = LTE 만 · 03 = 둘 다 · 00 = 빠른 보고 끔(LTE 연결도 닫음)
  *     ss ss 간격 s (큰 쪽 먼저, 5 – 3600, 0 = 지금 값 그대로) — 예: 06 03 00 3C = 둘 다 1분, 06 03 02 58 = 둘 다 10분 */
@@ -203,6 +204,7 @@ typedef struct {
     uint32_t live_sent;         /* 보낸 빠른 보고 수 (시험용) */
     uint8_t live_paths;         /* 빠른 보고를 보내는 길 (APP_PATH_*) */
     bool lte_link_set;          /* LTE 로 보낼 곳이 정해져 있음 (app_set_lte_link) */
+    bool lte_keep;              /* 빠른 보고가 꺼져 있어도 LTE 보고 연결을 열어 두고 1분 보고를 LTE 로도 보냄 (app_set_lte_keep) */
     uint32_t lte_link_next_s;   /* 이때부터 연결을 (다시) 켬 — up_s 기준 */
     uint32_t lte_link_starts;   /* 연결을 켠 횟수 */
     uint32_t live_lte_sent;     /* LTE 쪽에 넘긴 빠른 보고 수 */
@@ -249,6 +251,9 @@ void app_set_live(app_t *a, uint32_t secs);
 bool app_set_lte_link(app_t *a, const char *host, const char *path);
 /* 빠른 보고를 보내는 길 (APP_PATH_* 를 더한 값). LTE 를 빼면 열려 있는 연결을 닫음 */
 void app_set_live_paths(app_t *a, uint8_t paths);
+/* 1분 보고를 LTE 로도 (12/1, 빌드 옵션 LTE_MINUTE): 빠른 보고 없이도 보고 연결을 늘 열어 둠. app_set_lte_link 가 먼저 있어야 뜻이 있음.
+ * 셀이 낮아 쉬러 가면 닫고, 쉬기에서 나오면 다시 엶 */
+void app_set_lte_keep(app_t *a, bool on);
 /* 빠른 보고 묶기 (시험 · 서버 풀기 대조용) — 돌려준 길이 = APP_LIVE_LEN */
 size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, double pg_pa, double flow_nm3h, double total_nm3,
                        double t_c, uint8_t state, uint8_t n, double total_m3);
@@ -268,7 +273,7 @@ bool app_downlink(app_t *a, uint8_t port, const uint8_t *data, uint8_t len);
 double app_vent_p_pa(const app_t *a);
 /* 지금 쓰는 정압 센서 만점 Pa (설정 0 이면 기본값) */
 uint16_t app_pg_fs_pa(const app_t *a);
-/* LTE 모듈 연결 · 시험 받기 (셀 3.65 V 이상일 때만, 하는 중이면 false). 실제 시작은 다음 app_step 에서 */
+/* LTE 모듈 연결 · 시험 받기 (셀 APP_LTE_MIN_MV 이상일 때만, 하는 중이면 false). 실제 시작은 다음 app_step 에서 */
 void app_set_lte(app_t *a, lte_t *lte);
 /* 교정값 자리 연결 · 읽어서 계산에 적용 (app_init 뒤에) */
 void app_set_cal(app_t *a, nvlog_t *nv_cal);

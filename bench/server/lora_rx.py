@@ -47,6 +47,13 @@ MERGE_LIVE_MS = 15 * 60 * 1000   # 두 길 합치기 창: 5초 보고 — 순번
                                  # LTE 쪽은 다시 여느라 줄을 몇 분 쥐고 있다 보낼 수 있어 창을 넓게 (12/1 검수 고칠 것 2)
 MERGE_LOOK = 200                 # 합칠 짝을 찾을 때 볼 최근 줄 수 (5초 보고 15분 = 180줄)
 MERGE_MIN_MS = 15 * 60 * 1000    # 1분 보고 (순번 · 시각이 들어 있어 다시 켜도 같은 바이트가 안 나옴)
+# 장시간 시험 추적 (12/1): 기기마다 track = 시험 시작 · 길별(MCU = 아무 보고 · LoRa · LTE) 처음/마지막 받은 시각과 그때 셀 전압,
+# 10분마다 셀 전압, 사건 목록. 끊긴 길이 다시 들어오면 사건으로 남김. 기록 폴더에 track_reset 파일을 두면 다음 보고 때 새로 시작.
+TRACK_GAP_MS = 3 * 60 * 1000     # 한 길에서 이보다 오래 안 오다 오면 '끊겼다 다시 들어옴'
+TRACK_BATT_MS = 10 * 60 * 1000   # 셀 전압 기록 간격
+TRACK_BATT_MAX = 30 * 24 * 6     # 30일치
+TRACK_EVENTS_MAX = 300
+TRACK_RESET = os.path.join(LOG_DIR, "track_reset")
 # LTE 길 (11/30): 계량기가 LTE 로 직접 보내는 보고. 바깥(터널)에서 오는 요청은 /lte/<토큰> 만 받음.
 # 토큰은 처음 켤 때 이 파일 옆 lte_token.txt 에 만들어 둠 (git 에 안 올림 · 펌웨어 빌드 때 이 값을 넣음)
 TOKEN_FILE = os.path.join(_HERE, "lte_token.txt")
@@ -161,6 +168,58 @@ def _other_path(rows, row, via, now_ms, win_ms, look=MERGE_LOOK):
     return None
 
 
+def _track_event(tr, ms, kind, text):
+    ev = tr.setdefault("events", [])
+    ev.append({"ms": ms, "kind": kind, "text": text})
+    del ev[:-TRACK_EVENTS_MAX]
+
+
+def _track(dev, via, now_ms, port, dec=None):
+    """장시간 시험 기록. via = lora · lte, dec = 풀어 낸 보고(있으면 셀 전압 · 표시를 씀)."""
+    if os.path.exists(TRACK_RESET):
+        for d in _devices.values():
+            d.pop("track", None)
+        try:
+            os.remove(TRACK_RESET)
+        except OSError:
+            pass
+    tr = dev.get("track")
+    if not isinstance(tr, dict):
+        tr = dev["track"] = {"start_ms": now_ms, "paths": {}, "batt": [], "events": []}
+        _track_event(tr, now_ms, "start", "시험 기록 시작")
+    mv = (dec or {}).get("batt_mv")
+    paths = tr.setdefault("paths", {})
+    for key in ("mcu", via):
+        p = paths.get(key)
+        if not isinstance(p, dict):
+            p = paths[key] = {"first_ms": now_ms, "last_ms": None, "n": 0, "mv": None, "first_mv": mv}
+            if key != "mcu":
+                _track_event(tr, now_ms, key + "_first", ("LoRa" if key == "lora" else "LTE") + " 첫 보고")
+        elif p.get("last_ms") and now_ms - p["last_ms"] > TRACK_GAP_MS:
+            name = {"mcu": "보고 전체", "lora": "LoRa", "lte": "LTE"}[key]
+            _track_event(tr, now_ms, key + "_back", f"{name} 다시 들어옴 — {round((now_ms - p['last_ms']) / 60000)}분 끊겼었음")
+        p["last_ms"] = now_ms
+        p["n"] = int(p.get("n") or 0) + 1
+        if mv is not None:
+            p["mv"] = mv
+            p["mv_ms"] = now_ms
+    if port == 1 and dec:
+        names = set(dec.get("flag_names") or [])
+        old = set(tr.get("flags") or [])
+        for f, text in (("BOOT", "MCU 다시 켜짐 (BOOT)"), ("BATT_WARN", "셀 낮음 표시 (BATT_WARN)"), ("BATT_QUALITY", "셀 매우 낮음 표시 (BATT_QUALITY)")):
+            if f in names and (f == "BOOT" or f not in old):
+                ev = tr.get("events") or []
+                if f == "BOOT" and any(e.get("kind") == "boot" and now_ms - e.get("ms", 0) < 120000 for e in ev[-5:]):
+                    continue   # 같은 보고가 다른 길로 한 번 더 옴
+                _track_event(tr, now_ms, f.lower(), text)
+        tr["flags"] = sorted(names)
+        if mv is not None:
+            b = tr.setdefault("batt", [])
+            if not b or now_ms - b[-1][0] >= TRACK_BATT_MS:
+                b.append([now_ms, mv])
+                del b[:-TRACK_BATT_MAX]
+
+
 def handle_lte(text, now_ms=None):
     """LTE 로 온 본문: 한 줄에 '<DevEUI 16진>,<포트>,<보고 16진>' (여러 줄 가능 — 나중에 묶어 보낼 때). 받은 줄 수를 돌려줌."""
     n = 0
@@ -194,6 +253,8 @@ def handle_event(event, body, now_ms=None, via="lora"):
         dev["name"] = name
         if event == "join":
             dev["joined_ms"] = now_ms
+            if isinstance(dev.get("track"), dict):
+                _track_event(dev["track"], now_ms, "join", "LoRa 가입")
             _save(now_ms)
             return f"{name} 가입"
         if event != "up":
@@ -207,6 +268,10 @@ def handle_event(event, body, now_ms=None, via="lora"):
         best = max(rx, key=lambda r: r.get("rssi", -999)) if rx else {}
         row = {"rx_ms": now_ms, "fcnt": _pick(body, "fCnt", "f_cnt"), "port": port, "dr": _pick(body, "dr"),
                "rssi": best.get("rssi"), "snr": best.get("snr"), "hex": raw.hex(), "via": via, via + "_ms": now_ms}
+        try:
+            _track(dev, via, now_ms, port, report_decode.decode(raw) if port == 1 else None)
+        except Exception as e:  # 추적이 받기를 막지 않게
+            print("추적 기록 실패:", e, flush=True)
         if port in (1, 5):
             # 두 길로 보내는 시험: 같은 보고가 다른 길로 먼저 와 있으면 새 줄을 안 만들고 도착 시각만 보탬
             hit = _other_path(dev["recent"] if port == 1 else dev.setdefault("live", []), row, via, now_ms,
@@ -239,6 +304,10 @@ def handle_event(event, body, now_ms=None, via="lora"):
         elif port == 2:
             row.update(report_decode.decode_lte(raw))
             dev["lte"] = row
+            if isinstance(dev.get("track"), dict):
+                _track_event(dev["track"], now_ms, "lte_result", "LTE 결과: " + str(row.get("code_name")) +
+                             (" · " + str(row.get("data_name")) if row.get("data_name") else "") +
+                             (f" · {row['dbm']} dBm" if row.get("dbm") is not None else ""))
             hist = dev.setdefault("lte_hist", [])
             hist.append(row)
             del hist[:-20]

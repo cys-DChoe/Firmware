@@ -236,6 +236,17 @@
     .cad-tbl td.st { max-width: none; }
   }
   .pa-tbl td.miss { color: var(--bad); }
+  /* 장시간 시험 · 칩 꺼짐 추적 (12/1) */
+  .endu .lora-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .endu-tbl td.alive { color: var(--ok); font-weight: 600; }
+  .endu-tbl td.dead { color: var(--bad); font-weight: 600; }
+  .endu-tbl td.wait { color: var(--muted); }
+  .endu-chart { background: var(--panel-2); border-radius: 12px; padding: 10px 12px; }
+  .endu-chart svg { display: block; width: 100%; height: auto; }
+  .endu-read { margin: 0; font-size: 13px; line-height: 1.55; }
+  .endu-read b { color: var(--warn); }
+  .endu-ev { max-height: 260px; }
+  .endu-tbl th, .endu-tbl td, .endu-ev th, .endu-ev td { text-align: left; }
   .lte .lora-tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   footer { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; align-items: center; }
   footer p { margin: 0; max-width: 820px; }
@@ -285,7 +296,7 @@
   <div class="pane bb" id="pane-bb" role="tabpanel" hidden></div>
 
   <section class="hist cadence" id="cadence" aria-label="주기 정리">
-    <div class="lora-h"><h2>주기 정리</h2><span class="pill">PCB3_2 보통 빌드 · 12/1 기준</span></div>
+    <div class="lora-h"><h2>주기 정리</h2><span class="pill">PCB3_2 · 12/1 기준</span></div>
     <p class="hist-note">계량기가 무엇을 얼마마다 읽고 · 기록하고 · 보내는지. 주기가 같은 일은 한 줄로 묶음. 값은 펌웨어 상수에서 옮김.</p>
     <div class="cad-legend"><span class="k r">읽기</span><span class="k w">기록</span><span class="k s">보내기</span><span class="k m">관리</span></div>
     <div class="table-wrap cad-tbl">
@@ -299,7 +310,7 @@
           <tr><th scope="row"><span class="cad-v">1 min</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>배터리 전압 · DS18B20 온도(PCB3_3)</li><li><span class="k w">기록</span>1분 보고 → 외부 플래시 링(W25Q128 12 MB) · 누적 → 내장 EDATA · 보드 로그 '1분 #' 줄 (로그 선을 꽂았을 때만 보임)</li><li><span class="k s">보내기</span>1분 보고 — LoRa 포트 1 (벤치 빌드에서 LTE 보고 연결이 열려 있으면 LTE 로도)</li></ul></td><td class="st">같은 분에 같이 함 (DS18B20 은 켠 때부터 60 s 마다라 분 경계와 따로 돎). LoRa 는 확인 없이 보냄 — 게이트웨이가 꺼져 있어도 보낸 걸로 침. 다시 켜도 누적 · 번호 이어짐. 온도는 변환 750 ms, 다음 깰 때 읽음</td></tr>
           <tr><th scope="row"><span class="cad-v">10 min</span></th><td><ul class="cad-items"><li><span class="k s">보내기</span>횟수 보고 포트 3 (바뀌었을 때, 이보다 자주는 안 함)</li><li><span class="k m">관리</span>LoRa 가입 다시 하기 (모듈이 바쁘면 1분)</li><li><span class="k m">관리</span>LTE 가 꺼져 있는지 지키기</li><li><span class="k r">읽기</span>배터리 전압 (셀이 낮아 쉬는 동안)</li></ul></td><td class="st">LTE 지킴이는 켤 때도 한 번 — 시키지 않았는데 켜져 있으면 끔</td></tr>
           <tr><th scope="row"><span class="cad-v">하루</span></th><td><ul class="cad-items"><li><span class="k m">관리</span>시각 맞추기 (LoRa 망 시각)</li><li><span class="k s">보내기</span>횟수 보고 (안 바뀌어도)</li></ul></td><td class="st">시각은 2초 넘게 어긋나면 고침</td></tr>
-          <tr><th scope="row"><span class="cad-v">그때그때</span></th><td><ul class="cad-items"><li><span class="k m">관리</span>켤 때 영점 — 처음 16번 평균</li><li><span class="k s">보내기</span>켠 뒤 첫 가입 — 시각 맞추기 · 횟수 보고</li><li><span class="k w">기록</span>설정 · 영점 → 내장 EDATA (바뀔 때만)</li><li><span class="k s">보내기</span>교정값 포트 4 — 설정 05 받을 때 (05 FF = 지금 값만)</li><li><span class="k s">보내기</span>LTE 결과 포트 2 — 시험 02 · 보고 연결 열림 · 닫힘</li><li><span class="k m">관리</span>LTE 보고 연결 다시 열기 (벤치 빌드)</li></ul></td><td class="st">영점은 저장된 게 없을 때만 · ±50 Pa 넘으면 안 잡음. 보통 빌드의 LTE 는 시험 02 때만 켜짐 (셀 3.65 V 아래면 안 켬). 보고 연결은 못 열면 5분 뒤, 끊기면 바로, 대답이 30 s 없으면 다시 엶</td></tr>
+          <tr><th scope="row"><span class="cad-v">그때그때</span></th><td><ul class="cad-items"><li><span class="k m">관리</span>켤 때 영점 — 처음 16번 평균</li><li><span class="k s">보내기</span>켠 뒤 첫 가입 — 시각 맞추기 · 횟수 보고</li><li><span class="k w">기록</span>설정 · 영점 → 내장 EDATA (바뀔 때만)</li><li><span class="k s">보내기</span>교정값 포트 4 — 설정 05 받을 때 (05 FF = 지금 값만)</li><li><span class="k s">보내기</span>LTE 결과 포트 2 — 시험 02 · 보고 연결 열림 · 닫힘</li><li><span class="k m">관리</span>LTE 보고 연결 다시 열기 (벤치 빌드)</li></ul></td><td class="st">영점은 저장된 게 없을 때만 · ±50 Pa 넘으면 안 잡음. 보통 빌드의 LTE 는 시험 02 때만 켜짐 (셀 3.30 V 아래면 안 켬). 장시간 시험 빌드(LTE_MINUTE)는 LTE 를 켜 두고 1분 보고를 두 길로 보냄. 보고 연결은 못 열면 5분 뒤, 끊기면 바로, 대답이 30 s 없으면 다시 엶</td></tr>
           <tr class="grp"><td colspan="3">맥 · 이 페이지</td></tr>
           <tr><th scope="row"><span class="cad-v">100 ms</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>브레드보드 탭 (NUCLEO) 보드 측정 — 페이지는 1 s 마다 받음</li></ul></td><td class="st">MQTT → 수집기 → nucleo-h563zi-breadboard 서버</td></tr>
           <tr><th scope="row"><span class="cad-v">2 s</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>페이지가 맥 서버 gasmeter-lora 를 읽음</li></ul></td><td class="st">5 s 마다 '몇 초 전' · 멈춤 표시를 다시 셈. 5초 보고가 2분 안에 왔으면 위 그래프는 5초 점</td></tr>
@@ -395,6 +406,31 @@
       </div>
     </main>
   </div>
+
+  <section class="hist lora endu" id="endu" aria-label="장시간 시험">
+    <div class="lora-h"><h2>장시간 시험 · 칩 꺼짐 추적</h2><span class="pill" id="en-conn" data-state="offline">기록 없음</span></div>
+    <p class="hist-note" id="en-note">LoRa · LTE 로 1분 보고를 같이 보내며 셀이 닳을 때 MCU · LoRa · LTE 가 언제 끊기는지 기록함. 한 길이 3분 넘게 안 오면 '끊김'. MCU = 어느 길로든 보고가 오면 살아 있음.</p>
+    <div class="lora-tiles">
+      <div class="tile"><p class="eyebrow">시험 시작</p><div class="tv num" id="en-start">—</div><p class="ts num" id="en-elapsed">—</p></div>
+      <div class="tile"><p class="eyebrow">셀 지금</p><div class="tv num"><span id="en-mv">—</span><small>V</small></div><p class="ts num" id="en-mv-sub">—</p></div>
+      <div class="tile"><p class="eyebrow">닳는 속도</p><div class="tv num"><span id="en-rate">—</span><small>mV/h</small></div><p class="ts num" id="en-rate-sub">—</p></div>
+      <div class="tile"><p class="eyebrow">문턱 (펌웨어)</p><div class="tv num">3.30<small>V</small></div><p class="ts num">LTE 켜기 3.30 V · 쉬기 3.25 V(두 번) · 다시 켜기 3.45 V</p></div>
+    </div>
+    <div class="table-wrap endu-tbl">
+      <table>
+        <thead><tr><th>칩</th><th>지금</th><th>처음 받음</th><th>마지막 받음</th><th>살아 있던 시간</th><th>받은 보고</th><th>마지막 셀 V</th></tr></thead>
+        <tbody id="en-rows"><tr><td class="empty" colspan="7">아직 기록 없음</td></tr></tbody>
+      </table>
+    </div>
+    <p class="endu-read" id="en-read"></p>
+    <div class="endu-chart" id="en-chart" hidden></div>
+    <div class="table-wrap endu-ev">
+      <table>
+        <thead><tr><th>시각</th><th>시작부터</th><th>사건</th></tr></thead>
+        <tbody id="en-ev"><tr><td class="empty" colspan="3">아직 사건 없음</td></tr></tbody>
+      </table>
+    </div>
+  </section>
 
   <section class="hist lora" id="lora" aria-label="계량기">
     <div class="lora-h"><h2>계량기 (LoRa · LTE) · <span id="lo-name">보고 기다리는 중</span></h2><span class="pill" id="lo-conn" data-state="offline">보고 없음</span></div>
@@ -568,6 +604,7 @@ function meterApp(P, cfg) {
     if (d.lte && typeof d.lte.rx_ms === "number") v.lte = d.lte;
     if (Array.isArray(d.lte_hist)) v.lte_hist = d.lte_hist.filter((r) => r && typeof r.rx_ms === "number");
     if (d.cal && typeof d.cal === "object") v.cal = d.cal;
+    if (d.track && typeof d.track === "object") v.track = d.track;
     return true;
   }
   const newestT = () => { const v = state.dev; if (!v) return 0; return Math.max(v.min.length ? v.min[v.min.length - 1].rx_ms : 0, v.live.length ? v.live[v.live.length - 1].rx_ms : 0, v.lte ? v.lte.rx_ms : 0); };
@@ -1106,6 +1143,116 @@ function meterApp(P, cfg) {
     else { conn.dataset.state = "live"; conn.textContent = "두 길로 받는 중"; }
   }
 
+  /* ── 장시간 시험 · 칩 꺼짐 추적 (12/1) ──
+     수신기가 남기는 track(시작 · 길별 처음/마지막 · 10분마다 셀 · 사건)을 그림. track 이 없으면(맥 페이지 서버가 옛 판)
+     페이지가 가진 최근 1분 보고(4시간)로 대신 셈. */
+  const EN_GAP_MS = 3 * 60 * 1000;
+  const fmtDT = (ms) => { const d = new Date(ms); return (d.getMonth() + 1) + "/" + d.getDate() + " " + fmtClock(ms); };
+  function enTrack() {
+    const v = state.dev;
+    if (!v) return null;
+    if (v.track && v.track.paths) return { tr: v.track, full: true };
+    const rows = v.min;
+    if (!rows.length) return null;
+    const mk = (list) => list.length ? { first_ms: list[0].t, last_ms: list[list.length - 1].t, n: list.length, mv: list[list.length - 1].mv, first_mv: list[0].mv } : null;
+    const all = rows.map((r) => ({ t: r.rx_ms, mv: r.batt_mv }));
+    const lo = rows.filter((r) => r.lora_ms || (!r.via && !r.lte_ms)).map((r) => ({ t: r.lora_ms || r.rx_ms, mv: r.batt_mv }));
+    const lt = rows.filter((r) => r.lte_ms).map((r) => ({ t: r.lte_ms, mv: r.batt_mv }));
+    const paths = { mcu: mk(all) };
+    if (lo.length) paths.lora = mk(lo);
+    if (lt.length) paths.lte = mk(lt);
+    const batt = rows.filter((r) => typeof r.batt_mv === "number").map((r) => [r.rx_ms, r.batt_mv]);
+    return { tr: { start_ms: rows[0].rx_ms, paths, batt, events: [] }, full: false };
+  }
+  function enChart(batt, start) {
+    const box = $("en-chart");
+    if (!batt || batt.length < 2) { box.hidden = true; return; }
+    box.hidden = false;
+    const W = 720, H = 180, l = 44, r = 12, tp = 12, bt = 26;
+    const t0 = batt[0][0], t1 = Math.max(batt[batt.length - 1][0], t0 + 60000);
+    let lo = Math.min(...batt.map((b) => b[1])), hi = Math.max(...batt.map((b) => b[1]));
+    lo = Math.min(lo, 3250); hi = Math.max(hi, lo + 100);
+    lo = Math.floor(lo / 50) * 50; hi = Math.ceil(hi / 50) * 50;
+    const X = (t) => l + (t - t0) / (t1 - t0) * (W - l - r), Y = (mv) => tp + (hi - mv) / (hi - lo) * (H - tp - bt);
+    const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H); svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "셀 전압 변화");
+    const el = (tag, at, txt) => { const e = document.createElementNS(ns, tag); for (const k in at) e.setAttribute(k, at[k]); if (txt != null) e.textContent = txt; svg.append(e); return e; };
+    for (let mv = lo; mv <= hi; mv += 50) {
+      el("line", { x1: l, x2: W - r, y1: Y(mv), y2: Y(mv), stroke: "var(--line)", "stroke-width": 1 });
+      el("text", { x: l - 6, y: Y(mv) + 4, "text-anchor": "end", "font-size": 11, fill: "var(--muted)" }, (mv / 1000).toFixed(2));
+    }
+    for (const [mv, name, left] of [[3300, "LTE 켜기 3.30 V", true], [3250, "쉬기 3.25 V", false]]) {
+      if (mv < lo || mv > hi) continue;
+      el("line", { x1: l, x2: W - r, y1: Y(mv), y2: Y(mv), stroke: "var(--warn)", "stroke-width": 1, "stroke-dasharray": "4 4" });
+      el("text", { x: left ? l + 6 : W - r - 4, y: Y(mv) - 4, "text-anchor": left ? "start" : "end", "font-size": 11, fill: "var(--warn)" }, name);
+    }
+    const hours = (t1 - t0) / 3600000, stepH = hours > 72 ? 24 : hours > 24 ? 6 : hours > 6 ? 2 : 1;
+    for (let h = 0; h <= hours + 1e-9; h += stepH) {
+      const t = t0 + h * 3600000;
+      el("text", { x: X(t), y: H - 8, "text-anchor": "middle", "font-size": 11, fill: "var(--muted)" }, Math.round((t - start) / 3600000) + "h");
+    }
+    el("polyline", { points: batt.map((b) => X(b[0]).toFixed(1) + "," + Y(b[1]).toFixed(1)).join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 2 });
+    box.textContent = ""; box.append(svg);
+  }
+  function renderEndu() {
+    const x = enTrack(), conn = $("en-conn");
+    if (!x) return;
+    const { tr, full } = x, now = Date.now(), start = tr.start_ms || now, P = tr.paths || {};
+    $("en-start").textContent = fmtDT(start).slice(0, -3);
+    $("en-elapsed").textContent = dur(now - start) + " 지남" + (full ? "" : " (최근 4시간만)");
+    const b = Array.isArray(tr.batt) ? tr.batt : [];
+    const mvNow = P.mcu && typeof P.mcu.mv === "number" ? P.mcu.mv : b.length ? b[b.length - 1][1] : null;
+    $("en-mv").textContent = mvNow == null ? "—" : (mvNow / 1000).toFixed(2);
+    const mv0 = b.length ? b[0][1] : null;
+    $("en-mv-sub").textContent = mv0 == null ? "—" : "시작 " + (mv0 / 1000).toFixed(2) + " V · " + (mvNow != null ? ((mvNow - mv0) >= 0 ? "+" : "") + (mvNow - mv0) + " mV" : "");
+    let rate = null;
+    if (b.length >= 2) {
+      const tail = b.filter((p) => p[0] >= b[b.length - 1][0] - 6 * 3600000);
+      const a = tail[0], z = tail[tail.length - 1];
+      if (z[0] - a[0] >= 1800000) rate = (z[1] - a[1]) / ((z[0] - a[0]) / 3600000);
+    }
+    $("en-rate").textContent = rate == null ? "—" : rate.toFixed(1);
+    $("en-rate-sub").textContent = rate == null ? "30분 넘게 쌓이면 셈" : rate < -0.5 && mvNow != null ? "최근 6시간 · 3.25 V 까지 약 " + dur(Math.max(0, (mvNow - 3250) / -rate) * 3600000) : "최근 6시간";
+    const tb = $("en-rows"); tb.textContent = "";
+    const deadOf = {};
+    for (const [key, label] of [["mcu", "MCU (어느 길이든)"], ["lora", "LoRa (RAK3172)"], ["lte", "LTE (EG915U)"]]) {
+      const p = P[key], row = document.createElement("tr");
+      const dead = p && p.last_ms && now - p.last_ms > EN_GAP_MS;
+      deadOf[key] = !p ? null : dead;
+      const cells = [[label, ""],
+        [!p ? "아직 안 옴" : dead ? "끊김 · " + dur(now - p.last_ms) + "째" : "살아 있음", !p ? "wait" : dead ? "dead" : "alive"],
+        [p ? fmtDT(p.first_ms) : "—", ""], [p && p.last_ms ? fmtDT(p.last_ms) : "—", ""],
+        [p && p.last_ms ? dur(p.last_ms - start) : "—", ""], [p ? String(p.n || 0) : "—", ""],
+        [p && typeof p.mv === "number" ? (p.mv / 1000).toFixed(2) : "—", ""]];
+      for (const [txt, cls] of cells) { const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; row.append(td); }
+      tb.append(row);
+    }
+    /* 읽는 법: 무엇이 먼저 끊겼고 그때 셀이 몇 V 였는지 */
+    const rd = $("en-read"), msg = [];
+    const mvAt = (k) => P[k] && typeof P[k].mv === "number" ? (P[k].mv / 1000).toFixed(2) + " V" : "셀 모름";
+    if (deadOf.mcu) msg.push("<b>모든 길이 끊김</b> — 마지막 셀 " + mvAt("mcu") + ". 3.25 V 아래면 펌웨어가 쉬러 간 것일 수 있음(3.45 V 위로 오르면 다시 보고). 그보다 높은데 끊겼으면 MCU 나 전원 쪽을 볼 것.");
+    else {
+      if (deadOf.lte) msg.push("<b>LTE 만 끊김</b> — 마지막 셀 " + mvAt("lte") + ". 3.30 V 아래면 펌웨어가 LTE 를 안 켬 · EG915U 최저 3.3 V.");
+      if (deadOf.lora) msg.push("<b>LoRa 만 끊김</b> — 마지막 셀 " + mvAt("lora") + ". 게이트웨이 · 가입 상태도 같이 볼 것.");
+      if (!deadOf.lte && !deadOf.lora && P.mcu) msg.push("지금은 받는 길이 모두 살아 있음." + (P.lte ? "" : " LTE 로 온 보고는 아직 없음."));
+    }
+    rd.textContent = "";
+    for (const m of msg) { const sp = document.createElement("span"); const parts = m.split(/<b>|<\/b>/); parts.forEach((t, i) => { const n = i % 2 ? document.createElement("b") : document.createTextNode(t); if (i % 2) n.textContent = t; sp.append(n); }); rd.append(sp, " "); }
+    enChart(b, start);
+    const ev = Array.isArray(tr.events) ? tr.events.slice().reverse().slice(0, 60) : [], et = $("en-ev");
+    if (ev.length) {
+      et.textContent = "";
+      for (const e of ev) {
+        const row = document.createElement("tr");
+        for (const txt of [fmtDT(e.ms), dur(Math.max(0, e.ms - start)), e.text]) { const td = document.createElement("td"); td.textContent = txt; row.append(td); }
+        et.append(row);
+      }
+    } else if (!full) { et.innerHTML = '<tr><td class="empty" colspan="3">사건 기록은 맥 페이지 서버를 다시 켠 뒤부터 보임 (Claude 앱 다시 켜기)</td></tr>'; }
+    if (deadOf.mcu) { conn.dataset.state = "error"; conn.textContent = "모두 끊김"; }
+    else if (deadOf.lte || deadOf.lora) { conn.dataset.state = "stale"; conn.textContent = (deadOf.lte ? "LTE" : "LoRa") + " 끊김"; }
+    else { conn.dataset.state = "live"; conn.textContent = "시험 중 · " + dur(now - start); }
+  }
+
   /* 위 띠: 무엇을 보고 있는지 · 얼마나 새것인지 */
   function renderHead() {
     const v = state.dev, t = newestT();
@@ -1127,6 +1274,7 @@ function meterApp(P, cfg) {
     renderLora();
     renderLte();
     renderPaths();
+    renderEndu();
     renderTimer();
   }
 
@@ -1340,7 +1488,7 @@ function meterApp(P, cfg) {
     const t = newestT(), now = Date.now();
     if (t === state.pubT || now - state.pubAt < 10000) return;
     state.pubT = t; state.pubAt = now;
-    state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist, cal: v.cal } } })
+    state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist, cal: v.cal, track: v.track || null } } })
       .catch((e) => { const c = e && e.code; if (c === "invalid_argument" || c === "revoked" || c === "not_granted") state.pubOff = true; });
   }
   function subscribeShared() {
@@ -1399,7 +1547,7 @@ function meterApp(P, cfg) {
   $("tm-meter").addEventListener("change", () => { const v = Number($("tm-meter").value); tmPress("meter", v > 0 ? v : 0); });
   $("tm-meter").addEventListener("keydown", (e) => { if (e.key === "Enter") $("tm-meter").blur(); });
   setInterval(renderTimer, 500);
-  setInterval(() => { renderHead(); renderRail(); renderLora(); renderLte(); renderPaths(); }, 5000);   /* '몇 초 전' · 멈춤 표시 */
+  setInterval(() => { renderHead(); renderRail(); renderLora(); renderLte(); renderPaths(); renderEndu(); }, 5000);   /* '몇 초 전' · 멈춤 표시 */
   if (window.ResizeObserver) new ResizeObserver(() => redraw()).observe($("chart")); else window.addEventListener("resize", redraw);
   const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
   if (mq && mq.addEventListener) mq.addEventListener("change", redraw);
