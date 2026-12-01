@@ -446,7 +446,7 @@
 
   <section class="hist lora endu" id="endu" aria-label="장시간 시험">
     <div class="lora-h"><h2>장시간 시험 · 칩 꺼짐 추적</h2><span class="pill" id="en-conn" data-state="offline">기록 없음</span></div>
-    <p class="hist-note" id="en-note">LoRa · LTE 로 1분 보고를 같이 보내며 셀이 닳을 때 MCU · LoRa · LTE 가 언제 끊기는지 기록함. 한 길이 3분 넘게 안 오면 '끊김'. MCU = 어느 길로든 보고가 오면 살아 있음.</p>
+    <p class="hist-note" id="en-note">LoRa · LTE 로 1분 보고를 같이 보내며 셀이 닳을 때 MCU · LoRa · LTE 가 언제 끊기는지 기록함. 한 길이 3분 넘게 안 오면 '끊김' (LTE 를 1시간마다 모아 보내는 보통 빌드는 70분). MCU = 어느 길로든 보고가 오면 살아 있음.</p>
     <div class="lora-tiles">
       <div class="tile"><p class="eyebrow">시험 시작</p><div class="tv num" id="en-start">—</div><p class="ts num" id="en-elapsed">—</p></div>
       <div class="tile"><p class="eyebrow">셀 지금</p><div class="tv num"><span id="en-mv">—</span><small>V</small></div><p class="ts num" id="en-mv-sub">—</p></div>
@@ -1256,6 +1256,15 @@ function meterApp(P, cfg) {
      수신기가 남기는 track(시작 · 길별 처음/마지막 · 10분마다 셀 · 사건)을 그림. track 이 없으면(맥 페이지 서버가 옛 판)
      페이지가 가진 최근 1분 보고(4시간)로 대신 셈. */
   const EN_GAP_MS = 3 * 60 * 1000;
+  /* 보통 빌드(12/1): LTE 는 1시간마다 켜서 모아 보내고 끔 → 그 사이엔 안 오는 게 정상. 마지막에 LTE 로 온 1분 보고들이 한꺼번에(10 s 안에 3개 넘게)
+   * 왔으면 묶음 빌드로 보고, 다음 묶음(60분) + 묶음 최대 8분 + 여유 2분 = 70분까지는 '끊김' 이 아니라 '다음 묶음 기다림' 으로 */
+  const EN_BATCH_GAP_MS = 70 * 60 * 1000, EN_HOUR_MS = 60 * 60 * 1000;
+  function enBatch() {
+    const rows = state.dev && Array.isArray(state.dev.min) ? state.dev.min.filter((q) => q.lte_ms) : [];
+    if (rows.length < 3) return false;
+    const last = Math.max(...rows.map((q) => q.lte_ms));
+    return rows.filter((q) => last - q.lte_ms <= 10000).length >= 3;
+  }
   const fmtDT = (ms) => { const d = new Date(ms); return (d.getMonth() + 1) + "/" + d.getDate() + " " + fmtClock(ms); };
   function enTrack() {
     const v = state.dev;
@@ -1325,13 +1334,17 @@ function meterApp(P, cfg) {
     $("en-rate").textContent = rate == null ? "—" : rate.toFixed(1);
     $("en-rate-sub").textContent = rate == null ? "30분 넘게 쌓이면 셈" : rate < -0.5 && mvNow != null ? "최근 6시간 · 3.25 V 까지 약 " + dur(Math.max(0, (mvNow - 3250) / -rate) * 3600000) : "최근 6시간";
     const tb = $("en-rows"); tb.textContent = "";
-    const deadOf = {};
+    const deadOf = {}, batch = enBatch();
     for (const [key, label] of [["mcu", "MCU (어느 길이든)"], ["lora", "LoRa (RAK3172)"], ["lte", "LTE (EG915U)"]]) {
       const p = P[key], row = document.createElement("tr");
-      const dead = p && p.last_ms && now - p.last_ms > EN_GAP_MS;
+      const gap = p && p.last_ms ? now - p.last_ms : 0;
+      /* 묶음 빌드: LTE 와 MCU 는 70분까지 기다림 (LoRa 는 매분 보내니 3분 그대로) */
+      const waitB = batch && key !== "lora" && gap > EN_GAP_MS && gap <= EN_BATCH_GAP_MS;
+      const dead = p && p.last_ms && gap > EN_GAP_MS && !waitB;
       deadOf[key] = !p ? null : dead;
       const cells = [[label, ""],
-        [!p ? "아직 안 옴" : dead ? "끊김 · " + dur(now - p.last_ms) + "째" : "살아 있음", !p ? "wait" : dead ? "dead" : "alive"],
+        [!p ? "아직 안 옴" : waitB ? "다음 묶음 기다림 · 약 " + dur(Math.max(0, EN_HOUR_MS - gap)) + " 뒤" : dead ? "끊김 · " + dur(gap) + "째" : "살아 있음",
+          !p ? "wait" : waitB ? "wait" : dead ? "dead" : "alive"],
         [p ? fmtDT(p.first_ms) : "—", ""], [p && p.last_ms ? fmtDT(p.last_ms) : "—", ""],
         [p && p.last_ms ? dur(p.last_ms - start) : "—", ""], [p ? String(p.n || 0) : "—", ""],
         [p && typeof p.mv === "number" ? (p.mv / 1000).toFixed(2) : "—", ""]];
@@ -1346,6 +1359,7 @@ function meterApp(P, cfg) {
       if (deadOf.lte) msg.push("<b>LTE 만 끊김</b> — 마지막 셀 " + mvAt("lte") + ". 3.30 V 아래면 펌웨어가 LTE 를 안 켬 · EG915U 최저 3.3 V.");
       if (deadOf.lora) msg.push("<b>LoRa 만 끊김</b> — 마지막 셀 " + mvAt("lora") + ". 게이트웨이 · 가입 상태도 같이 볼 것.");
       if (!deadOf.lte && !deadOf.lora && P.mcu) msg.push("지금은 받는 길이 모두 살아 있음." + (P.lte ? "" : " LTE 로 온 보고는 아직 없음."));
+      if (batch) msg.push("LTE 는 1시간마다 모아 보내는 빌드 — 묶음 사이엔 안 오는 게 정상이고, 그동안 기록은 다음 묶음에 한꺼번에 옴.");
     }
     rd.textContent = "";
     for (const m of msg) { const sp = document.createElement("span"); const parts = m.split(/<b>|<\/b>/); parts.forEach((t, i) => { const n = i % 2 ? document.createElement("b") : document.createTextNode(t); if (i % 2) n.textContent = t; sp.append(n); }); rd.append(sp, " "); }
