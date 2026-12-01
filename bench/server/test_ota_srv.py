@@ -61,6 +61,7 @@ ota_srv = _load("ota_srv")
 lora_rx = _load("lora_rx")
 assert os.path.dirname(os.path.abspath(lora_rx.__file__)) == SRV and lora_rx.ota_srv is ota_srv
 assert lora_rx.OTA_DIR == OTA_DIR and os.path.dirname(lora_rx.TOKEN_FILE) == SRV
+lora_rx.ACK_HOLD_MS = 0   # 처음 보는 기기에도 A 를 바로 (12/1 검수 c-1 의 3시간 기다림은 test_ack.py 에서 봄)
 
 VER = 0x1A2B3C4D
 BOARD = 2

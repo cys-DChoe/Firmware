@@ -46,7 +46,20 @@ typedef enum {
     OTA_E_SIG = 7,          /* 서명이 틀림 */
     OTA_E_STALL = 8,        /* 줄이 안 옴 · 시간 넘김 */
     OTA_E_ABORT = 9,        /* 부르는 쪽이 그만둠 (셀 낮음 등) */
+    /* 10 · 11 은 app.h (셀 낮음 · LTE 주소 없음) */
+    OTA_E_ROLLED = 12,      /* 방금 되돌린 판 — 또 받으면 또 되돌림 (12/1 검수 c-9) */
 } ota_err_t;
+
+/* 새 판 시험 (보드에선 main.c 가 ota_trial_check 로 판단, 표식은 ota_stm32.c):
+ *   확정 = 켠 뒤 OTA_CONFIRM_S 돌았고 보고가 한 번이라도 나감.
+ *   기한 OTA_TRIAL_MAX_S 까지 확정을 못 하면 스스로 다시 켬 → 켠 횟수가 세어져 OTA_TRIAL_BOOTS 번 뒤 되돌림 (12/1 검수 c-8).
+ *   30분: 확정 창 10분의 3배 · 첫 LTE 한 시간 묶음(켠 뒤 5분) · LoRa 가입 재시도(5분 + 10분) 두 번이 다 들어감.
+ *   통신이 죽은 판은 30분 × 3번 + 켜는 시간 ≈ 1.5 시간 뒤 옛 판으로 돌아감 (기한이 없으면 영영 '시험 중') */
+#define OTA_CONFIRM_S    600u
+#define OTA_TRIAL_MAX_S  1800u
+typedef enum { OTA_TRIAL_WAIT = 0, OTA_TRIAL_CONFIRM, OTA_TRIAL_RESET } ota_trial_t;
+/* up_s = 켠 뒤 초, sent = 켠 뒤 보고가 한 번이라도 나감 */
+ota_trial_t ota_trial_check(uint32_t up_s, bool sent);
 
 typedef struct {
     int (*erase)(void *ctx, uint32_t off, uint32_t len);                    /* 받을 자리 [off, off+len) 을 지움 (섹터 단위로 올려 지워도 됨) */
@@ -63,6 +76,7 @@ typedef struct {
     ota_err_t err;
     uint8_t board;              /* 이 보드 */
     uint32_t run_ver;           /* 지금 돌고 있는 판 */
+    uint32_t refuse_ver;        /* 방금 되돌린 판 — 알려도 안 받음 (0 = 없음, ota_refuse) */
     uint32_t ver, size;         /* 받는 판 · 파일 길이 */
     uint16_t lines, got;        /* 줄 수 · 받은 줄 수 */
     uint16_t scan;              /* 이 앞은 다 받음 */
@@ -86,6 +100,8 @@ bool ota_want(ota_t *o, uint16_t *idx, uint8_t *n, uint32_t now_s);
 /* 서버가 준 줄 하나 ("F,..."). 새로 받아 썼으면 true */
 bool ota_line(ota_t *o, const char *line, uint32_t now_s);
 void ota_abort(ota_t *o, ota_err_t why);
+/* 이 판은 알려도 안 받음 (OTA_E_ROLLED) — 되돌린 판 (main 이 ota_stm32_boot 의 refuse_ver 로 부름, 12/1 검수 c-9) */
+void ota_refuse(ota_t *o, uint32_t ver);
 bool ota_active(const ota_t *o);            /* 지우는 중 · 받는 중 · 검사 중 */
 uint8_t ota_progress(const ota_t *o);       /* 0–100 % */
 /* OTA_READY 일 때만: 은행 바꾸고 다시 켬 (보드에선 안 돌아옴). 실패면 false */

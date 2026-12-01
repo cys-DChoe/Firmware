@@ -326,6 +326,8 @@ typedef struct {
     bool crlf;                  /* 줄 끝을 CRLF 로 */
     bool no_last_nl;            /* 본문 끝 줄에 줄바꿈 없음 */
     const char *offer;          /* 다음 대답에 한 번 실을 줄 ("C,<hex>") */
+    bool down;                  /* 터널만 살고 서버는 죽음 (502): 상태 줄이 서버에 안 닿음 — down_st 에만 셈 (12/1 검수 c-7) */
+    int down_st;
 } srv_t;
 static srv_t SV;
 
@@ -406,6 +408,8 @@ static int srv_reply(void *ctx, const char *req, char *out, int cap)
                         n += snprintf(out + n, (size_t)(cap - n), "%s%s", l, nl);
                     }
                 }
+            } else if (nb == APP_OTA_STATUS_LEN && b[0] == 2u && s->down) {
+                s->down_st++;
             } else if (nb == APP_OTA_STATUS_LEN && b[0] == 2u) {
                 if (s->st_n < 48) {
                     memcpy(s->st[s->st_n], b, APP_OTA_STATUS_LEN);
@@ -880,6 +884,7 @@ typedef struct {
     bool ack_on, bad_crc;
     uint16_t lte_seq[SQ_MAX];   /* LTE 로 받은 순번 (온 차례) */
     int lte_n, posts, max_lines, other;
+    int p9;                     /* LTE 로 받은 포트 9(이벤트) 줄 */
 } srv2_t;
 static srv2_t S2;
 static bool s2_active;
@@ -909,6 +914,9 @@ static int s2_reply(void *ctx, const char *req, char *out, int cap)
             lines++;
         } else if (len > 0u) {
             S2.other++;
+            if (strncmp(p, "AC1F09FFFE0A1B2C,9,", 19) == 0) {
+                S2.p9++;
+            }
         }
         if (e == NULL) {
             break;
@@ -1011,6 +1019,324 @@ static void sq_boot(void)
     memset(&SQ, 0, sizeof(SQ));
 }
 
+/* S2 가짜 서버 + LTE 한 시간 묶음 켜기 (sq_boot 뒤) */
+static void s2_hourly(void)
+{
+    memset(&S2, 0, sizeof(S2));
+    S2.base = S2.next = A.counter.report_seq;
+    S2.ack_on = true;
+    s2_active = true;
+    (void)app_set_lte_link(&A, "h.example.com", "/lte/tok");
+    app_set_lte_hourly(&A, true);
+    FL.body_cb = s2_reply;
+    FL.body_ctx = &S2;
+}
+static void s2_off(void)
+{
+    s2_active = false;
+    FL.body_cb = NULL;
+}
+static void ack_dl(uint16_t s)
+{
+    const uint8_t d[3] = {APP_CFG_ACK, (uint8_t)(s >> 8), (uint8_t)s};
+    (void)app_downlink(&A, APP_CFG_PORT, d, 3);
+}
+
+/* 12/1 검수 c-1 · c-3 · c-4 · 작은 것(시계 맞춤) */
+static void test_ack_fix(void)
+{
+    printf("안 보낸 기록은 S 이하여도 한 번은 보냄 (12/1 검수 c-1)\n");
+    {
+        sq_boot();
+        sq_run(5 * 60);
+        const uint16_t sent_hi = (uint16_t)(A.counter.report_seq - 1u);
+        SQ.tx_fail = 1;                     /* LoRa 30분 실패 → '보냄' 표시 없는 기록 30개쯤 */
+        const int f0 = SQ.n;
+        sq_run(30 * 60);
+        const uint16_t top = (uint16_t)(A.counter.report_seq - 1u);
+        ack_dl(top);                        /* 서버가 그보다 새 순번부터 세기 시작 → S 가 다 덮음 */
+        SQ.tx_fail = 0;
+        A.rs_hour_s = A.up_s;
+        A.rs_hour_n = 0u;
+        const int i0 = SQ.n;
+        sq_run(2 * 3600);
+        int miss = 0, nfail = 0;
+        for (uint16_t q = (uint16_t)(sent_hi + 1u); q <= top; q++) {
+            bool tried = false;
+            for (int i = f0; i < i0; i++) {
+                tried = tried || SQ.seq[i] == q;
+            }
+            if (tried) {
+                nfail++;
+                miss += sq_count(i0, q, true) == 0;
+            }
+        }
+        int old_rs = 0;
+        for (uint16_t q = 0; q <= sent_hi; q++) {
+            old_rs += sq_count(i0, q, true);
+        }
+        printf("       (실패한 기록 %d · S 뒤 다시 보냄 %d · 안 나간 것 %d)\n", nfail, sq_resent_since(i0), miss);
+        ok("S 가 덮어도 실패한 기록은 다 한 번씩 다시 보냄", A.rs_ackmode && nfail >= 25 && miss == 0);
+        ok("송신 끝 · 받음인 기록은 다시 안 보냄", old_rs == 0);
+    }
+
+    printf("링 저장 실패한 1분 보고는 RAM 에서 LoRa 로 한 번 (12/1 검수 c-3)\n");
+    {
+        sq_boot();
+        sq_run(3 * 60);
+        const uint32_t r0 = A.reports;
+        const int i0 = SQ.n;
+        C.dead = true;
+        for (int g = 0; g < 200 && A.reports == r0; g++) {
+            sq_tick();
+        }
+        const uint16_t q = (uint16_t)(A.counter.report_seq - 1u);
+        const bool failed = A.store_failed && A.reports == r0 + 1u;
+        C.dead = false;
+        sq_run(2 * 60);
+        ok("(저장 실패)", failed);
+        ok("그 순번이 LoRa 로 한 번 나감 (다시 보냄 비트 없이)", sq_count(i0, q, false) == 1 && sq_count(i0, q, true) == 0);
+        ok("다음 기록부터는 평소대로", A.reports >= r0 + 2u && !A.store_failed && sq_count(i0, (uint16_t)(q + 1u), false) == 1);
+    }
+
+    printf("영영 빈 순번: S 가 6시간 멈추면 받음 없음 동작 → 다시 보냄 폭주 없음 (12/1 검수 c-3)\n");
+    {
+        sq_boot();
+        s2_hourly();
+        sq_run(2 * 3600);
+        ok("(묶음 알림으로 받음 있음)", A.rs_ackmode && A.ack_ok);
+        const uint16_t gap = A.counter.report_seq;
+        A.counter.report_seq++;             /* 순번 하나를 건너뜀 — 어느 길로도 안 나감 */
+        int lines[11], rsn[11];
+        for (int h = 0; h < 11; h++) {
+            const int l0 = S2.lte_n;
+            const uint32_t r0 = A.resends;
+            sq_run(3600);
+            lines[h] = S2.lte_n - l0;
+            rsn[h] = (int)(A.resends - r0);
+        }
+        printf("       (시간마다 LTE 줄:");
+        for (int h = 0; h < 11; h++) printf(" %d", lines[h]);
+        printf(" · LoRa 다시 보냄:");
+        for (int h = 0; h < 11; h++) printf(" %d", rsn[h]);
+        printf(" · S #%u)\n", (unsigned)A.ack_seq);
+        ok("S 는 빈 순번 앞에서 멈춤", A.ack_seq == (uint16_t)(gap - 1u));
+        ok("멈춘 뒤 받음 없음 동작 · 마지막 2시간 LTE 한 줄씩 · LoRa 다시 보냄 0", !A.rs_ackmode && lines[9] <= 2 && lines[10] <= 2 &&
+           rsn[9] == 0 && rsn[10] == 0);
+        s2_got(gap);                        /* 서버가 빈 칸을 건너뜀(7일) — S 가 다시 움직임 */
+        sq_run(2 * 3600);
+        ok("S 가 움직이면 다시 받음 있음", A.rs_ackmode && A.ack_seq != (uint16_t)(gap - 1u));
+        s2_off();
+    }
+
+    printf("옛 상태로 돌아간 서버(뒤로 간 S)가 받음 있음을 붙잡지 않음 (12/1 검수 c-3)\n");
+    {
+        sq_boot();
+        sq_run(10 * 60);
+        ack_dl((uint16_t)(A.counter.report_seq - 1u));
+        sq_run(30 * 60);
+        ack_dl((uint16_t)(A.counter.report_seq - 1u));
+        const uint16_t s_old = (uint16_t)(A.ack_seq - 20u);
+        const uint32_t up0 = A.ack_up_s;
+        ok("(받음 있음)", A.rs_ackmode);
+        int rs_last = 0;
+        for (int k = 0; k < 16; k++) {      /* 8시간 동안 30분마다 옛 S */
+            ack_dl(s_old);
+            const uint32_t r0 = A.resends;
+            sq_run(30 * 60);
+            if (k >= 14) rs_last += (int)(A.resends - r0);
+        }
+        printf("       (마지막 1시간 다시 보냄 %d · 받음 있음 %d)\n", rs_last, A.rs_ackmode);
+        ok("뒤로 간 알림은 알림 시각을 안 고침", A.ack_up_s == up0);
+        ok("6시간 뒤 받음 없음 동작 · 다시 보냄 0", !A.rs_ackmode && rs_last == 0);
+    }
+
+    printf("LTE 묶음이 안 보낸 이벤트 기록(포트 9)을 건너뛰지 않음 (12/1 검수 c-4)\n");
+    {
+        sq_boot();
+        memset(&S2, 0, sizeof(S2));
+        S2.base = S2.next = A.counter.report_seq;
+        S2.ack_on = true;
+        s2_active = true;
+        sq_run(10 * 60);                    /* LoRa 로 1분 보고가 다 나감 */
+        report_event_t e;
+        memset(&e, 0, sizeof(e));
+        e.kind = 3u;
+        e.seq = 77u;
+        e.start_s = B.now - 120u;
+        e.dur_s = 60u;
+        e.nm3 = 0.01;
+        e.m3 = 0.01;
+        uint8_t b[REPORT_EVENT_LEN];
+        report_event_encode(&e, b);
+        uint32_t eq;
+        wake();
+        ok("(링에 안 보낸 이벤트 기록)", ring_append_rec(&RING, APP_EVT_PORT, b, REPORT_EVENT_LEN, &eq) == RING_OK);
+        SQ.tx_fail = 1;                     /* 바로 LoRa 가 죽음 — 이벤트 · 뒤 1분 보고가 다 못 나감 */
+        sq_run(20 * 60);
+        (void)app_set_lte_link(&A, "h.example.com", "/lte/tok");
+        app_set_lte_hourly(&A, true);
+        FL.body_cb = s2_reply;
+        FL.body_ctx = &S2;
+        sq_run(2 * 3600);
+        ring_rec_t rec;
+        printf("       (묶음 %lu · 포트 9 줄 %d · 1분 줄 %d)\n", (unsigned long)A.hb_sessions, S2.p9, S2.lte_n);
+        ok("묶음이 이벤트 기록을 실음 · '보냄' 표시", A.hb_sessions >= 2u && S2.p9 >= 1 && t_ring_read(eq, &rec) == RING_OK && rec.sent);
+        SQ.tx_fail = 0;
+        s2_off();
+    }
+
+    printf("시계를 뒤로 맞추면 이벤트 다시 보내기 시각도 옮김 (12/1 검수 c 작은 것)\n");
+    {
+        sq_boot();
+        sq_run(5 * 60);
+        const uint32_t real = B.now - 2u * 3600u;
+        lp_civil_t c;
+        lp_civil_from_unix(real, &c);
+        snprintf(F.ltime, sizeof(F.ltime), "%02uh%02um%02us on %02u/%02u/%04u", c.hour, c.min, c.sec, c.month, c.day, c.year);
+        A.time_synced = false;
+        A.timereq_on = false;
+        const uint32_t sy0 = A.time_syncs;
+        for (int g = 0; g < 2000 && A.time_syncs == sy0; g++) {
+            sq_tick();
+        }
+        const int32_t left = (int32_t)(A.next_evt_s - B.now);
+        printf("       (맞춘 뒤 다음 이벤트 살핌까지 %ld s)\n", (long)left);
+        ok("시계 2시간 뒤로 → 이벤트 살핌은 60 s 안", A.time_syncs == sy0 + 1u && B.now < real + 600u && left <= (int32_t)APP_EVT_GAP_S);
+    }
+}
+
+/* ---------- 원격 갱신 상태: OTA 끈 판 · 닿을 때까지 다시 올림 · 되돌린 판 거절 · 버린 표식 (12/1 검수 c-6 · 7 · 9 · 진단) ---------- */
+/* LoRa 송신마다: 포트 7 이면 fail_ota 대로 실패 · 아니면 송신 끝 */
+static void otc_tick(bool fail_ota)
+{
+    const bool ota_live = A.tx_live && A.tx_is_ota && R.tx_pending;
+    if (ota_live) {
+        push(&F, fail_ota ? "+EVT:SEND_CONFIRMED_FAILED\r\n" : "+EVT:TX_DONE\r\n");
+    }
+    ota_tick(!ota_live);
+}
+
+static void test_ota_c(void)
+{
+    const uint32_t RUN = 0x6B0E5000u, NEW = 0x6B0E6000u;
+    printf("원격 갱신 상태 (12/1 검수 c): 새 계량기 · OTA 를 끈 빌드 · 1분 보고용 LTE 연결 열어 둠\n");
+    chip_new();
+    fresh();
+    memset(&B, 0, sizeof(B));
+    fake_lte_new(&FL, &B.now);
+    lte_io_t lio;
+    fake_lte_io(&FL, &lio);
+    lte_init(&LT, &lio);
+    B.now = 1794819600u + 5u;
+    B.time_ok = true;
+    B.sensors_ok = true;
+    B.batt = 3800;
+    idle_gas();
+    boot();
+    app_set_keys(&A, DEV_EUI, APP_EUI, APP_KEY);
+    ev_join();
+    srv_new(100, NEW, 2);
+    (void)app_set_lte_link(&A, "h.example.com", "/lte/tok");
+    FL.body_cb = srv_reply;
+    FL.body_ctx = &SV;
+    app_set_fw_version(&A, RUN);
+    app_set_lte_keep(&A, true);
+    lora7_n = 0;
+    ota_run(120);
+    ok("(ota 없음 · LTE 연결 열림)", A.ota == NULL && lte_link_up(&LT));
+
+    /* c-6: OTA 를 끈 판도 보드 알림을 LTE 로 · 지금 판 = FW_VERSION */
+    app_ota_note(&A, APP_OTA_ST_CONFIRMED, RUN);
+    ota_run(30);
+    ok("c-6 OTA 끈 판: 확정(7)이 LTE 로 감 · 지금 판 칸 = 판 번호 (전엔 0 이라 서버가 확정으로 안 침)",
+       srv_has(st_hex(RUN, 7, 0, 0, RUN)) == 1 && !A.ota_lte_pending);
+    ok("c-6 LoRa 로도 같은 바이트", lora7_has(st_hex(RUN, 7, 0, 0, RUN)) == 1 && !A.ota_lora_pending);
+
+    /* 진단: 켤 때 표식을 버림 → 상태 9 (까닭 13 · 비트: 은행 바뀜 · 시험 상태 · 켠 횟수 1) */
+    app_ota_mark_dropped(&A, APP_OTA_E_MK_SWAP, 0x4F540101u, NEW, true);
+    ota_run(30);
+    ok("진단: 버린 표식(BKP4R 4F540101 · 은행 바뀜)을 상태 9 · 까닭 13 · 비트 91 로 LTE · LoRa 한 번씩",
+       srv_has(st_hex(NEW, 9, 13, 0x91, RUN)) == 1 && lora7_has(st_hex(NEW, 9, 13, 0x91, RUN)) == 1);
+
+    /* c-7 LTE: 확정을 올릴 때 서버가 죽어 터널이 502 (12/1 15:24–15:36 처럼 12분) */
+    {
+        const char *h7 = st_hex(NEW, 7, 0, 0, RUN);
+        SV.down = true;
+        FL.http_status = 502;
+        app_ota_note(&A, APP_OTA_ST_CONFIRMED, NEW);
+        ota_run(12 * 60);
+        printf("       (죽은 12분: 실은 횟수 %u · 터널까지 간 상태 줄 %d)\n", (unsigned)A.ota_lte_tries, SV.down_st);
+        ok("c-7 502 동안: 서버엔 0개 · 아직 올릴 것으로 남음 · 간격을 두고 다시 실음", srv_has(h7) == 0 && A.ota_lte_pending &&
+           A.ota_lte_tries >= 2u && A.ota_lte_tries <= 6u);
+        SV.down = false;
+        FL.http_status = 200;
+        ota_run(15 * 60);
+        ok("c-7 서버가 돌아온 뒤 15분 안에 상태 7 이 닿음 → 그만 올림 (전엔 0개)", srv_has(h7) >= 1 && !A.ota_lte_pending);
+        const int n7 = srv_has(h7);
+        ota_run(30 * 60);
+        ok("c-7 닿은 뒤엔 더 안 올림", srv_has(h7) == n7);
+
+        SV.down = true;
+        FL.http_status = 502;
+        SV.down_st = 0;
+        app_ota_note(&A, APP_OTA_ST_TRIAL, NEW);
+        for (int g = 0; g < 20000 && A.ota_lte_pending; g++) {
+            ota_tick(true);
+        }
+        printf("       (서버가 끝내 안 살아남: 실은 횟수 %u · 터널까지 간 줄 %d)\n", (unsigned)A.ota_lte_tries, SV.down_st);
+        ok("c-7 끝내 안 닿으면 24번 실어 보고 그만둠", !A.ota_lte_pending && A.ota_lte_tries == APP_OTA_ST_LTE_TRIES &&
+           SV.down_st >= 20 && SV.down_st <= (int)APP_OTA_ST_LTE_TRIES);
+        SV.down = false;
+        FL.http_status = 200;
+    }
+
+    /* c-7 LoRa: 송신 끝을 못 받음 → 다시 */
+    {
+        lora7_n = 0;
+        const char *h8 = st_hex(NEW, 8, 0, 0, RUN);
+        app_ota_note(&A, APP_OTA_ST_ROLLED, NEW);
+        bool failed = false;                        /* 첫 송신만 실패 */
+        for (int g = 0; g < 300 && lora7_has(h8) < 2; g++) {
+            const bool live = A.tx_live && A.tx_is_ota && R.tx_pending;
+            otc_tick(!failed);
+            failed = failed || live;
+        }
+        ota_run(60);
+        ok("c-7 LoRa 송신 실패 → 다음 차례에 다시 보냄 · 송신 끝이면 끝 (전엔 한 번뿐)", lora7_has(h8) == 2 && !A.ota_lora_pending);
+        lora7_n = 0;
+        const char *h6 = st_hex(NEW, 6, 0, 0, RUN);
+        app_ota_note(&A, APP_OTA_ST_TRIAL, NEW);
+        for (int g = 0; g < 3000; g++) {
+            otc_tick(true);
+        }
+        ok("c-7 LoRa 가 계속 실패하면 5번 보내 보고 그만둠", lora7_has(h6) == (int)APP_OTA_ST_LORA_TRIES && !A.ota_lora_pending);
+    }
+
+    /* c-9: 되돌린 판을 또 알리면 거절 */
+    {
+        memset(&OF, 0, sizeof(OF));
+        OF.sig_ok = true;
+        ota_init(&OT, &OTA_OPS, 2, RUN);
+        ota_refuse(&OT, NEW);
+        app_set_ota(&A, &OT);
+        lora7_n = 0;
+        uint8_t cmd[9];
+        ota_offer(cmd, NEW, SV.size, 2);
+        ok("c-9 되돌린 판(BKP5R)을 또 알림 → 안 받음 · 지우지도 않음", app_downlink(&A, APP_CFG_PORT, cmd, 9) && OT.state == OTA_IDLE && OF.erases == 0);
+        ota_run(60);
+        ok("c-9 상태 5 · 까닭 12(방금 되돌린 판)를 LoRa · LTE 로", lora7_has(st_hex(NEW, 5, 12, 0, RUN)) == 1 &&
+           srv_has(st_hex(NEW, 5, 12, 0, RUN)) == 1);
+        ota_offer(cmd, NEW + 0x100u, SV.size, 2);
+        ok("c-9 더 새 판은 받음", app_downlink(&A, APP_CFG_PORT, cmd, 9) && ota_active(&OT));
+        ota_abort(&OT, OTA_E_ABORT);
+        ota_run(60);
+    }
+    app_set_lte_keep(&A, false);
+    ota_run(90);
+    ok("(LTE 닫고 끔)", !lte_busy(&LT) && !FL.on);
+    FL.body_cb = NULL;
+}
 
 int main(int argc, char **argv)
 {
@@ -3066,7 +3392,7 @@ int main(int argc, char **argv)
         printf("       (%u s · LTE 결과 데이터 %d · 오류 %u)\n", (unsigned)took, (int)A.lte_last.data, (unsigned)A.lte_last.link_err);
         ok("LTE 는 8번 거절 뒤 닫고(오류 404), 받기는 900 s 뒤 그만둠 (까닭 8)", OT.state == OTA_FAILED && OT.err == OTA_E_STALL && OT.got == 0u &&
            A.lte_last.data == LTE_D_HTTP_FAIL && A.lte_last.link_err == 404u);
-        ota_run(120);
+        ota_run(APP_OTA_STATUS_HOLD_S + 30u);         /* 실패 상태가 200 을 못 받아 연결을 2분(HOLD)까지 열어 둠 (12/1 검수 c-7) */
         ok("LTE 꺼짐 · 10 s 간격", !lte_busy(&LT) && !FL.on && ota_ms == 10000u);
 
         printf("한 대답에 명령 줄이 둘 (지금 규칙: 한 걸음에 하나만 받음 — 서버는 한 대답에 한 줄만 실을 것)\n");
@@ -3358,6 +3684,8 @@ int main(int argc, char **argv)
 
 
     test_events();
+    test_ack_fix();
+    test_ota_c();
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
     if (g_vec != NULL) {

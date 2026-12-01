@@ -270,6 +270,16 @@ int main(void)
     } else if (ota_boot.kind == OTA_BOOT_ROLLED) {
         printf("갱신: 판 %08lX 을 되돌리고 옛 판으로 켜짐\n", (unsigned long)ota_boot.ver);
     }
+    if (ota_boot.refuse_ver != 0u) {
+        printf("갱신: 되돌린 판 %08lX 은 알려도 안 받음\n", (unsigned long)ota_boot.refuse_ver);
+    }
+    if (ota_boot.drop != OTA_DROP_NONE) {
+        /* 시험 중 표식을 버림 = 되돌리기 보호가 꺼진 채 켜짐. 버린 값을 남겨 까닭을 가림 (12/1 검수 c — 실물 상태 6 · 7 누락) */
+        static const char *const W[4] = {"", "은행 바뀜이 표식과 다름", "모르는 상태 칸", "'OT' 표식 아님"};
+        printf("갱신: 켤 때 표식을 버림 (%s) · BKP4R 0x%08lX · BKP5R 0x%08lX · 적용된 은행 바뀜 %u · 옵션 바이트 %u\n", W[ota_boot.drop],
+               (unsigned long)ota_boot.drop_mk, (unsigned long)ota_boot.drop_ver, (unsigned)ota_boot.drop_swapped,
+               (unsigned)((FLASH->OPTSR_CUR & FLASH_OPTSR_SWAP_BANK) != 0u));
+    }
     printf("SYSCLK %lu Hz\n", (unsigned long)HAL_RCC_GetSysClockFreq());
     printf("켠 까닭: %s", wdg_cause_name(boot.cause));
     if (boot.cause == WDG_CAUSE_FAULT) {
@@ -434,17 +444,22 @@ int main(void)
     lte_board_init(&g_lte_uart);
     lte_init(&s_lte, &g_lte_uart.io);
     app_set_lte(&s_app, &s_lte);
+    app_set_fw_version(&s_app, FW_VERSION);     /* 상태의 '지금 판' 칸 — OTA 를 끈 빌드도 (12/1 검수 c-6) */
 #ifdef OTA_ENABLE
     /* 원격 갱신 (-DOTA_ENABLE=ON 빌드만): 설정 명령 07 로 시작, LTE 보고 연결로 받음 */
     ota_stm32_ops(&s_ota_ops, &s_ota);
     ota_init(&s_ota, &s_ota_ops, (uint8_t)OTA_BOARD_ID, FW_VERSION);
+    ota_refuse(&s_ota, ota_boot.refuse_ver);    /* 되돌린 판은 또 알려도 안 받음 (12/1 검수 c-9) */
     app_set_ota(&s_app, &s_ota);
 #endif
-    /* 시험 중 · 되돌림을 서버에 한 번 알림 (LoRa · LTE). 확정은 아래 주 루프에서 */
+    /* 시험 중 · 되돌림 · 버린 표식을 서버에 알림 (LoRa · LTE, 닿을 때까지). 확정은 아래 주 루프에서 */
     if (ota_boot.kind == OTA_BOOT_TRIAL) {
         app_ota_note(&s_app, APP_OTA_ST_TRIAL, FW_VERSION);
     } else if (ota_boot.kind == OTA_BOOT_ROLLED) {
         app_ota_note(&s_app, APP_OTA_ST_ROLLED, ota_boot.ver);
+    } else if (ota_boot.drop != OTA_DROP_NONE) {
+        app_ota_mark_dropped(&s_app, (uint8_t)(APP_OTA_E_MK_SWAP - 1u + (unsigned)ota_boot.drop), ota_boot.drop_mk, ota_boot.drop_ver,
+                             ota_boot.drop_swapped);
     }
 #if defined(LTE_POST_HOST) && defined(LTE_POST_PATH)
     /* 벤치: -DLTE_POST_HOST=… -DLTE_POST_PATH=/lte/<토큰> 으로 빌드하면 빠른 보고를 LTE 로도 보냄 (LoRa 와 맞대 보기).
@@ -480,14 +495,24 @@ int main(void)
         }
         if (trial) {
             /* 새 판 확정: 켠 뒤 10분(OTA_CONFIRM_S) 돌았고 보고가 한 번이라도 나감 (LoRa 1분 보고 송신 끝 또는 LTE 서버의 200 대답).
-             * 그 전에 재시작이 이어지면 ota_stm32_boot 가 옛 판으로 되돌림 */
+             * 그 전에 재시작이 이어지면 ota_stm32_boot 가 옛 판으로 되돌림.
+             * 30분(OTA_TRIAL_MAX_S)까지 못 하면 스스로 다시 켬 → 켠 횟수가 세어져 3번 뒤 되돌림 — 워치독은 밀지만 보고를 못 내는 판이
+             * '시험 중' 에 갇히지 않게 (12/1 검수 c-8). 표식이 이미 없으면(되돌릴 판이 없어 굳힘) 다시 켜지 않음 */
             if (s_app.sent > 0u || s_lte.link_ok > 0u) {
                 trial_sent = true;
             }
-            if (trial_sent && s_app.up_s >= OTA_CONFIRM_S) {
+            const ota_trial_t tc = ota_trial_check(s_app.up_s, trial_sent);
+            if (tc == OTA_TRIAL_CONFIRM) {
                 trial = false;
                 ota_stm32_confirm();
                 app_ota_note(&s_app, APP_OTA_ST_CONFIRMED, FW_VERSION);
+            } else if (tc == OTA_TRIAL_RESET) {
+                trial = false;
+                if (ota_stm32_trial()) {
+                    printf("갱신: %u 분 안에 보고를 못 냄 — 다시 켬 (켠 횟수 %u → 되돌리기로)\n", (unsigned)(OTA_TRIAL_MAX_S / 60u),
+                           (unsigned)ota_boot.boots);
+                    NVIC_SystemReset();     /* 누적은 1분 기록 링에서 이어받음 (켤 때 순번 잇기) — 잃는 것은 1분 안쪽 */
+                }
             }
         }
         const uint32_t ms = app_step(&s_app);

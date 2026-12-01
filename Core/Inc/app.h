@@ -90,7 +90,11 @@
  *   (LTE 명령 줄은 07 만 받음). 판 번호 = 빌드 시각, 지금 판보다 새 판만 받음.
  *   포트 7 올림: 01 판4 줄번호2 줄수1 = 줄 달라 (LTE 만) / 02 판4 상태1 오류1 진행%1 지금판4 = 상태 (LTE · LoRa)
  *   상태: 0–5 = ota_state_t · 6 새 판으로 켜져 지켜보는 중 · 7 새 판 확정 · 8 옛 판으로 되돌림 (6–8 은 보드 쪽이 app_ota_note 로 알림)
- *   오류: ota_err_t · 10 셀이 낮음 · 11 LTE 주소 없음 */
+ *     · 9 켤 때 표식을 버림 (진단, app_ota_mark_dropped — 판 칸 = 그때 BKP5R, 오류 13–15 = 까닭, 진행% 칸 = 아래 비트) (12/1 검수 c)
+ *   오류: ota_err_t (12 = 방금 되돌린 판, 12/1 검수 c-9) · 10 셀이 낮음 · 11 LTE 주소 없음 · 13 은행 바뀜이 표식과 다름 · 14 모르는 상태 칸 · 15 'OT' 아닌 값
+ *   지금 판 칸 = app_set_fw_version 값 (OTA 를 끈 빌드도, 12/1 검수 c-6)
+ *   다시 올림 (12/1 검수 c-7): LTE 는 그 줄을 실은 POST 가 200 을 받을 때까지(APP_OTA_ST_LTE_TRIES 번, 간격 60 s × 횟수 · 최대 1시간),
+ *     LoRa 는 송신 끝(TX_DONE)까지 APP_OTA_ST_LORA_TRIES 번. 같은 상태가 두 번 닿을 수 있음 — 서버는 같은 바이트면 하나로 침 */
 #define APP_CFG_OTA          0x07u
 #define APP_OTA_PORT         7u
 #define APP_OTA_STATUS_LEN   12u
@@ -102,6 +106,14 @@
 #define APP_OTA_ST_ROLLED    8u
 #define APP_OTA_E_BATT       10u
 #define APP_OTA_E_NO_LTE     11u
+#define APP_OTA_ST_MARK      9u
+#define APP_OTA_E_MK_SWAP    13u
+#define APP_OTA_E_MK_STATE   14u
+#define APP_OTA_E_MK_MAGIC   15u
+#define APP_OTA_ST_LTE_TRIES 24u     /* LTE 로 실어 보는 최대 횟수 — 연결이 열린 때만 셈 (한 시간 묶음이면 하루쯤) */
+#define APP_OTA_ST_LTE_GAP_S 60u     /* 못 닿았으면 60 s × 실은 횟수 뒤 다시 (최대 3600 s) */
+#define APP_OTA_ST_LTE_WAIT_S 90u    /* 실은 뒤 이만큼 대답이 없으면 못 닿은 것으로 */
+#define APP_OTA_ST_LORA_TRIES 5u     /* LoRa 송신 끝을 못 받으면 다시 보내는 최대 횟수 */
 #define APP_LIVE_LORA_WAIT_S 3u      /* 둘 다 보낼 때: LoRa 가 바쁘면 이만큼 기다렸다가 LTE 로만 먼저 보냄 */
 #define APP_CNT_GAP_S        600u
 #define APP_CNT_DAY_S        86400u
@@ -123,12 +135,15 @@
 /* 받은 순번 알림(ack) · 밀린 기록 다시 보내기 (12/1 유섭님)
  *   08 SS SS : 서버가 빠짐없이 받은 가장 큰 1분 보고 순번 S (큰 쪽 먼저). LTE 로는 대답 본문 줄 "A,<SSSS 4 hex>,<CRC-16 4 hex>"
  *     (CRC = ota_crc16(S 큰 쪽 먼저 2 B), 맞을 때만 받음). '받음' = 순번이 S 이하 — 가장 새로 만든 순번에서 거슬러 재서 16비트 한 바퀴도 맞음.
- *     아직 안 만든 순번 · 뒤로 간 S 는 무시(늦게 온 LoRa 알림). S 는 RAM 에만: 켤 때는 '받음 없음'으로 시작해 첫 알림부터 다시 앎.
- *   받음 있음(마지막 알림이 24시간 안): 안 받은 1분 보고를 7일 안에서 오래된 것부터 다시 보냄 — 송신 끝 표시가 없는 것은 바로,
+ *     아직 안 만든 순번 · 뒤로 간 S 는 무시(늦게 온 LoRa 알림 — 알림 시각도 안 고침). S 는 RAM 에만: 켤 때는 '받음 없음'으로 시작해 첫 알림부터 다시 앎.
+ *   받음 있음(마지막 알림이 24시간 안 · S 가 멈추지 않음): 안 받은 1분 보고를 7일 안에서 오래된 것부터 다시 보냄 — 송신 끝 표시가 없는 것은 바로
+ *     (S 이하여도: 서버 S 는 '처음 본 순번부터 빠짐없이'라 한 번도 안 나간 것은 S 가 덮어도 모름 — 12/1 검수 c-1),
  *     송신은 끝났는데 안 받은 것은 90칸(≈ 90분) 지난 것만(그 사이 LTE 묶음 · 서버 알림을 기다림). 한 바퀴 돌면 1시간 쉬고 다음 바퀴.
- *   받음 없음(켠 뒤 알림이 없음 · 24시간 넘게 없음): 전처럼 송신 끝 = 보냄 — 송신 끝 표시가 없는 것만 7일 안에서 (서버가 알림을 안 줘도 한 주를 계속 보내지 않게).
+ *   받음 없음(켠 뒤 알림이 없음 · 24시간 넘게 없음 · S 가 멈춤): 전처럼 송신 끝 = 보냄 — 송신 끝 표시가 없는 것만 7일 안에서 (서버가 알림을 안 줘도 한 주를 계속 보내지 않게).
+ *   S 가 멈춤: 알림은 오는데 S 가 APP_ACK_STUCK_S 넘게 앞으로 안 감(영영 안 올 순번 · 옛 상태로 돌아간 서버) → S 가 앞으로 갈 때까지 받음 없음 (12/1 검수 c-3).
  *   1분 보고가 아닌 기록(이벤트 포트 9 등)은 늘 송신 끝 · LTE 200 = 보냄.
- *   받은 기록엔 링 '보냄' 표시도 붙임 → 다시 켠 뒤('받음 없음')에도 또 안 보냄. 받음 표시는 따로 없음(S 하나로 앎).
+ *   '보냄' 표시는 송신 끝 · LTE 200 일 때만 (S 로는 안 붙임). 받음 표시는 따로 없음(S 하나로 앎).
+ *   링에 못 넣은 1분 보고는 RAM 에서 LoRa 로 한 번 보냄 (순번은 이미 씀 — 안 보내면 영영 빈 순번, 12/1 검수 c-3).
  *   LoRa 다시 보내기: 20 s 에 하나 · 시간당 120개까지 · 다른 보낼 것이 없을 때만 · LTE 한 시간 묶음 중엔 안 함 */
 #define APP_CFG_ACK          0x08u
 #define APP_RESEND_AGE_S     (7u * 86400u)        /* 이보다 오래된 기록은 안 보냄 (기록 시각 · 지금 시각을 다 믿을 때) */
@@ -139,6 +154,10 @@
 #define APP_ACK_WAIT_N       90u
 #define APP_ACK_PASS_S       3600u
 #define APP_ACK_STALE_S      86400u
+/* S 가 멈춤 판정 (12/1 검수 c-3): 알림은 한 시간 묶음 대답으로 오고 평소엔 묶음마다 S 가 약 60 앞으로 감.
+ * 6시간 = 묶음 6번이 이어서 S 를 못 옮김 → 한 번 늦은 묶음 · 서버 잠깐 끊김은 아님. 그동안 다시 보냄은 시간당 120개 · LTE 8분 한도로 묶임(전엔 7일) */
+#define APP_ACK_STUCK_S      21600u
+#define APP_TX_NO_SEQ        0xFFFFFFFFu   /* 링 칸 없는 송신 (RAM 1분 보고) — 송신 끝 '보냄' 표시가 아무 칸에도 안 붙음 */
 /* LTE 한 시간 묶음 (12/1 유섭님, app_set_lte_hourly — LTE 주소가 있고 LTE_MINUTE · 빠른 보고 빌드가 아닐 때 main 이 켬):
  *   켠 뒤 5분, 그 뒤 60분마다 LTE 를 켜 보고 연결을 열고 안 받은 기록을 오래된 것부터 "<DevEUI>,<포트>,<16진>" 줄로 보냄
  *   (1분 보고는 포트 1, 링에 든 바이트 그대로 — 1분 줄과 같음). 첫 묶음은 한 줄만: 그 대답의 A 줄로 서버가 어디까지 받았는지 보고 건너뜀.
@@ -261,6 +280,14 @@ typedef struct {
     uint32_t ota_ready_s;
     uint32_t ota_st_s;          /* 받기를 마친 상태를 적은 때 (up_s) — 이때부터 APP_OTA_STATUS_HOLD_S 동안 LTE 로 올리려고 연결을 열어 둠 */
     bool ota_hold;
+    uint32_t fw_ver;            /* 지금 도는 판 (app_set_fw_version — OTA 를 끈 빌드도 상태에 실음) */
+    uint8_t ota_st_gen;         /* 상태를 새로 적을 때마다 +1 */
+    uint8_t ota_lora_tries, ota_lora_gen;   /* LoRa 로 보낸 횟수 · 보내는 중인 상태의 gen */
+    uint8_t ota_lte_tries;      /* LTE 칸에 실은 횟수 */
+    bool ota_lte_wait;          /* 실었음 — 그 POST 의 대답을 기다림 */
+    uint32_t ota_lte_put_s;     /* 마지막으로 실은 때 (up_s) */
+    uint32_t ota_lte_rep0, ota_lte_ok0, ota_lte_drop0, ota_lte_posts0;   /* 실을 때 LTE 셈 (대답 수 · 200 수 · 버린 줄 · POST 수) */
+    uint16_t ota_lte_need;      /* 실을 때 대답을 기다리던 POST 수 + 1 = 이 줄이 실린 POST 의 대답 차례 */
     uint8_t lte_cmd[16];        /* LTE 대답 본문으로 온 명령 ("C,<hex>") — lte_step 밖에서 처리 */
     uint8_t lte_cmd_len;
     bool tx_is_lte;             /* 지금 보내는 것이 LTE 결과 (링 기록 아님) */
@@ -297,13 +324,18 @@ typedef struct {
     uint32_t lte_left_on;       /* 켜진 채 발견해서 끈 횟수 */
     bool fresh_pending;         /* 방금 만든 보고를 아직 안 보냄 */
     uint32_t fresh_seq;
+    bool fresh_ram_pending;     /* 링에 못 넣은 방금 보고를 RAM 에서 보낼 차례 (12/1 검수 c-3) */
+    uint8_t fresh_ram[REPORT_LEN];
     bool tx_live;               /* 모듈이 보내는 중인 기록 */
     uint32_t tx_seq;
     uint32_t next_join_s, next_resend_s;
     /* 받은 순번 알림 · 다시 보내기 (12/1, APP_CFG_ACK) */
     bool ack_ok;                /* 켠 뒤 알림을 받음 */
     uint16_t ack_seq;           /* 서버가 빠짐없이 받은 가장 큰 1분 보고 순번 */
-    uint32_t ack_up_s;          /* 마지막 알림 (up_s) */
+    uint32_t ack_up_s;          /* 마지막 알림 (up_s, 뒤로 간 알림은 빼고) */
+    uint32_t ack_last_s;        /* 마지막 알림 (up_s, 뒤로 간 것도) */
+    bool ack_still;             /* S 가 앞으로 안 간 알림을 받음 (앞으로 가면 풀림) */
+    uint32_t ack_still_s;       /* 그 첫 알림 (up_s) — ack_last_s 와 APP_ACK_STUCK_S 넘게 벌어지면 S 가 멈춤 */
     uint32_t acks;              /* 받은 알림 수 */
     bool rs_ackmode;            /* rs_floor 를 '받음 있음' 기준으로 셈 */
     uint32_t rs_floor;          /* 이 링 칸 앞은 다 끝남 (받음 · 보냄 · 없음 · 7일 넘음) */
@@ -319,6 +351,7 @@ typedef struct {
     bool hb_mode;               /* 묶음 커서를 잡을 때의 rs_ackmode */
     uint32_t hb_next_s, hb_start_s, hb_end_s;   /* up_s */
     uint32_t hb_cur;            /* 다음에 볼 링 칸 */
+    uint32_t hb_floor;          /* 묶음용 바닥: rs_floor 와 같되 안 보낸 이벤트 칸에서 멈춤 (12/1 검수 c-4) */
     uint32_t hb_lines;          /* 이번 묶음에 실은 줄 */
     uint32_t hb_rf, hb_rl;      /* 대답을 기다리는 묶음의 링 칸 범위 */
     uint16_t hb_rn;             /* 그 묶음 줄 수 (0 = 없음) */
@@ -382,6 +415,12 @@ void app_set_lte(app_t *a, lte_t *lte);
 void app_set_ota(app_t *a, ota_t *o);
 /* 보드 쪽이 켤 때 알림: 새 판으로 켜짐(6) · 확정(7) · 되돌림(8) — 상태를 LoRa · LTE 로 한 번 올림. ver = 그 판 */
 void app_ota_note(app_t *a, uint8_t state, uint32_t ver);
+/* 지금 도는 판 번호 (main 이 FW_VERSION 으로) — 상태의 '지금 판' 칸 (12/1 검수 c-6) */
+void app_set_fw_version(app_t *a, uint32_t ver);
+/* 보드 쪽이 켤 때 표식을 버렸음 → 상태 9 로 한 번 올림 (12/1 검수 c 진단).
+ * err = APP_OTA_E_MK_*, mk = 버린 BKP4R, ver = 그때 BKP5R, swapped = 적용된 은행 바뀜.
+ * 진행% 칸 = 비트 7 적용된 은행 바뀜 · 6 표식의 바뀜(MK_SWAP) · 5–4 상태 칸(1 시험 · 2 되돌림) · 3–0 켠 횟수(15 까지) */
+void app_ota_mark_dropped(app_t *a, uint8_t err, uint32_t mk, uint32_t ver, bool swapped);
 /* 교정값 자리 연결 · 읽어서 계산에 적용 (app_init 뒤에) */
 void app_set_cal(app_t *a, nvlog_t *nv_cal);
 double app_cal_value(const app_t *a, unsigned k);          /* 지금 쓰는 값 (넣은 값 또는 기본값, cal_t 단위) */

@@ -55,7 +55,7 @@ BODY_MAX = 64 * 1024      # 이보다 큰 요청은 버림
 MERGE_LIVE_MS = 15 * 60 * 1000   # 두 길 합치기 창: 5초 보고 — 순번이 RTC 시각 ÷ 5 s 에서 시작해 다시 켜도 안 겹침(12/1).
                                  # LTE 쪽은 다시 여느라 줄을 몇 분 쥐고 있다 보낼 수 있어 창을 넓게 (12/1 검수 고칠 것 2)
 MERGE_LOOK = 200                 # 합칠 짝을 찾을 때 볼 최근 줄 수 (5초 보고 15분 = 180줄)
-MERGE_MIN_MS = 15 * 60 * 1000    # 1분 보고 (순번 · 시각이 들어 있어 다시 켜도 같은 바이트가 안 나옴)
+MERGE_MIN_MS = 15 * 60 * 1000    # 원격 갱신 상태가 다른 길로 또 온 것을 가리는 창. 1분 보고는 창 없이 (순번, 보고 시각)으로 합침 (12/1 검수 c-2)
 # 장시간 시험 추적 (12/1): 기기마다 track = 시험 시작 · 길별(MCU = 아무 보고 · LoRa · LTE) 처음/마지막 받은 시각과 그때 셀 전압,
 # 10분마다 셀 전압, 사건 목록. 끊긴 길이 다시 들어오면 사건으로 남김. 기록 폴더에 track_reset 파일을 두면 다음 보고 때 새로 시작.
 TRACK_GAP_MS = 3 * 60 * 1000     # 한 길에서 이보다 오래 안 오다 오면 '끊겼다 다시 들어옴'
@@ -245,14 +245,36 @@ def _other_path(rows, row, via, now_ms, win_ms, look=MERGE_LOOK):
     return None
 
 
+def _min_same(rows, dec):
+    """같은 1분 보고 기록(순번 + 보고 시각)이 recent 에 있으면 그 줄 (12/1 검수 c-2).
+    바이트로는 안 봄 — LoRa 다시 보냄은 RESENT 비트로 바이트가 다르고, 매시간 LTE 묶음은 1시간 전 보고를 또 실음 (창도 없음)"""
+    for r in reversed(rows):
+        if r.get("port") == 1 and r.get("seq") == dec["seq"] and r.get("unix_s") == dec["unix_s"]:
+            return r
+    return None
+
+
+def _min_newer(dec, last, reset=False):
+    """dec 가 last 보다 새 1분 보고인가 (c-2: 늦게 온 옛 보고로 last 를 덮지 않게). 두 시각이 다 맞으면 시각으로,
+    아니면 16비트 순번 차로. 순번 다시 셈(reset)이면 새것."""
+    if reset or not isinstance(last, dict) or not isinstance(last.get("seq"), int):
+        return True
+    ta, tb = dec.get("unix_s"), last.get("unix_s")
+    if isinstance(ta, int) and isinstance(tb, int) and min(ta, tb) >= ACK_RTC_MIN and ta != tb:
+        return ta > tb
+    return (dec["seq"] - last["seq"] + 0x8000) % 0x10000 - 0x8000 > 0
+
+
 def _track_event(tr, ms, kind, text):
     ev = tr.setdefault("events", [])
     ev.append({"ms": ms, "kind": kind, "text": text})
     del ev[:-TRACK_EVENTS_MAX]
 
 
-def _track(dev, via, now_ms, port, dec=None):
-    """장시간 시험 기록. via = lora · lte, dec = 풀어 낸 보고(있으면 셀 전압 · 표시를 씀)."""
+def _track(dev, via, now_ms, port, dec=None, fresh=True, newest=True):
+    """장시간 시험 기록. via = lora · lte, dec = 풀어 낸 보고(있으면 셀 전압 · 표시를 씀).
+    fresh = 처음 받은 기록 (아니면 BOOT 등 사건을 다시 안 냄), newest = 가장 새 보고 (아니면 셀 · 표시를 옛 값으로 안 되돌림) — 12/1 검수 c-2.
+    길의 도착(처음/마지막 · 수)은 같은 기록이 또 와도 셈 — 그 길이 살아 있다는 뜻"""
     if os.path.exists(TRACK_RESET):
         for d in _devices.values():
             d.pop("track", None)
@@ -264,7 +286,7 @@ def _track(dev, via, now_ms, port, dec=None):
     if not isinstance(tr, dict):
         tr = dev["track"] = {"start_ms": now_ms, "paths": {}, "batt": [], "events": []}
         _track_event(tr, now_ms, "start", "시험 기록 시작")
-    mv = (dec or {}).get("batt_mv")
+    mv = (dec or {}).get("batt_mv") if newest else None
     paths = tr.setdefault("paths", {})
     for key in ("mcu", via):
         p = paths.get(key)
@@ -275,26 +297,54 @@ def _track(dev, via, now_ms, port, dec=None):
         elif p.get("last_ms") and now_ms - p["last_ms"] > TRACK_GAP_MS:
             name = {"mcu": "보고 전체", "lora": "LoRa", "lte": "LTE"}[key]
             _track_event(tr, now_ms, key + "_back", f"{name} 다시 들어옴 — {round((now_ms - p['last_ms']) / 60000)}분 끊겼었음")
+        if key == "lte":
+            _track_burst(p, now_ms)
         p["last_ms"] = now_ms
         p["n"] = int(p.get("n") or 0) + 1
         if mv is not None:
             p["mv"] = mv
             p["mv_ms"] = now_ms
-    if port == 1 and dec:
+    if port == 1 and dec and fresh:
         names = set(dec.get("flag_names") or [])
         old = set(tr.get("flags") or [])
         for f, text in (("BOOT", "MCU 다시 켜짐 (BOOT)"), ("BATT_WARN", "셀 낮음 표시 (BATT_WARN)"), ("BATT_QUALITY", "셀 매우 낮음 표시 (BATT_QUALITY)")):
+            if f != "BOOT" and not newest:
+                continue   # 늦게 온 옛 보고 — 셀 표시가 바뀐 것으로 안 봄
             if f in names and (f == "BOOT" or f not in old):
                 ev = tr.get("events") or []
                 if f == "BOOT" and any(e.get("kind") == "boot" and now_ms - e.get("ms", 0) < 120000 for e in ev[-5:]):
                     continue   # 같은 보고가 다른 길로 한 번 더 옴
                 _track_event(tr, now_ms, f.lower(), text)
-        tr["flags"] = sorted(names)
+        if newest:
+            tr["flags"] = sorted(names)
         if mv is not None:
             b = tr.setdefault("batt", [])
             if not b or now_ms - b[-1][0] >= TRACK_BATT_MS:
                 b.append([now_ms, mv])
                 del b[:-TRACK_BATT_MAX]
+
+
+TRACK_BURST_MS = 5 * 60 * 1000    # LTE 도착이 이보다 벌어지면 새 묶음 (12/1 검수 c 참고: 페이지 묶음 판정)
+TRACK_BURST_N = 9                 # 묶음 [시작, 끝] 을 이만큼 둠 → 간격 8개의 가운데 값
+TRACK_HOURLY_MS = 30 * 60 * 1000  # 묶음 간격 가운데 값이 이보다 길고
+TRACK_BURST_LEN_MS = 10 * 60 * 1000   # 묶음 길이 가운데 값이 이보다 짧으면 'LTE 는 시간 묶음으로 옴' (묶음 최대 8분, 켜 둔 빌드는 몇 시간짜리 한 덩어리)
+
+
+def _track_burst(p, now_ms):
+    """LTE 길: 묶음(5분 안에 붙어 온 도착)의 [시작, 끝] 을 모아 간격 가운데 값 burst_gap_ms · hourly 를 둠.
+    페이지가 '다음 묶음 기다림'(70분)을 이것으로 판단 — 시간당 LTE 가 1–2줄뿐이어도 맞게. _track 이 last_ms 를 고치기 전에 부름"""
+    b = p.get("bursts")
+    if not isinstance(b, list):
+        b = p["bursts"] = []
+    if b and p.get("last_ms") and now_ms - p["last_ms"] <= TRACK_BURST_MS:
+        b[-1][1] = now_ms
+        return
+    b.append([now_ms, now_ms])
+    del b[:-TRACK_BURST_N]
+    gaps = sorted(y[0] - x[0] for x, y in zip(b, b[1:]))
+    lens = sorted(x[1] - x[0] for x in b[:-1])        # 끝난 묶음만
+    p["burst_gap_ms"] = gaps[len(gaps) // 2] if gaps else None
+    p["hourly"] = len(gaps) >= 2 and p["burst_gap_ms"] >= TRACK_HOURLY_MS and lens[len(lens) // 2] <= TRACK_BURST_LEN_MS
 
 
 def _ota_log(*a):
@@ -464,6 +514,8 @@ def _ota_up(dev, eui, name, raw, via, now_ms, replies):
         elif dec["state"] == 5 and dec["ver"] == ver:
             if dec["err"] == 3 and dec["run_ver"] == ver:      # 지금 판과 같음 → 더 알릴 것 없음
                 _ota_end(eui, fname, inf, "already", dec, now_ms)
+            elif dec["err"] == 12:                              # 방금 되돌린 판 (계량기가 거절) → 다시 알려 봐야 같음 (12/1 검수 c-9)
+                _ota_end(eui, fname, inf, "rolled_back", dec, now_ms)
             else:
                 fails = st.setdefault("fails", {})
                 fails[ver] = fails.get(ver, 0) + 1
@@ -504,6 +556,19 @@ def _ota_offer_line(eui, now_ms):
 #   - 계량기가 다시 켜져도 순번은 이어짐(app.c 가 링에서 되살림). 순번이 뒤로 갔는데 시각은 새것이거나, 지난 시간으로는 못 갈 만큼
 #     앞으로 뛰면 '순번을 다시 셈'(플래시 지움 · 기기 바꿈)으로 보고 새로 시작 — RTC 시각이 맞을 때만 판단.
 #   - latest.json 기기 칸 ack 에 남김 (다시 켜도 이어 감): s · s_hex · s_ms(바뀐 시각) · sent_s · sent_ms · sent_via · lte · lora · runs · resets
+#     · hold · hold_ms · rx_ms(마지막 도착) · front · front_ms · skips
+#   - 새로 세기 시작한 기기 (처음 · 순번 다시 셈) 에는 바로 안 알림 (12/1 검수 c-1): 계량기는 S 를 'S 이하 다 받음'으로 써서,
+#     서버가 처음 본 순번보다 앞의 밀린 기록(아직 안 보낸 것)까지 받음으로 침. 그래서 hold 동안은 A 를 안 보내고
+#     처음 순번보다 앞의 기록도 runs 앞에 보탬(그 앞이 비면 S 는 거기서 멈춤). 풀림 = 둘 중 하나:
+#       ① 처음 순번보다 앞의 기록이 ACK_HOLD_MS(3시간) 동안 새로 안 옴 — '받음 없음'인 계량기는 안 보낸 기록을 LoRa 20 s 간격 ·
+#          LTE 매시간 묶음으로 오래된 것부터 보내므로, 밀린 것이 있으면 3시간(묶음 3번) 안에 앞의 것이 옴. 연락이 75분 넘게 끊기면 시계를 새로.
+#       ② 처음 받은 순번의 보고 시각이 7일 창(계량기가 다시 보내는 한도)보다 오래됨 — 그 앞은 계량기도 안 보냄.
+#     값: hold 동안 계량기는 전처럼 '송신 끝 = 보냄'으로 돎 (받음 알림이 없을 때 동작). 늦게 풀려도 손해는 다시 보내기가 조금 늘 뿐.
+#   - 빈 칸 건너뛰기 (c-3): 맨 앞 빈 칸(S 바로 뒤)이 연락이 이어진 채 ACK_SKIP_MS(6시간) 동안 그대로면 그 칸은 영영 안 옴으로 보고 건너뜀.
+#     계량기는 S 뒤를 오래된 것부터 다시 보내므로(LTE 묶음 첫 줄 = S 바로 뒤) 보낼 수 있는 기록이면 1–2시간 안에 참.
+#     밀린 것을 다 보내는 동안은 맨 앞 칸이 계속 줄어 시계가 새로 시작됨 → 그동안은 안 건너뜀. 75분 넘게 아무것도 안 오면 시계를 새로.
+#     값 고른 까닭: 짧으면 S 가 빨리 풀려 '다시 보냄 폭주'(LTE 묶음이 시간마다 60줄씩 늘고 LoRa 120개/시간)가 6시간에서 멈춤,
+#     길면 늦게 오는 기록을 받을 틈이 늘지만 폭주도 길어짐. 6시간 = LTE 묶음 6번이 다 그 칸을 못 실은 것.
 # LTE: /lte/<토큰> 대답 본문에 "A,<SSSS>,<CRC-16>" 한 줄 — 1분 보고가 실린 POST 에만, S 가 바뀌었거나 10분 지났을 때.
 # LoRa: 설정 명령(포트 10) 08 SS SS — ChirpStack 큐에 넣는 길이 아직 없어 꺼 둠(ACK_LORA_SEND). 넣을 것은 ack.lora.want 에 남김.
 ACK_CFG = 0x08                    # 설정 명령 08: 받은 순번
@@ -515,6 +580,9 @@ ACK_SLACK_S = 60                  # 다시 셈 판단 여유 — 보고 안 RTC 
 ACK_JUMP_MIN = 1024               # 앞으로 이보다 적게 뛴 것은 다시 셈으로 안 봄 (더 크면 '1초에 1번'보다 빨리 늘었을 때만 다시 셈)
 ACK_RTC_MIN = 1_700_000_000       # 이보다 이른 보고 시각은 RTC 가 안 맞은 것 → 받은 시각을 씀
 ACK_RUNS_MAX = 2000               # 덩어리가 이보다 많으면 두 번째 것을 버림 (빈 칸이 늘어 S 가 늦어질 뿐 · 잘못 알리지는 않음)
+ACK_HOLD_MS = 3 * 3600 * 1000     # 새로 세기 시작한 기기: 처음 순번보다 앞의 기록이 이만큼 안 와야 A 를 알림 (12/1 검수 c-1, 위 설명)
+ACK_SKIP_MS = 6 * 3600 * 1000     # 맨 앞 빈 칸이 연락이 이어진 채 이만큼 그대로면 건너뜀 (c-3)
+ACK_CONTACT_MS = 75 * 60 * 1000   # 이보다 오래 1분 보고가 없다 오면 연락이 끊겼던 것 — hold · 빈 칸 시계를 새로 (LTE 묶음 60분 + 8분 + 여유)
 
 
 def ack_cmd(s):
@@ -529,7 +597,8 @@ def ack_line(s):
 
 
 def _ack_add(ak, seq, t_s, rtc):
-    """순번 하나를 runs 에 보탬. 새로 받은 것이면 True, 다시 셈이면 "reset"."""
+    """순번 하나를 runs 에 보탬. 새로 받은 것이면 True, 다시 셈이면 "reset", 이미 받음이면 "dup",
+    hold 동안 처음 순번보다 앞의 것이면 "back"(runs 앞에 보탬), 셈 밖(창 밖 · 세기 전)이면 False."""
     runs = ak.setdefault("runs", [])
     if not runs:
         runs.append([seq, seq, t_s, t_s])
@@ -540,13 +609,14 @@ def _ack_add(ak, seq, t_s, rtc):
         runs[:] = [[seq, seq, t_s, t_s]]
         return "reset"
     u = top[1] + d
-    if u < runs[0][0]:
+    back = u < runs[0][0]
+    if back and not ak.get("hold"):
         return False                                     # 창 밖으로 넘긴 칸 · 세기 전 것
     i = 0
     while i < len(runs) and runs[i][1] < u:
         i += 1
     if i < len(runs) and runs[i][0] <= u:
-        return False                                     # 이미 받음 (다른 길 · 다시 보냄)
+        return "dup"                                     # 이미 받음 (다른 길 · 다시 보냄)
     left = runs[i - 1] if i > 0 and runs[i - 1][1] == u - 1 else None
     right = runs[i] if i < len(runs) and runs[i][0] == u + 1 else None
     if left and right:
@@ -560,7 +630,7 @@ def _ack_add(ak, seq, t_s, rtc):
         runs.insert(i, [u, u, t_s, t_s])
         if len(runs) > ACK_RUNS_MAX:
             del runs[1]
-    return True
+    return "back" if back else True
 
 
 def _ack_settle(ak, now_ms):
@@ -571,6 +641,16 @@ def _ack_settle(ak, now_ms):
     old = now_ms // 1000 - ACK_WIN_S
     while len(runs) > 1 and runs[1][2] <= old:
         del runs[0]          # 첫 덩어리 뒤 빈 칸이 창 밖 → 다음 덩어리까지 받은 것으로
+    front = [runs[0][1], runs[1][0]] if len(runs) > 1 else None
+    if front != ak.get("front"):
+        ak.update(front=front, front_ms=now_ms)      # 맨 앞 빈 칸이 바뀜(줄었음 · 새로 생김) → 시계 새로
+    elif front and now_ms - (ak.get("front_ms") or now_ms) >= ACK_SKIP_MS:
+        # 12/1 검수 c-3: 연락이 이어진 채 6시간 그대로 → 영영 안 옴으로 봄 (예: 링 저장 실패로 어느 길로도 안 나간 순번)
+        _ota_log(f"받은 순번: #{(front[0] + 1) & 0xFFFF}–#{(front[1] - 1) & 0xFFFF} 이 {ACK_SKIP_MS // 3600000}시간 안 와서 건너뜀")
+        del runs[0]
+        ak["skips"] = int(ak.get("skips") or 0) + 1
+        front = [runs[0][1], runs[1][0]] if len(runs) > 1 else None
+        ak.update(front=front, front_ms=now_ms)
     s = runs[0][1] & 0xFFFF
     if s == ak.get("s"):
         return False
@@ -579,28 +659,61 @@ def _ack_settle(ak, now_ms):
 
 
 def _ack_note(dev, eui, raw, now_ms, via):
-    """1분 보고 하나를 순번 셈에 넣음 (두 길 다, 같은 보고가 두 번 와도 됨). 잠금(_lock) 안에서 부름. 실패해도 받기는 그대로."""
+    """1분 보고 하나를 순번 셈에 넣음 (두 길 다, 같은 보고가 두 번 와도 됨). 잠금(_lock) 안에서 부름. 실패해도 받기는 그대로.
+    _ack_add 의 결과를 돌려줌 (True · "dup" · "back" · "reset" · False, 실패면 None) — "dup" = 이미 받은 순번 (c-2 같은 기록 가리기)."""
     try:
         dec = report_decode.decode(raw)
         ak = dev.get("ack")
         if not isinstance(ak, dict):
             ak = dev["ack"] = {"s": None, "runs": [], "resets": 0}
+            _ack_hold(ak, now_ms)
             for r in dev.get("recent") or []:              # 이 기능 전부터 받던 것으로 채움
                 if r.get("port") == 1 and isinstance(r.get("seq"), int):
                     _ack_put(ak, r["seq"], r.get("unix_s"), r.get("rx_ms") or now_ms)
-        if _ack_put(ak, dec["seq"], dec["unix_s"], now_ms) == "reset":
+        res = _ack_put(ak, dec["seq"], dec["unix_s"], now_ms)
+        if res == "reset":
             ak["resets"] = int(ak.get("resets") or 0) + 1
             ak["reset_ms"] = now_ms
             ak.pop("lte", None)
             ak.pop("lora", None)
+            _ack_hold(ak, now_ms)
             _ota_log(f"받은 순번: {dev.get('name')} 순번을 다시 셈 — #{dec['seq']} 부터 새로")
             if isinstance(dev.get("track"), dict):
                 _track_event(dev["track"], now_ms, "ack_reset", f"1분 보고 순번 다시 셈 (#{dec['seq']} 부터)")
+        if ak.get("rx_ms") is not None and now_ms - ak["rx_ms"] > ACK_CONTACT_MS:
+            ak["front_ms"] = now_ms                          # 연락이 끊겼었음 — 계량기가 다시 보낼 틈이 없었으니 시계 새로
+            if ak.get("hold"):
+                ak["hold_ms"] = now_ms
+        ak["rx_ms"] = now_ms
+        if res == "back":
+            ak["hold_ms"] = now_ms                           # 처음 순번보다 앞의 밀린 기록이 옴 — 더 올 수 있음
         _ack_settle(ak, now_ms)
-        if via == "lora":
+        _ack_release(dev, ak, now_ms)
+        if via == "lora" and not ak.get("hold"):
             _ack_lora(eui, ak, now_ms)
+        return res
     except Exception as e:
         print("받은 순번 셈 실패:", type(e).__name__, e, flush=True)
+        return None
+
+
+def _ack_hold(ak, now_ms):
+    """새로 세기 시작 (c-1): 풀릴 때까지 A 를 안 알림"""
+    if ACK_HOLD_MS > 0:
+        ak.update(hold=True, hold_ms=now_ms)
+
+
+def _ack_release(dev, ak, now_ms):
+    """hold 풀기 (c-1): 앞의 기록이 3시간 새로 안 옴 · 또는 처음 순번이 7일 창보다 오래됨"""
+    if not ak.get("hold"):
+        return
+    runs = ak.get("runs") or []
+    old = bool(runs) and runs[0][2] <= now_ms // 1000 - ACK_WIN_S
+    if now_ms - (ak.get("hold_ms") or now_ms) < ACK_HOLD_MS and not old:
+        return
+    ak.pop("hold", None)
+    ak.pop("hold_ms", None)
+    _ota_log(f"받은 순번: {dev.get('name')} 셈이 자리 잡음 — 이제 S 를 알림 (S #{ak.get('s')})")
 
 
 def _ack_put(ak, seq, unix_s, rx_ms):
@@ -622,8 +735,8 @@ def _ack_lte_reply(euis, replies, now_ms):
     with _lock:
         dev = _devices.get(euis[0]) or {}
         ak = dev.get("ack")
-        if not isinstance(ak, dict) or ak.get("s") is None:
-            return
+        if not isinstance(ak, dict) or ak.get("s") is None or ak.get("hold"):
+            return                         # hold (c-1): 새로 세기 시작한 기기엔 아직 안 알림
         last = ak.get("lte") or {}
         if last.get("s") == ak["s"] and 0 <= now_ms - (last.get("ms") or 0) < ACK_LTE_GAP_MS:
             return
@@ -734,12 +847,27 @@ def handle_event(event, body, now_ms=None, via="lora", replies=None):
         best = max(rx, key=lambda r: r.get("rssi", -999)) if rx else {}
         row = {"rx_ms": now_ms, "fcnt": _pick(body, "fCnt", "f_cnt"), "port": port, "dr": _pick(body, "dr"),
                "rssi": best.get("rssi"), "snr": best.get("snr"), "hex": raw.hex(), "via": via, via + "_ms": now_ms}
+        # 1분 보고: 같은 기록 = (순번, 보고 시각) (12/1 검수 c-2). recent 에 있으면 그 줄, 없어도 순번 셈이 '이미 받음'이면 옛 기록
+        dec1 = hit = None
+        old_dup = False
+        if port == 1:
+            try:
+                dec1 = report_decode.decode(raw)
+            except ValueError:
+                dec1 = None                       # 아래 row.update 에서 전처럼 버림
+            if dec1 is not None:
+                hit = _min_same(dev["recent"], dec1)
+        res = _ack_note(dev, eui, raw, now_ms, via) if port == 1 else None   # 받은 순번 알림 (12/1 유섭님)
+        if dec1 is not None and hit is None and res == "dup":
+            # recent(4시간) 밖의 옛 기록 — 같은 순번이 다른 시각으로 recent 에 있으면(이상한 경우) 새 기록으로 둠
+            old_dup = not any(r.get("port") == 1 and r.get("seq") == dec1["seq"] for r in dev["recent"])
+        fresh = hit is None and not old_dup
+        newest = dec1 is not None and fresh and _min_newer(dec1, dev.get("last"), res == "reset")
         try:
-            _track(dev, via, now_ms, port, report_decode.decode(raw) if port == 1 else None)
+            if port != 1 or dec1 is not None:    # 못 푼 1분 보고는 전처럼 추적에도 안 넣음
+                _track(dev, via, now_ms, port, dec1, fresh=fresh, newest=newest)
         except Exception as e:  # 추적이 받기를 막지 않게
             print("추적 기록 실패:", e, flush=True)
-        if port == 1:
-            _ack_note(dev, eui, raw, now_ms, via)   # 받은 순번 알림 (12/1 유섭님)
         if port == ota_srv.PORT:
             # 원격 갱신: 줄 달라 · 상태. 화면 로그는 _ota_up 이 찍음. 형식이 틀려도 같은 POST 의 다른 줄은 그대로 받음
             try:
@@ -751,24 +879,37 @@ def handle_event(event, body, now_ms=None, via="lora", replies=None):
                 dev["rx_total"] = int(dev.get("rx_total") or 0) + 1
                 _save(now_ms)
             return None
-        if port in (1, 5):
+        if port == 1 and not fresh:
+            # 이미 받은 1분 보고가 또 옴 (다른 길 · LoRa 다시 보냄 · 매시간 LTE 묶음): 도착 시각만 보탬.
+            # last · recent 는 그대로, CSV 는 그 길로 처음 온 한 번만 (길마다 파일이 따로라 다른 길이면 그 파일에 한 줄), 추적 사건도 안 냄
+            if hit is not None and hit.get(via + "_ms") is None:
+                hit[via + "_ms"] = now_ms
+                if via == "lora":   # LTE 로 먼저 온 줄에 전파 정보를 채움
+                    hit.update({k: row[k] for k in RADIO_KEYS})
+                last = dev.get("last")
+                if isinstance(last, dict) and last is not hit and last.get("seq") == hit.get("seq") and last.get("unix_s") == hit.get("unix_s"):
+                    last.update({k: hit.get(k) for k in (via + "_ms",) + (RADIO_KEYS if via == "lora" else ())})   # 다시 켠 뒤엔 다른 객체
+                dev["rx_total"] = int(dev.get("rx_total") or 0) + 1
+                _csv(dict(hit, rx_ms=now_ms), eui, name, via)
+            else:
+                dev["dup_total"] = int(dev.get("dup_total") or 0) + 1   # 같은 길로 또 옴 · recent 밖 옛 기록
+            _save(now_ms)
+            return None
+        if port == 5:
             # 두 길로 보내는 시험: 같은 보고가 다른 길로 먼저 와 있으면 새 줄을 안 만들고 도착 시각만 보탬
-            hit = _other_path(dev["recent"] if port == 1 else dev.setdefault("live", []), row, via, now_ms,
-                              MERGE_MIN_MS if port == 1 else MERGE_LIVE_MS)
+            hit = _other_path(dev.setdefault("live", []), row, via, now_ms, MERGE_LIVE_MS)
             if hit is not None:
                 if hit != "dup":
                     if via == "lora":   # LTE 로 먼저 온 줄에 전파 정보를 채움
                         hit.update({k: row[k] for k in ("fcnt", "dr", "rssi", "snr")})
                     dev["rx_total"] = int(dev.get("rx_total") or 0) + 1
-                    if port == 5:
-                        _csv_live(dict(hit, rx_ms=now_ms), eui, name, via)
-                    else:
-                        _csv(dict(hit, rx_ms=now_ms), eui, name, via)
+                    _csv_live(dict(hit, rx_ms=now_ms), eui, name, via)
                     _save(now_ms)
                 return None
         if port == 1:
             row.update(report_decode.decode(raw))
-            dev["last"] = row
+            if newest:
+                dev["last"] = row          # 늦게 처음 온 옛 보고(밀린 것)는 recent · CSV 에만 — last 는 뒤로 안 감 (c-2)
             dev["recent"].append(row)
             del dev["recent"][:-RECENT_MAX]
             _csv(row, eui, name, via)

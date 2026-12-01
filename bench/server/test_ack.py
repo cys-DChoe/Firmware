@@ -53,6 +53,8 @@ ota_srv = _load("ota_srv")
 report_decode = _load("report_decode")
 lora_rx = _load("lora_rx")
 assert os.path.dirname(os.path.abspath(lora_rx.__file__)) == SRV and lora_rx.OTA_DIR == OTA_DIR
+HOLD_MS = getattr(lora_rx, "ACK_HOLD_MS", 3 * 3600 * 1000)
+lora_rx.ACK_HOLD_MS = 0   # 아래 옛 시험은 처음 보는 기기에도 A 를 바로 — 3시간 기다림(12/1 검수 c-1)은 test_hold_* 에서 되살려 봄
 
 T0 = 1_800_000_000_000
 S = 1000
@@ -363,6 +365,117 @@ def test_lora():
     assert lora_rx.ACK_LORA_SEND is False
 
 
+def test_hold_fresh():
+    """12/1 검수 c-1: 새로 세기 시작한 기기엔 바로 A 를 안 냄 — 밀린 기록이 앞에 있을 수 있음.
+    LoRa · LTE 가 100분 죽었다 살아남 → 방금 만든 #200 이 먼저 닿음 → 밀린 #101–#199 가 오래된 것부터 옴 (#150 은 길에서 빠짐)"""
+    lora_rx.ACK_HOLD_MS = HOLD_MS
+    try:
+        eui = "70b3d57ed006000b"
+        t = T0
+        assert up_lte(t, eui, 200) == []                           # 옛 코드: A(200) → 계량기가 #101–#199 를 '받음'으로 침
+        assert ack(eui)["hold"] is True and ack(eui)["s"] == 200
+        k = 0
+        for seq in range(101, 200):
+            if seq != 150:
+                up_lora(t + (k + 1) * 20 * S, eui, seq, made_ms=t - (200 - seq) * MIN)
+            k += 1
+        back0 = t + 20 * S        # 처음 순번(#200)보다 앞의 기록이 마지막으로 온 때 = #101 (그 뒤 것은 빈 칸을 채움)
+        a = ack(eui)
+        assert [r[:2] for r in a["runs"]] == [[101, 149], [151, 200]] and a["s"] == 149 and a["hold"]
+        # 다시 켜도 hold 는 이어 감
+        lora_rx._devices.clear()
+        lora_rx._load()
+        assert ack(eui)["hold"] is True
+        seq = 201
+        for m in range(30, 211, 30):                               # 30분마다 LTE (연락은 이어짐)
+            now = back0 + m * MIN
+            got = up_lte(now, eui, seq)
+            seq += 1
+            if now - back0 < 3 * 60 * MIN:
+                assert got == [] and ack(eui)["hold"], (m, got)
+            else:
+                assert got == [A(149)] and "hold" not in ack(eui), (m, got)    # 3시간 조용 → S = 빈 칸 앞 (#150 부터 다시 보내게)
+                break
+        assert up_lora(now + 1 * MIN, eui, 150, made_ms=t - 50 * MIN) is not None
+        assert ack(eui)["s"] == seq - 1
+        # 순번 다시 셈(플래시 지움) → 다시 hold
+        assert up_lte(now + 2 * MIN, eui, 0, flags=BOOT) == []
+        assert ack(eui)["hold"] is True and ack(eui)["resets"] == 1
+    finally:
+        lora_rx.ACK_HOLD_MS = 0
+
+
+def test_hold_contact():
+    """c-1: hold 동안 연락이 75분 넘게 끊겼다 오면 3시간을 새로 셈 (그동안 계량기가 밀린 것을 보낼 틈이 없었음)"""
+    lora_rx.ACK_HOLD_MS = HOLD_MS
+    try:
+        eui = "70b3d57ed006000c"
+        t = T0
+        assert up_lte(t, eui, 500) == []
+        for i, m in enumerate((30, 60, 90, 120)):
+            assert up_lte(t + m * MIN, eui, 501 + i) == []
+        assert up_lte(t + 200 * MIN, eui, 505) == []               # 80분 끊김 뒤 — 옛 코드 시계대로면 여기서 풀렸을 것
+        for i, m in enumerate(range(230, 380, 30)):
+            assert up_lte(t + m * MIN, eui, 506 + i) == [], m
+        assert up_lte(t + 380 * MIN, eui, 511) == [A(511)]
+        # 처음 받은 순번의 보고 시각이 7일 창보다 오래됨 → 바로 풀림 (그 앞은 계량기도 안 보냄)
+        eui = "70b3d57ed006000d"
+        up_lora(t, eui, 10, made_ms=t - 7 * DAY - 5 * MIN)
+        assert "hold" not in ack(eui)
+        assert up_lte(t + 1 * MIN, eui, 11) == [A(11)]
+    finally:
+        lora_rx.ACK_HOLD_MS = 0
+
+
+def test_skip_gap():
+    """c-3: 순번 하나가 영영 빔 (링 저장 실패) — 연락이 이어진 채 6시간 그대로면 건너뜀 (옛 코드는 7일 동안 S 가 멈춰 다시 보냄 폭주)"""
+    eui = "70b3d57ed006000e"
+    t = T0
+    for k in range(10):
+        up_lora(t + k * MIN, eui, k)
+    jumped = None
+    for k in range(11, 11 + 6 * 60 + 5):                           # #10 은 안 옴
+        up_lora(t + k * MIN, eui, k)
+        if ack(eui)["s"] != 9:
+            jumped = k
+            break
+    assert jumped == 11 + 6 * 60, jumped                           # 빈 칸이 생긴 뒤(#11 도착) 6시간째
+    assert ack(eui)["s"] == jumped and ack(eui)["skips"] == 1 and len(ack(eui)["runs"]) == 1
+    assert up_lte(t + (jumped + 1) * MIN, eui, jumped + 1) == [A(jumped + 1)]
+
+
+def test_skip_drain():
+    """c-3: 긴 끊김 뒤 밀린 것을 오래된 것부터 보내는 동안(6시간 넘게)은 맨 앞 칸이 계속 줄어 안 건너뜀"""
+    eui = "70b3d57ed006000f"
+    t = T0
+    for k in range(10):
+        up_lora(t + k * MIN, eui, k)
+    t1 = t + 401 * MIN                                             # #10–#400 은 끊긴 동안 만든 것
+    for k in range(420):
+        now = t1 + k * MIN
+        up_lora(now, eui, 401 + k)                                 # 새 보고
+        if k < 391:
+            up_lora(now + 30 * S, eui, 10 + k, made_ms=t + (10 + k) * MIN)   # 밀린 것 (다시 보냄, 1분에 하나)
+            assert ack(eui)["s"] == (10 + k if k < 390 else 401 + k), (k, ack(eui)["s"])   # 늘 빈 칸 바로 앞 — 아직 안 온 것을 '받음'으로 안 침
+    assert ack(eui)["s"] == 401 + 419 and not ack(eui).get("skips")
+
+
+def test_skip_contact():
+    """c-3: 빈 칸이 생긴 뒤 연락이 끊겼던 시간은 안 셈 — 다시 들어온 뒤 6시간 기회를 줌"""
+    eui = "70b3d57ed0060010"
+    t = T0
+    for k in range(10):
+        up_lora(t + k * MIN, eui, k)
+    for k in range(11, 311):                                       # 5시간
+        up_lora(t + k * MIN, eui, k)
+    assert ack(eui)["s"] == 9
+    for k in range(311, 311 + 361):                                # 2시간 끊긴 뒤 다시 6시간 (끊긴 시간까지 셌다면 돌아오자마자 건너뜀)
+        up_lora(t + (k + 120) * MIN, eui, k)
+        if k < 311 + 360:
+            assert ack(eui)["s"] == 9, k
+    assert ack(eui)["s"] == 311 + 360                              # 돌아온 #311 뒤 6시간째
+
+
 def post(port, path, body):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     c.request("POST", path, body=body.encode("ascii"), headers={"User-Agent": "gm"})
@@ -415,6 +528,11 @@ def main():
         step("원격 갱신 C · F 줄과 같이", test_coexist_ota)
         step("LoRa 08 SS SS (꺼 둠 · 간격)", test_lora)
         step("HTTP 대답 · latest.json", test_http)
+        step("새로 세기 시작한 기기 · 밀린 기록 → 3시간 뒤 알림 (c-1)", test_hold_fresh)
+        step("hold 중 연락 끊김 · 7일 창 (c-1)", test_hold_contact)
+        step("영영 빈 순번 6시간 뒤 건너뜀 (c-3)", test_skip_gap)
+        step("밀린 것 보내는 동안은 안 건너뜀 (c-3)", test_skip_drain)
+        step("끊긴 시간은 빈 칸 시계에 안 셈 (c-3)", test_skip_contact)
         assert REPO_TOKEN_WAS or not os.path.exists(REPO_TOKEN), "저장소에 lte_token.txt 가 생김"
     finally:
         if OWN_TMP:

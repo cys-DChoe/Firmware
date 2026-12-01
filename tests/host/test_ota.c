@@ -333,6 +333,29 @@ int main(int argc, char **argv)
         ok("이미 끝난 것은 그대로", o.err == OTA_E_ABORT);
     }
 
+    {   /* 되돌린 판 거절 (12/1 검수 c-9) */
+        reset_fl();
+        ota_init(&o, &OPS, 2u, 0x11111111u);
+        ota_refuse(&o, 0x12345678u);
+        ok("c-9 되돌린 판을 또 알리면 거절 (까닭 12) · 아무것도 안 지움", ota_begin(&o, 0x12345678u, (uint32_t)n, 2u, now) == OTA_E_ROLLED &&
+           o.state == OTA_IDLE && F.erases == 0);
+        ok("c-9 더 옛 판 · 같은 판은 그대로 까닭 3", ota_begin(&o, 0x11111111u, (uint32_t)n, 2u, now) == OTA_E_VERSION);
+        ok("c-9 다른 새 판은 받음", ota_begin(&o, 0x12345679u, (uint32_t)n, 2u, now) == OTA_E_NONE && o.state == OTA_ERASE);
+        ota_abort(&o, OTA_E_ABORT);
+        ok("c-9 받기를 새로 시작해도 거절할 판은 그대로", o.refuse_ver == 0x12345678u &&
+           ota_begin(&o, 0x12345678u, (uint32_t)n, 2u, now) == OTA_E_ROLLED);
+        ok("c-9 이름", strcmp(ota_err_name(OTA_E_ROLLED), "방금 되돌린 판") == 0);
+    }
+    {   /* 시험 기한 (12/1 검수 c-8) */
+        ok("c-8 10분 전엔 보고가 나가도 기다림", ota_trial_check(OTA_CONFIRM_S - 1u, true) == OTA_TRIAL_WAIT);
+        ok("c-8 10분 · 보고 나감 → 확정", ota_trial_check(OTA_CONFIRM_S, true) == OTA_TRIAL_CONFIRM);
+        ok("c-8 보고가 안 나가면 30분 전까진 기다림", ota_trial_check(OTA_CONFIRM_S, false) == OTA_TRIAL_WAIT &&
+           ota_trial_check(OTA_TRIAL_MAX_S - 1u, false) == OTA_TRIAL_WAIT);
+        ok("c-8 30분까지 보고 못 냄 → 다시 켬 (켠 횟수가 세어져 되돌림으로)", ota_trial_check(OTA_TRIAL_MAX_S, false) == OTA_TRIAL_RESET &&
+           ota_trial_check(OTA_TRIAL_MAX_S * 10u, false) == OTA_TRIAL_RESET);
+        ok("c-8 기한 넘어서라도 보고가 나갔으면 확정", ota_trial_check(OTA_TRIAL_MAX_S + 5u, true) == OTA_TRIAL_CONFIRM);
+    }
+
     printf("%d / %d 통과\n", g_pass, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;
 }

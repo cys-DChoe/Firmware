@@ -72,13 +72,18 @@ ota_err_t ota_begin(ota_t *o, uint32_t ver, uint32_t size, uint8_t board, uint32
     if (ver <= o->run_ver) {
         return OTA_E_VERSION;           /* 판 번호 = 빌드 시각이라 새 판일수록 큼. 서명된 옛 판으로 되돌리기도 막음 (12/1 검수) */
     }
+    if (o->refuse_ver != 0u && ver == o->refuse_ver) {
+        return OTA_E_ROLLED;            /* 방금 되돌린 판: 또 받으면 0.4 MB 받고 바꾸고 또 되돌림 (12/1 검수 c-9) */
+    }
     if (size <= OTA_TRAILER_LEN || size > OTA_MAX_SIZE || size % OTA_LINE_BYTES != 0u) {
         return OTA_E_SIZE;
     }
     const ota_ops_t *ops = o->ops;
     const uint8_t bd = o->board;
     const uint32_t rv = o->run_ver;
+    const uint32_t refuse = o->refuse_ver;
     ota_init(o, ops, bd, rv);
+    o->refuse_ver = refuse;
     o->ver = ver;
     o->size = size;
     o->lines = (uint16_t)(size / OTA_LINE_BYTES);
@@ -86,6 +91,19 @@ ota_err_t ota_begin(ota_t *o, uint32_t ver, uint32_t size, uint8_t board, uint32
     o->t_prog = now_s;
     o->t_begin = now_s;
     return OTA_E_NONE;
+}
+
+void ota_refuse(ota_t *o, uint32_t ver)
+{
+    o->refuse_ver = ver;
+}
+
+ota_trial_t ota_trial_check(uint32_t up_s, bool sent)
+{
+    if (sent && up_s >= OTA_CONFIRM_S) {
+        return OTA_TRIAL_CONFIRM;
+    }
+    return up_s >= OTA_TRIAL_MAX_S ? OTA_TRIAL_RESET : OTA_TRIAL_WAIT;
 }
 
 void ota_abort(ota_t *o, ota_err_t why)
@@ -281,6 +299,7 @@ const char *ota_err_name(ota_err_t e)
     case OTA_E_SIG: return "서명 틀림";
     case OTA_E_STALL: return "줄이 안 옴 · 시간 넘김";
     case OTA_E_ABORT: return "그만둠";
+    case OTA_E_ROLLED: return "방금 되돌린 판";
     default: return "?";
     }
 }

@@ -26,6 +26,7 @@
 #define MK_STATE_MASK  0x00000300u
 #define MK_TRIAL       0x00000100u
 #define MK_ROLLED      0x00000200u
+#define MK_NOTED       0x00000400u     /* 되돌림을 이미 알림 — 그 판(BKP5R)은 계속 거절만 (12/1 검수 c-9) */
 #define MK_BOOTS_MASK  0x000000FFu
 
 #define RAM_BASE       0x20000000u
@@ -89,22 +90,38 @@ static int swap_program(bool swap)
 
 ota_boot_t ota_stm32_boot(void)
 {
-    ota_boot_t r = {OTA_BOOT_NORMAL, 0u, 0u, false};
+    ota_boot_t r = {0};
+    r.kind = OTA_BOOT_NORMAL;
     bkp_access();
     const uint32_t m = TAMP->BKP4R;
-    if ((m & MK_MAGIC_MASK) != MK_MAGIC) {
-        return r;                               /* 표식 없음 — 보통 켜짐 */
-    }
     const uint32_t ver = TAMP->BKP5R;
     const bool swapped = nv_edata_swapped();
+    if ((m & MK_MAGIC_MASK) != MK_MAGIC) {
+        if (m != 0u) {
+            TAMP->BKP4R = 0u;                   /* 깨진 값 → 버림 · 한 번만 알림 (12/1 검수 c 진단) */
+            r.drop = OTA_DROP_MAGIC;
+            r.drop_mk = m;
+            r.drop_ver = ver;
+            r.drop_swapped = swapped;
+        }
+        return r;                               /* 표식 없음 — 보통 켜짐 */
+    }
     if ((m & MK_STATE_MASK) == MK_ROLLED) {
-        TAMP->BKP4R = 0u;                       /* 한 번만 알림 */
+        r.refuse_ver = ver;                     /* 되돌린 판은 계속 거절 (12/1 검수 c-9) */
+        if ((m & MK_NOTED) != 0u) {
+            return r;                           /* 이미 알림 — 보통 켜짐 */
+        }
+        TAMP->BKP4R = MK_MAGIC | MK_ROLLED | MK_NOTED;   /* 한 번만 알림 */
         r.kind = OTA_BOOT_ROLLED;
         r.ver = ver;
         return r;
     }
     if ((m & MK_STATE_MASK) != MK_TRIAL || ((m & MK_SWAP) != 0u) != swapped) {
         TAMP->BKP4R = 0u;                       /* 은행이 안 바뀐 채 남은 표식 (바꾸다 리셋됨) · 모르는 값 → 버림 */
+        r.drop = (m & MK_STATE_MASK) != MK_TRIAL ? OTA_DROP_STATE : OTA_DROP_SWAP;   /* 버린 값을 남겨 main 이 로그 · 서버로 (12/1 검수 c 진단) */
+        r.drop_mk = m;
+        r.drop_ver = ver;
+        r.drop_swapped = swapped;
         return r;
     }
     uint32_t boots = (m & MK_BOOTS_MASK) + 1u;

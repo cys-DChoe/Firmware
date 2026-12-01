@@ -48,14 +48,19 @@ def _load():
     return _cache["data"], m
 
 
+def _seen_ms(r):
+    """줄이 마지막으로 바뀐 시각 — 같은 보고가 나중에 다른 길로 오면 수신기가 옛 줄에 도착 시각(lora_ms · lte_ms)만 보탬 (12/1 검수 c-2)"""
+    return max(r.get("rx_ms") or 0, r.get("lora_ms") or 0, r.get("lte_ms") or 0)
+
+
 def _slim(rows, keys, since_ms, cap):
-    out = [{k: r.get(k) for k in keys} for r in (rows or []) if isinstance(r, dict) and (r.get("rx_ms") or 0) > since_ms]
+    out = [{k: r.get(k) for k in keys} for r in (rows or []) if isinstance(r, dict) and _seen_ms(r) > since_ms]
     return out[-cap:]
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def get_meter(since_ms: int = 0) -> dict:
-    """계량기 LoRa 보고. since_ms 보다 뒤에 받은 것만 (0 이면 최근 것 전부 — 1분 보고 4시간 · 5초 보고 30분).
+    """계량기 LoRa 보고. since_ms 보다 뒤에 받은(또는 다른 길로 또 온) 것만 (0 이면 최근 것 전부 — 1분 보고 4시간 · 5초 보고 30분).
     devices{devEui: {name, last(마지막 1분 보고), recent[1분 보고], live[5초 빠른 보고], lte(마지막 LTE 시험), lte_hist[],
     counts(횟수 보고), cal(교정값 보고), joined_ms, rx_total, track(장시간 시험 추적),
     events[이벤트 기록 — 조리 · 고갈 · 방출 · 누설, 시작 시각 순, since_ms 와 상관없이 최근 100개]}} — 각 줄의 rx_ms 는 맥이 받은 시각(ms).
