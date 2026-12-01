@@ -242,6 +242,7 @@
     .cad-tbl td.st { max-width: none; }
   }
   .pa-tbl td.miss { color: var(--bad); }
+  .cap-in { width: 5.2em; font: inherit; font-weight: 600; color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 0 4px; }
   /* LoRa 사양 (12/1) — 주기 정리 표와 같은 모양 */
   #lspec tbody th { font-size: 12px; font-weight: 600; color: var(--muted); }
   #lspec td:last-child { width: 120px; font-size: 12px; color: var(--muted); }
@@ -474,7 +475,7 @@
     <div class="lora-tiles">
       <div class="tile"><p class="eyebrow">누적 · 표준상태</p><div class="tv num"><span id="lo-total">—</span><small>NL</small></div><p class="ts num">유량 <b id="lo-flow">—</b> NL/h · 실제 부피 <b id="lo-m3">—</b> L</p></div>
       <div class="tile"><p class="eyebrow">차압</p><div class="tv num"><span id="lo-dp">—</span><small>Pa</small></div><p class="ts num">정압 <b id="lo-pg">—</b> Pa · 가스 <b id="lo-t">—</b> °C · 함체 <b id="lo-box">—</b> °C</p></div>
-      <div class="tile"><p class="eyebrow">배터리</p><div class="tv num"><span id="lo-batt">—</span><small>V</small></div><p class="ts num">신호 <b id="lo-rssi">—</b> dBm · SNR <b id="lo-snr">—</b> dB</p></div>
+      <div class="tile"><p class="eyebrow">배터리</p><div class="tv num"><span id="lo-batt">—</span><small>V</small></div><p class="ts num">잔량 <b id="lo-soc">—</b> · <b id="lo-mah">—</b> / <input id="lo-cap" class="cap-in num" type="number" inputmode="numeric" min="100" max="100000" step="100" value="5100" aria-label="배터리 총용량 mAh (바꿀 수 있음)"> mAh</p><p class="ts num">신호 <b id="lo-rssi">—</b> dBm · SNR <b id="lo-snr">—</b> dB</p></div>
       <div class="tile"><p class="eyebrow">보고 번호</p><div class="tv num"><span id="lo-seq">—</span></div><p class="ts num" id="lo-sub">마지막 보고 기준</p></div>
     </div>
     <ul class="lora-flags" id="lo-flags" aria-label="계량기 상태"></ul>
@@ -557,6 +558,19 @@ function meterApp(P, cfg) {
   const LIVE_KEEP = 720, MIN_KEEP = 240;   /* 페이지가 쥐고 있는 보고 수 (5초 1시간 · 1분 4시간) */
   const SHARED_DOC = cfg.shared, TIMER_DOC = cfg.timer, CMD_DOC = cfg.cmd;
   const $ = (id) => document.getElementById(P + id);
+  /* 배터리 잔량 (12/1): 리튬이온 1S(18650 2개 병렬, 충전 IC BQ25185) 쉬는 전압 → % 표, 사이는 직선으로. 충전 전류를 못 읽어 전압으로만 추정 — 대략 ±20 %.
+   * 0 % = 3.27 V (계량기는 3.25 V 아래면 송신을 멈춤). 총용량은 칸에서 바꿈 (보는 사람 브라우저에만 저장) */
+  const SOC_V = [4200, 4150, 4110, 4080, 4020, 3980, 3950, 3910, 3870, 3850, 3840, 3820, 3800, 3790, 3770, 3750, 3730, 3710, 3690, 3610, 3270];
+  const socPct = (mv) => {
+    if (typeof mv !== "number" || !(mv > 0)) return null;
+    if (mv >= SOC_V[0]) return 100;
+    for (let i = 1; i < SOC_V.length; i++) {
+      if (mv >= SOC_V[i]) return 100 - 5 * i + 5 * (mv - SOC_V[i]) / (SOC_V[i - 1] - SOC_V[i]);
+    }
+    return 0;
+  };
+  let capMah = 5100, capBound = false;    /* 시험 배터리: KC 18650 1S2P 3.7 V 5100 mAh (ZM18650-2600-KC01-1S2P, 2600 mAh 셀 2개 병렬 · 과방전 보호 내장) — 구매 요청서 */
+  try { const v = Number(localStorage.getItem(cfg.ls + ".cap2")); if (v >= 100 && v <= 100000) capMah = v; } catch (e) { /* 저장소 없음 */ }
   const num0 = (v) => typeof v === "number" && isFinite(v);
 
   /* 채널: fast = 빠른 보고가 있으면 5초 점(없으면 1분 보고), slow = 늘 1분 보고에서.
@@ -1095,6 +1109,26 @@ function meterApp(P, cfg) {
     $("lo-box").textContent = num(Lm.box_c, 1);   /* 1분 보고 v3 (12/1): 기압계 칩 온도, 없으면 — */
     $("lo-m3").textContent = typeof Lm.total_m3 === "number" ? L(Lm.total_m3, 1) : "—";
     $("lo-batt").textContent = typeof Lm.batt_mv === "number" ? (Lm.batt_mv / 1000).toFixed(2) : "—";
+    {
+      const capEl = $("lo-cap");
+      if (capEl && !capBound) {
+        capBound = true;
+        capEl.value = String(capMah);
+        capEl.addEventListener("change", () => {
+          const v = Math.round(Number(capEl.value));
+          if (v >= 100 && v <= 100000) {
+            capMah = v;
+            try { localStorage.setItem(cfg.ls + ".cap2", String(v)); } catch (e) { /* 저장 안 돼도 됨 */ }
+          } else {
+            capEl.value = String(capMah);
+          }
+          renderAll();
+        });
+      }
+      const soc = socPct(Lm.batt_mv);
+      $("lo-soc").textContent = soc == null ? "—" : "약 " + Math.round(soc) + " %";
+      $("lo-mah").textContent = soc == null ? "—" : Math.round(capMah * soc / 100).toLocaleString("ko-KR");
+    }
     $("lo-rssi").textContent = num(Lm.rssi, 0);
     $("lo-snr").textContent = num(Lm.snr, 1);
     $("lo-seq").textContent = typeof Lm.seq === "number" ? "#" + Lm.seq : "—";
@@ -1279,7 +1313,9 @@ function meterApp(P, cfg) {
     const mvNow = P.mcu && typeof P.mcu.mv === "number" ? P.mcu.mv : b.length ? b[b.length - 1][1] : null;
     $("en-mv").textContent = mvNow == null ? "—" : (mvNow / 1000).toFixed(2);
     const mv0 = b.length ? b[0][1] : null;
-    $("en-mv-sub").textContent = mv0 == null ? "—" : "시작 " + (mv0 / 1000).toFixed(2) + " V · " + (mvNow != null ? ((mvNow - mv0) >= 0 ? "+" : "") + (mvNow - mv0) + " mV" : "");
+    const socNow = socPct(mvNow);
+    $("en-mv-sub").textContent = (mv0 == null ? "—" : "시작 " + (mv0 / 1000).toFixed(2) + " V · " + (mvNow != null ? ((mvNow - mv0) >= 0 ? "+" : "") + (mvNow - mv0) + " mV" : "")) +
+      (socNow == null ? "" : " · 잔량 약 " + Math.round(socNow) + " % (" + Math.round(capMah * socNow / 100).toLocaleString("ko-KR") + " / " + capMah.toLocaleString("ko-KR") + " mAh)");
     let rate = null;
     if (b.length >= 2) {
       const tail = b.filter((p) => p[0] >= b[b.length - 1][0] - 6 * 3600000);
