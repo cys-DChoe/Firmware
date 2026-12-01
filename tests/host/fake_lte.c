@@ -245,13 +245,21 @@ static int w(void *ctx, const char *s, size_t n)
             if (--f->raw_left == 0) {
                 if (f->send_fail) {
                     say(f, "\r\nSEND FAIL\r\n");
+                } else if (f->dead_conn) {
+                    say(f, "\r\nSEND OK\r\n");     /* 모듈은 보냈다고 하지만 어디에도 안 닿음 */
                 } else {
                     say(f, "\r\nSEND OK\r\n");
                     f->posts++;
                     const char *body = strstr(f->req, "\r\n\r\n");
                     for (const char *p = body; p != NULL && (p = strstr(p, ",")) != NULL; p++) {
                         if (p[1] == '1' && p[2] == ',') f->lines_p1++;
-                        if (p[1] == '5' && p[2] == ',') f->lines_p5++;
+                        if (p[1] == '5' && p[2] == ',') {
+                            f->lines_p5++;
+                            if (p[3] >= '0' && p[3] <= '9' && p[4] >= '0' && p[4] <= '9') {
+                                const int k = (p[3] - '0') * 10 + (p[4] - '0');
+                                if (k < 32) f->got_mask |= 1u << k;
+                            }
+                        }
                     }
                     if (f->resp_due++ == 0) {
                         f->resp_at = T(f) + f->resp_delay;
@@ -364,4 +372,9 @@ void fake_lte_io(fake_lte_t *f, lte_io_t *o)
     o->status = st;
     o->io_on = io;
     o->ctx = f;
+}
+
+void fake_lte_urc(fake_lte_t *f, const char *s)
+{
+    say(f, s);
 }

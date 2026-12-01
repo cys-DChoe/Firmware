@@ -316,8 +316,8 @@ int main(void)
 
     printf("보고 연결: 줄이 넘치면 오래된 것부터 버림\n");
     F.no_reply = true;                               /* 대답이 없어 보내기가 밀림 */
-    for (int i = 0; i < 8; i++) { char t[80]; snprintf(t, sizeof(t), "8992A03278A79D8B,5,%02d00DD00000000000000000000F2000A0000000000", i); lte_link_put(&L, t, strlen(t)); now++; lte_step(&L, now); }
-    ok("칸(256 B)을 안 넘김 · 버린 줄을 셈", L.tx_len <= LTE_LINK_BUF && L.link_dropped > 0u);
+    for (int i = 0; i < 12; i++) { char t[80]; snprintf(t, sizeof(t), "8992A03278A79D8B,5,%02d00DD00000000000000000000F2000A0000000000", i); lte_link_put(&L, t, strlen(t)); now++; lte_step(&L, now); }
+    ok("칸(640 B)을 안 넘김 · 버린 줄을 셈", L.tx_len <= LTE_LINK_BUF && L.link_dropped > 0u);
     ok("남은 맨 앞 줄이 온전함 (줄 머리에서 시작)", strncmp(L.tx, "8992A03278A79D8B,5,", 19) == 0);
     printf("       (버린 줄 %lu)\n", (unsigned long)L.link_dropped);
 
@@ -328,7 +328,7 @@ int main(void)
     F.no_reply = false;
     for (int i = 0; i < 20; i++) { now++; lte_step(&L, now); }
     ok("대답이 돌아오면 다시 정상", lte_link_up(&L) && L.awaiting == 0u);
-    ok("대답 못 받고 남은 줄을 다시 연 뒤 보냄 (마지막 줄 07 이 나감) · 칸 비움", strstr(F.req, ",5,0700DD") != NULL && L.tx_len == 0u &&
+    ok("대답 못 받고 남은 줄을 다시 연 뒤 보냄 (마지막 줄 11 이 나감) · 칸 비움", strstr(F.req, ",5,1100DD") != NULL && L.tx_len == 0u &&
        L.tx_sent == 0u);
 
     printf("보고 연결: 대답 없이 닫힌 POST 는 다시 보냄 (11/30 검수 고칠 것 1)\n");
@@ -346,6 +346,28 @@ int main(void)
         for (int i = 0; i < 40; i++) { now++; lte_step(&L, now); }
         ok("대답이 돌아오면 그 줄이 대답을 받고 칸에서 빠짐", strstr(F.req, ",5,0201AA") != NULL && L.tx_len == 0u && L.awaiting == 0u &&
            F.lines_p5 >= l0 + 2);
+    }
+
+    printf("보고 연결: 5초마다 줄을 넣는데 연결이 소리 없이 죽음 → 다시 연 뒤 7줄이 다 닿음 (12/1 검수 고칠 것 1)\n");
+    {
+        const uint32_t d0 = L.link_dropped, r0 = L.link_reopens;
+        F.got_mask = 0;
+        F.dead_conn = true;                          /* SEND OK 는 오지만 서버엔 안 닿음 · 대답 없음 */
+        for (int i = 0; i <= 30; i++) {              /* 0 · 5 · … · 30 s 에 줄 0–6 */
+            if (i % 5 == 0) {
+                char t[80];
+                snprintf(t, sizeof(t), "8992A03278A79D8B,5,%02d00EE00000000000000000000F2000A0000000000", i / 5);
+                lte_link_put(&L, t, strlen(t));
+            }
+            now++; lte_step(&L, now);
+        }
+        F.dead_conn = false;                         /* 다시 연 연결은 정상 */
+        for (int i = 0; i < 40; i++) { now++; lte_step(&L, now); }
+        printf("       (닿은 줄 %08lx · 버린 줄 %lu · 다시 엶 %lu)\n", (unsigned long)F.got_mask, (unsigned long)(L.link_dropped - d0),
+               (unsigned long)(L.link_reopens - r0));
+        ok("30 s 대답 없음 → 다시 엶", L.link_reopens > r0);
+        ok("죽은 동안 넣은 줄 0–6 이 모두 서버에 닿음 · 버린 줄 0", F.got_mask == 0x7Fu && L.link_dropped == d0);
+        ok("칸 비움", L.tx_len == 0u && L.awaiting == 0u && lte_link_up(&L));
     }
 
     printf("보고 연결: 대답 기다리는 동안 다음 줄은 따로 POST (겹쳐 2개까지)\n");
@@ -378,6 +400,25 @@ int main(void)
         F.off_at = now; now++; lte_step(&L, now);
         printf("       (done %d · code %d · data %d · state %d)\n", L.done, (int)L.res.code, (int)L.res.data, (int)L.state);
         ok("열린 적 없이 TLS 기다리다 꺼짐 → 데이터 'TLS 못 엶'(8)", L.done && L.res.code == LTE_R_DROPPED && L.res.data == LTE_D_TLS_FAIL);
+        fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
+        lte_link_start(&L, now); run(60);
+        ok("(다시 열림)", lte_link_up(&L));
+        F.act_open = false; F.act_delay = 100;       /* 데이터 연결이 끊김 → 다시 여는 데 오래 걸림 */
+        fake_lte_urc(&F, "\r\n+QIURC: \"pdpdeact\",1\r\n");
+        for (int i = 0; i < 3; i++) { now++; lte_step(&L, now); }
+        ok("(데이터 연결 다시 여는 중)", L.state == LTE_S_ACT_WAIT);
+        F.off_at = now; now++; lte_step(&L, now);
+        printf("       (done %d · code %d · data %d)\n", L.done, (int)L.res.code, (int)L.res.data);
+        ok("데이터 연결 다시 여는 중 꺼짐 → 데이터 '연결 끊김'(9) (12/1 검수 고칠 것 3)", L.done && L.res.code == LTE_R_DROPPED &&
+           L.res.data == LTE_D_LINK_LOST);
+        fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
+        lte_link_start(&L, now); run(60);
+        F.act_open = false; F.act_delay = 100;
+        fake_lte_urc(&F, "\r\n+QIURC: \"pdpdeact\",1\r\n");
+        for (int i = 0; i < 3; i++) { now++; lte_step(&L, now); }
+        lte_stop(&L); run(120);
+        ok("데이터 연결 다시 여는 중 멈춤 → 데이터 '보고 연결 닫음'(11) · 결과 정상", L.done && L.res.code == LTE_R_OK &&
+           L.res.data == LTE_D_LINK_STOP);
         fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
         lte_link_start(&L, now); run(60);
     }

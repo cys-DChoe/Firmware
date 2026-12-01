@@ -1205,6 +1205,11 @@ void app_set_live(app_t *a, uint32_t secs)
     a->live_dp_sum = a->live_pg_sum = a->live_flow_sum = a->live_t_sum = 0.0;
     a->live_n = 0u;
     a->live_miss = false;
+    if (a->live_s != 0u && a->hw.now_s != NULL) {
+        /* 순번을 RTC 시각 ÷ 5 s 에서 시작: 한 번에 하나씩, 5 s 보다 자주 안 오르니 다시 켜도 전에 쓴 번호와 안 겹침
+         * (0 에서 시작하면 다시 켠 뒤 같은 바이트가 나와 수신기가 옛 보고로 봄 — 12/1 검수 고칠 것 2. 16비트라 3.8일에 한 바퀴) */
+        a->live_seq = (uint16_t)(a->hw.now_s(a->hw.ctx) / APP_LIVE_MIN_S);
+    }
     if (a->live_s != 0u) {
         char m[64];
         snprintf(m, sizeof(m), "빠른 보고: %lu 초마다 포트 %u (벤치 빌드)", (unsigned long)a->live_s, (unsigned)APP_LIVE_PORT);

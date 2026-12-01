@@ -1350,6 +1350,8 @@ int main(int argc, char **argv)
 
         app_set_live(&A, 3u);
         ok("5초보다 짧게 주면 5초로", A.live_s == 5u);
+        ok("순번은 RTC 시각 ÷ 5 s 에서 시작 (다시 켜도 전에 쓴 번호와 안 겹침, 12/1 검수 고칠 것 2)",
+           A.live_seq == (uint16_t)(A.hw.now_s(A.hw.ctx) / APP_LIVE_MIN_S));
         ok("켜면 늘 1 s 측정", app_step(&A) == 1000u);
         const uint32_t l0 = A.live_sent, rep0 = A.reports;
         run_ack(120);
@@ -1413,8 +1415,13 @@ int main(int argc, char **argv)
                                                    0x00, 0x00, 0x03, 0x2C};
         ok("묶기: 정해진 바이트와 같음 (서버 풀기 대조용)", memcmp(v, want, APP_LIVE_LEN) == 0);
 
+        const uint16_t seq_used = A.live_seq;
         app_set_live(&A, 0u);
         ok("끄면 쉴 때 다시 10 s", A.live_s == 0u && app_step(&A) == 10000u);
+        run_ack(7);
+        app_set_live(&A, 5u);
+        ok("다시 켜면 순번이 앞서 쓴 것보다 뒤에서 시작", (int16_t)(A.live_seq - seq_used) >= 0);
+        app_set_live(&A, 0u);
     }
 
     printf("빠른 보고를 LTE 로도 (11/30): 같은 보고를 LoRa · LTE 두 길로\n");

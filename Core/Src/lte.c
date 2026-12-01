@@ -451,8 +451,9 @@ bool lte_step(lte_t *l, uint32_t now)
     if (talking(l->state) && !l->io.status(l->io.ctx)) {
         /* 말이 통하던 모듈이 스스로 꺼짐 (셀 처짐 · 내부 리셋 등) — 끌 것 없이 결과만 남김 */
         fail(l, LTE_R_DROPPED);
-        if (l->link_on && linking(l->state)) {
-            /* 보고 연결 중이었으면 데이터 칸도 바로잡음 — '열림'(7) 그대로면 꺼졌는데 켜진 것처럼 보임 (11/30 검수 고칠 것 3) */
+        if (l->link_on && (linking(l->state) || l->was_up)) {
+            /* 보고 연결 중이었으면 데이터 칸도 바로잡음 — '열림'(7) 그대로면 꺼졌는데 켜진 것처럼 보임 (11/30 검수 고칠 것 3)
+             * 데이터 연결이 끊겨 APN · ACT_WAIT 로 돌아간 사이에 꺼져도 마찬가지 (12/1 검수 고칠 것 3) */
             l->res.data = l->was_up ? LTE_D_LINK_LOST : LTE_D_TLS_FAIL;
         }
         l->off_way = LTE_OFF_NONE;
@@ -460,8 +461,8 @@ bool lte_step(lte_t *l, uint32_t now)
         return false;
     }
     if (l->abort && talking(l->state)) {
-        if (l->link_on && linking(l->state)) {
-            l->res.data = LTE_D_LINK_STOP;      /* 열려 있던 보고 연결을 시켜서 닫음 — 실패가 아님 */
+        if (l->link_on && (linking(l->state) || l->was_up)) {
+            l->res.data = LTE_D_LINK_STOP;      /* 열려 있던 보고 연결을 시켜서 닫음 — 실패가 아님 (데이터 연결을 다시 여는 중이어도) */
         } else {
             fail(l, LTE_R_ABORTED);
             if (l->state == LTE_S_APN || l->state == LTE_S_ACT_WAIT || l->state == LTE_S_PING_WAIT) {

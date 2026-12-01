@@ -9,7 +9,10 @@ ChirpStack 쪽 설정: Applications → gasmeter → Integrations → HTTP
 
 남기는 것 (기록 폴더 = BENCH_LOG_DIR, 기본은 이 파일 옆 logs):
     lora/latest.json      기기별 마지막 보고 + 최근 보고(최대 RECENT_MAX 개). 보고가 올 때마다 통째로 다시 씀
-    lora/YYYY-MM-DD.csv   1분 보고(포트 1)를 하루 한 파일에 한 줄씩
+    lora/YYYY-MM-DD.csv   1분 보고(포트 1) 중 LoRa 로 온 것, 하루 한 파일에 한 줄씩 (전파 칸 채움)
+    lora/lte-YYYY-MM-DD.csv       1분 보고 중 LTE 로 온 것 (전파 칸 빔)
+    lora/live-YYYY-MM-DD.csv      빠른 보고(포트 5, 벤치 빌드) 중 LoRa 로 온 것
+    lora/live-lte-YYYY-MM-DD.csv  빠른 보고 중 LTE 로 온 것
 
 환경변수: LORA_RX_PORT(8091) · LORA_RX_BIND(0.0.0.0) · BENCH_LOG_DIR
 보고 풀기는 저장소 tools/report_decode.py 를 그대로 씀(deploy_mac.sh 가 이 파일 옆으로 복사).
@@ -40,7 +43,9 @@ LATEST = os.path.join(LOG_DIR, "latest.json")
 RECENT_MAX = 240          # 기기마다 쌓아 두는 최근 보고 수 (1분 보고면 4시간)
 LIVE_MAX = 720            # 빠른 보고(포트 5, 벤치 빌드) 쌓아 두는 수 (5초면 1시간)
 BODY_MAX = 64 * 1024      # 이보다 큰 요청은 버림
-MERGE_LIVE_MS = 2 * 60 * 1000    # 두 길 합치기 창: 5초 보고 (LTE 쪽 칸이 4줄이라 이보다 늦을 일이 드묾)
+MERGE_LIVE_MS = 15 * 60 * 1000   # 두 길 합치기 창: 5초 보고 — 순번이 RTC 시각 ÷ 5 s 에서 시작해 다시 켜도 안 겹침(12/1).
+                                 # LTE 쪽은 다시 여느라 줄을 몇 분 쥐고 있다 보낼 수 있어 창을 넓게 (12/1 검수 고칠 것 2)
+MERGE_LOOK = 200                 # 합칠 짝을 찾을 때 볼 최근 줄 수 (5초 보고 15분 = 180줄)
 MERGE_MIN_MS = 15 * 60 * 1000    # 1분 보고 (순번 · 시각이 들어 있어 다시 켜도 같은 바이트가 안 나옴)
 # LTE 길 (11/30): 계량기가 LTE 로 직접 보내는 보고. 바깥(터널)에서 오는 요청은 /lte/<토큰> 만 받음.
 # 토큰은 처음 켤 때 이 파일 옆 lte_token.txt 에 만들어 둠 (git 에 안 올림 · 펌웨어 빌드 때 이 값을 넣음)
@@ -143,10 +148,10 @@ def _eui_ok(s):
     return isinstance(s, str) and len(s) == 16 and all(c in "0123456789abcdefABCDEF" for c in s)
 
 
-def _other_path(rows, row, via, now_ms, win_ms, look=80):
+def _other_path(rows, row, via, now_ms, win_ms, look=MERGE_LOOK):
     """같은 보고(바이트가 같음)가 다른 길(LoRa ↔ LTE)로 이미 와 있으면 그 줄에 도착 시각만 적고 그 줄을 돌려줌.
-    같은 길로 또 온 것(다시 보냄)이면 "dup". win_ms 보다 오래된 줄과는 안 합침 — 5초 보고는 계량기를 다시 켜면 순번이 0 부터라
-    같은 바이트가 다시 나올 수 있어 창을 짧게 (11/30 검수 고칠 것 4)"""
+    같은 길로 또 온 것(다시 보냄)이면 "dup". win_ms 보다 오래된 줄과는 안 합침.
+    (11/30 펌웨어는 5초 보고 순번을 0 부터 세서 다시 켜면 같은 바이트가 나왔음 — 12/1 부터 RTC 시각에서 시작)"""
     for r in reversed(rows[-look:]):
         if r.get("hex") == row["hex"] and now_ms - r.get("rx_ms", 0) < win_ms:
             if r.get(via + "_ms") is not None:

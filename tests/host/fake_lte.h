@@ -40,13 +40,15 @@ typedef struct {
     unsigned http_status;          /* 서버 대답 상태 (기본 200) */
     uint32_t resp_delay;           /* 보낸 뒤 대답까지 초 */
     bool no_reply;                 /* 서버가 대답을 안 함 */
+    bool dead_conn;                /* 죽은 연결: SEND OK 는 오지만 서버엔 안 닿고 대답도 없음 (12/1 검수) */
+    uint32_t got_mask;             /* 서버에 닿은 포트 5 줄 번호(보고 16진 앞 두 자리, 10진 0–31) 표시 */
     int close_after_posts;         /* 이만큼 POST 를 받으면 서버가 끊음 (0 = 안 끊음) */
     bool send_fail;                /* AT+QSSLSEND 가 SEND FAIL */
     bool tls_open;
     uint32_t tls_urc_at, resp_at;
     int resp_due;                  /* 아직 안 준 대답 수 */
     int raw_left;                  /* '>' 뒤 받을 글자 수 */
-    char req[768];                 /* 마지막으로 받은 POST 전문 */
+    char req[2048];                /* 마지막으로 받은 POST 전문 */
     int req_len;
     char sock[4096];               /* 모듈에 쌓인 서버 대답 */
     int sock_len;
@@ -62,3 +64,4 @@ typedef struct {
 
 void fake_lte_new(fake_lte_t *f, uint32_t *now);
 void fake_lte_io(fake_lte_t *f, lte_io_t *io);
+void fake_lte_urc(fake_lte_t *f, const char *s);   /* 모듈 알림을 끼워 넣음 (예: "\r\n+QIURC: \"pdpdeact\",1\r\n") */

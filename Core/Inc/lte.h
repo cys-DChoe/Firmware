@@ -47,7 +47,9 @@
  *   → AT+QSSLSEND=0,<len> ('>' 뒤 본문 → SEND OK) · 대답은 URC +QSSLURC: "recv",0 뒤 AT+QSSLRECV=0,<n> 으로 읽음 · 끊기면 +QSSLURC: "closed",0
  * [가정 — SSL Application Note 원문은 못 봄(로그인 필요), 같은 계열 문법 · 포럼 글 기준. 보드에서 확인]
  * 소켓을 열어 두므로 모듈이 계속 켜져 있음 (배터리를 많이 씀 — 시험용) */
-#define LTE_LINK_BUF        256u          /* 보낼 줄을 모아 두는 칸 (한 줄 62 B 쯤 → 4줄. 넘치면 오래된 줄부터 버림) */
+#define LTE_LINK_BUF        640u          /* 보낼 줄을 모아 두는 칸 (5초 줄 63 B · 1분 줄 78 B → 10줄쯤. 넘치면 오래된 줄부터 버림)
+                                           * 대답 없음 판정(LTE_LINK_REPLY_S 30 s) 동안 5초 줄 7개 + 1분 줄 1개(519 B)가 다 남아야 다시 열 때 다 감
+                                           * — 256 B(4줄)일 땐 죽은 연결 한 번에 3줄이 다시 보내기 전에 밀려 나갔음 (12/1 검수 고칠 것 1) */
 #define LTE_LINK_HOST_MAX   64u
 #define LTE_LINK_PATH_MAX   48u
 #define LTE_TLS_S           60u           /* TLS 가 열리길 기다림 */
