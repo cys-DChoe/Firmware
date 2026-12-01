@@ -8,7 +8,7 @@
 #define K_DP        20.0        /* 0.05 Pa */
 #define K_T         10.0        /* 0.1 °C */
 #define K_SDP       50.0        /* 0.02 Pa */
-#define K_PROBE     100.0       /* 0.01 °C */
+#define K_PROBE     100.0       /* 0.01 °C (DS18B20 · 함체 안 온도) */
 #define PATM_OFS    50000.0
 #define BATT_OFS    2500u
 #define BATT_STEP   10u
@@ -61,6 +61,8 @@ size_t report_encode(const report_t *r, uint8_t out[REPORT_LEN])
     const uint8_t batt = (uint8_t)fit(b, 0.0, 255.0, &clip);
     const uint16_t sdp = opt16(r->sdp_dp_pa, K_SDP, &clip);
     const uint16_t probe = opt16(r->t_probe_c, K_PROBE, &clip);
+    const uint16_t box = opt16(r->t_box_c, K_PROBE, &clip);
+    const uint32_t total_m3 = (uint32_t)fit(r->total_m3 * K_TOTAL, 0.0, 4294967295.0, &clip);
 
     uint16_t flags = r->flags;
     if (clip) {
@@ -80,16 +82,20 @@ size_t report_encode(const report_t *r, uint8_t out[REPORT_LEN])
     put16(&out[22], flags);
     put16(&out[24], sdp);
     put16(&out[26], probe);
+    put16(&out[28], box);
+    put32(&out[30], total_m3);
     return REPORT_LEN;
 }
 
 bool report_decode(const uint8_t *in, size_t len, report_t *r)
 {
-    const bool v2 = (len == REPORT_LEN && in[0] == REPORT_VERSION);
+    const bool v3 = (len == REPORT_LEN && in[0] == 3u);
+    const bool v2 = v3 || (len == REPORT_V2_LEN && in[0] == 2u);
     const bool v1 = (len == REPORT_V1_LEN && in[0] == 1u);
     if (!v2 && !v1) {
         return false;
     }
+    r->version = in[0];
     r->seq = get16(&in[1]);
     r->unix_s = get32(&in[3]);
     r->total_nm3 = get32(&in[7]) / K_TOTAL;
@@ -102,6 +108,73 @@ bool report_decode(const uint8_t *in, size_t len, report_t *r)
     r->flags = get16(&in[22]);
     r->sdp_dp_pa = v2 ? unopt16(get16(&in[24]), K_SDP) : NAN;
     r->t_probe_c = v2 ? unopt16(get16(&in[26]), K_PROBE) : NAN;
+    r->t_box_c = v3 ? unopt16(get16(&in[28]), K_PROBE) : NAN;
+    r->total_m3 = v3 ? get32(&in[30]) / K_TOTAL : NAN;
+    return true;
+}
+
+/* 모양으로 1분 보고인지 봄: v1 24 · v2 28 · v3 34 B */
+static bool is_report(const uint8_t *b, size_t len)
+{
+    return (len == REPORT_V1_LEN && b[0] == 1u) || (len == REPORT_V2_LEN && b[0] == 2u) || (len == REPORT_LEN && b[0] == 3u);
+}
+
+bool report_set_resent(uint8_t *b, size_t len)
+{
+    if (!is_report(b, len)) {
+        return false;
+    }
+    put16(&b[22], (uint16_t)(get16(&b[22]) | REPORT_F_RESENT));
+    return true;
+}
+
+bool report_peek_seq(const uint8_t *b, size_t len, uint16_t *seq)
+{
+    if (!is_report(b, len)) {
+        return false;
+    }
+    *seq = get16(&b[1]);
+    return true;
+}
+
+/* 이벤트 기록 부피: 0.1 L 단위, 넘침 · NAN 은 0xFFFFFFFF, 음수는 0 */
+static uint32_t ev_vol(double v)
+{
+    if (isnan(v)) {
+        return REPORT_EV_NONE32;
+    }
+    const double r = round(v * K_TOTAL);
+    if (r <= 0.0) {
+        return 0u;
+    }
+    return r >= 4294967295.0 ? REPORT_EV_NONE32 : (uint32_t)r;
+}
+
+static double ev_unvol(uint32_t v) { return v == REPORT_EV_NONE32 ? NAN : v / K_TOTAL; }
+
+size_t report_event_encode(const report_event_t *e, uint8_t out[REPORT_EVENT_LEN])
+{
+    out[0] = REPORT_EVENT_VERSION;
+    out[1] = e->kind;
+    put16(&out[2], e->seq);
+    put32(&out[4], e->start_s);
+    put32(&out[8], e->dur_s);
+    put32(&out[12], ev_vol(e->nm3));
+    put32(&out[16], ev_vol(e->m3));
+    return REPORT_EVENT_LEN;
+}
+
+bool report_event_decode(const uint8_t *in, size_t len, report_event_t *e)
+{
+    if (len != REPORT_EVENT_LEN || in[0] != REPORT_EVENT_VERSION || in[1] < REPORT_EV_COOK || in[1] > REPORT_EV_LEAK) {
+        return false;
+    }
+    e->kind = in[1];
+    e->seq = get16(&in[2]);
+    e->start_s = get32(&in[4]);
+    e->dur_s = get32(&in[8]);
+    e->nm3 = ev_unvol(get32(&in[12]));
+    e->m3 = ev_unvol(get32(&in[16]));
     return true;
 }
 

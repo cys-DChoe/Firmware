@@ -206,6 +206,12 @@
   .paths .lora-tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .paths .tv { font-size: 20px; }
   .pa-tbl { max-height: 320px; }
+  /* 이벤트 기록 (포트 9, 12/1) */
+  .evs { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .ev-tbl { max-height: 300px; }
+  .ev-tbl td.k-cook { color: var(--ok); font-weight: 600; }
+  .ev-tbl td.k-warn { color: var(--warn); font-weight: 600; }
+  .ev-tbl td.k-bad { color: var(--bad); font-weight: 600; }
   .cadence { margin-top: 16px; }
   .cad-tbl { max-height: none; }
   .cad-tbl table { min-width: 640px; }
@@ -236,6 +242,10 @@
     .cad-tbl td.st { max-width: none; }
   }
   .pa-tbl td.miss { color: var(--bad); }
+  /* LoRa 사양 (12/1) — 주기 정리 표와 같은 모양 */
+  #lspec tbody th { font-size: 12px; font-weight: 600; color: var(--muted); }
+  #lspec td:last-child { width: 120px; font-size: 12px; color: var(--muted); }
+  #lspec .cad-v { font-size: 15px; }
   /* 장시간 시험 · 칩 꺼짐 추적 (12/1) */
   .endu .lora-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .endu-tbl td.alive { color: var(--ok); font-weight: 600; }
@@ -303,18 +313,44 @@
       <table>
         <thead><tr><th>주기</th><th>하는 일</th><th>메모</th></tr></thead>
         <tbody>
-          <tr><th scope="row"><span class="cad-v">1 s</span><span class=cad-s>안 흐를 땐 10 s</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>차압 · 정압 — HSC · ABP2 · SDP810(PCB3_3)</li><li><span class="k r">읽기</span>기압 — PCB3_3 BME280 모듈 · PCB3_2 는 101,325 Pa 고정</li><li><span class="k m">관리</span>유량 적산</li></ul></td><td class="st">한 번 깰 때 같이 읽음. 빠른 보고를 켠 벤치 빌드는 늘 1 s. 적산은 한 번에 최대 60 s 몫까지만 (시계가 뛰어도 안 부풀게)</td></tr>
+          <tr><th scope="row"><span class="cad-v">1 s</span><span class=cad-s>안 흐를 땐 10 s</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>차압 · 정압 — HSC · ABP2 · SDP810(PCB3_3)</li><li><span class="k r">읽기</span>기압 — PCB3_3 BME280 모듈 · PCB3_2 는 101,325 Pa 고정</li><li><span class="k m">관리</span>유량 적산</li></ul></td><td class="st">한 번 깰 때 같이 읽음. 빠른 보고를 켠 벤치 빌드는 늘 1 s. 적산은 한 번에 최대 60 s 몫까지만 (시계가 뛰어도 안 부풀게). <b>흐름 시작은 적게 셈 (12/1)</b> — 쉬다가(10 s) 흐름을 처음 본 읽기부터 셈, 그 앞 10 s 틈은 안 넣음 → 늘 실제보다 조금 적게 나옴</td></tr>
           <tr class="off"><th scope="row"><span class="cad-v">5 s</span><span class=cad-s>기본 꺼짐</span></th><td><ul class="cad-items"><li><span class="k s">보내기</span>빠른 보고 — LoRa 포트 5 · LTE (같은 바이트)</li></ul></td><td class="st"><b>지금 보통 빌드는 꺼짐.</b> 벤치 빌드 또는 설정 06 으로 켬 (06 은 다시 켜면 풀림) · 5–3600 s · 길 바꾸기. 켜 두면 늘 1 s 측정. LTE 길은 벤치 빌드에서만 — 켜 둔 채 TLS 로 맥에 보냄 (배터리를 많이 씀)</td></tr>
           <tr><th scope="row"><span class="cad-v">10 s</span></th><td><ul class="cad-items"><li><span class="k m">관리</span>LED 깜빡</li><li><span class="k r">읽기</span>기압계 다시 찾기 — 6번 읽을 때마다 (없는 판 PCB3_2 에서는 계속 되풀이)</li></ul></td><td class="st">평소 10 s × 6 = 1분, 흐를 땐 6 s</td></tr>
-          <tr><th scope="row"><span class="cad-v">20 s</span><span class=cad-s>간격</span></th><td><ul class="cad-items"><li><span class="k s">보내기</span>밀린 기록 다시 보내기 (LoRa)</li><li><span class="k m">관리</span>셀이 낮아 쉬는 동안 깨기</li></ul></td><td class="st">다시 보내기는 모듈이 못 보냈거나 가입이 안 됐던 최근 60분 기록을 링에서 다시 읽어 보냄. 쉬기는 셀 3.25 V 아래 두 번이면 들어가고 3.45 V 위로 오르면 나옴 (워치독 30 s 보다 짧게 깸)</td></tr>
-          <tr><th scope="row"><span class="cad-v">1 min</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>배터리 전압 · DS18B20 온도(PCB3_3)</li><li><span class="k w">기록</span>1분 보고 → 외부 플래시 링(W25Q128 12 MB) · 누적 → 내장 EDATA · 보드 로그 '1분 #' 줄 (로그 선을 꽂았을 때만 보임)</li><li><span class="k s">보내기</span>1분 보고 — LoRa 포트 1 (벤치 빌드에서 LTE 보고 연결이 열려 있으면 LTE 로도)</li></ul></td><td class="st">같은 분에 같이 함 (DS18B20 은 켠 때부터 60 s 마다라 분 경계와 따로 돎). LoRa 는 확인 없이 보냄 — 게이트웨이가 꺼져 있어도 보낸 걸로 침. 다시 켜도 누적 · 번호 이어짐. 온도는 변환 750 ms, 다음 깰 때 읽음</td></tr>
-          <tr><th scope="row"><span class="cad-v">10 min</span></th><td><ul class="cad-items"><li><span class="k s">보내기</span>횟수 보고 포트 3 (바뀌었을 때, 이보다 자주는 안 함)</li><li><span class="k m">관리</span>LoRa 가입 다시 하기 (모듈이 바쁘면 1분)</li><li><span class="k m">관리</span>LTE 가 꺼져 있는지 지키기</li><li><span class="k r">읽기</span>배터리 전압 (셀이 낮아 쉬는 동안)</li></ul></td><td class="st">LTE 지킴이는 켤 때도 한 번 — 시키지 않았는데 켜져 있으면 끔</td></tr>
-          <tr><th scope="row"><span class="cad-v">하루</span></th><td><ul class="cad-items"><li><span class="k m">관리</span>시각 맞추기 (LoRa 망 시각)</li><li><span class="k s">보내기</span>횟수 보고 (안 바뀌어도)</li></ul></td><td class="st">시각은 2초 넘게 어긋나면 고침</td></tr>
-          <tr><th scope="row"><span class="cad-v">그때그때</span></th><td><ul class="cad-items"><li><span class="k m">관리</span>켤 때 영점 — 처음 16번 평균</li><li><span class="k s">보내기</span>켠 뒤 첫 가입 — 시각 맞추기 · 횟수 보고</li><li><span class="k w">기록</span>설정 · 영점 → 내장 EDATA (바뀔 때만)</li><li><span class="k s">보내기</span>교정값 포트 4 — 설정 05 받을 때 (05 FF = 지금 값만)</li><li><span class="k s">보내기</span>LTE 결과 포트 2 — 시험 02 · 보고 연결 열림 · 닫힘</li><li><span class="k m">관리</span>LTE 보고 연결 다시 열기 (벤치 빌드)</li></ul></td><td class="st">영점은 저장된 게 없을 때만 · ±50 Pa 넘으면 안 잡음. 보통 빌드의 LTE 는 시험 02 때만 켜짐 (셀 3.30 V 아래면 안 켬). 장시간 시험 빌드(LTE_MINUTE)는 LTE 를 켜 두고 1분 보고를 두 길로 보냄. 보고 연결은 못 열면 5분 뒤, 끊기면 바로, 대답이 30 s 없으면 다시 엶</td></tr>
+          <tr><th scope="row"><span class="cad-v">20 s</span><span class=cad-s>간격</span></th><td><ul class="cad-items"><li><span class="k s">보내기</span>밀린 기록 다시 보내기 (LoRa) — 서버가 받았다고 안 한 1분 보고 · 못 보낸 이벤트 기록</li></ul></td><td class="st"><b>7일 안의 기록을 서버가 받을 때까지 (12/1).</b> 받음 알림 = 서버가 빠짐없이 받은 가장 큰 1분 보고 순번 — LoRa 설정 명령 08 SSSS (포트 10) · LTE 대답 줄 A,SSSS,CRC. 이벤트 기록은 알림 대상 아님 — 송신이 끝나면(LoRa TX_DONE · LTE 200) 보냄으로 침</td></tr>
+          <tr><th scope="row"><span class="cad-v">1 min</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>배터리 전압 · DS18B20 온도(PCB3_3)</li><li><span class="k w">기록</span>1분 보고 → 외부 플래시 링(W25Q128 12 MB) · 누적 → 내장 EDATA · 보드 로그 '1분 #' 줄 (로그 선을 꽂았을 때만 보임)</li><li><span class="k s">보내기</span>1분 보고 v3 (34 B) — LoRa 포트 1 (벤치 빌드에서 LTE 보고 연결이 열려 있으면 LTE 로도)</li></ul></td><td class="st">같은 분에 같이 함 (DS18B20 은 켠 때부터 60 s 마다라 분 경계와 따로 돎). v3 (12/1) = 함체 안 온도(기압계 칩, 없는 판은 빈칸) · 누적 실제 부피가 더 붙음. LoRa 는 확인 응답 없이 보내고, 서버의 받음 알림(08 · A 줄)이 올 때까지 링에 '안 받음'으로 둠. 다시 켜도 누적 · 번호 이어짐. 온도는 변환 750 ms, 다음 깰 때 읽음</td></tr>
+          <tr><th scope="row"><span class="cad-v">10 min</span></th><td><ul class="cad-items"><li><span class="k s">보내기</span>횟수 보고 포트 3 (바뀌었을 때, 이보다 자주는 안 함)</li><li><span class="k m">관리</span>LoRa 가입 다시 하기 (모듈이 바쁘면 1분)</li><li><span class="k m">관리</span>LTE 가 꺼져 있는지 지키기</li></ul></td><td class="st">LTE 지킴이는 켤 때도 한 번 — 시키지 않았는데 켜져 있으면 끔</td></tr>
+          <tr><th scope="row"><span class="cad-v">60 min</span><span class=cad-s>보통 빌드</span></th><td><ul class="cad-items"><li><span class="k s">보내기</span>LTE 켜기 → 서버가 아직 안 받은 1분 보고 · 못 보낸 이벤트 기록 보내기 → 끄기</li><li><span class="k m">관리</span>대답의 받음 알림(A 줄)으로 링 기록을 '받음'으로</li></ul></td><td class="st">12/1 부터. 셀 3.30 V 아래면 안 켬. 대답에 원격 갱신 명령(C 줄)이 있으면 같이 받음. 장시간 시험 빌드(LTE_MINUTE)는 LTE 를 켜 둔 채라 이 행 대신 매분 보냄</td></tr>
+          <tr><th scope="row"><span class="cad-v">하루</span></th><td><ul class="cad-items"><li><span class="k m">관리</span>시각 맞추기 (LoRa 망 시각)</li><li><span class="k s">보내기</span>횟수 보고 (안 바뀌어도)</li><li><span class="k s">보내기</span>교정값 보고 (포트 4, 34 B)</li></ul></td><td class="st">시각은 2초 넘게 어긋나면 고침. 교정값은 켠 뒤 첫 가입 때 한 번 + 그 뒤 하루마다 (명령 05 를 받으면 그때부터 다시 셈)</td></tr>
+          <tr><th scope="row"><span class="cad-v">셀 낮음</span><span class=cad-s>쉬는 동안</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>측정 그대로 (1 s · 안 흐를 땐 10 s) · 배터리 전압 매분</li><li><span class="k w">기록</span>1분 보고 → 링, 매분 그대로 · 이벤트도 그대로 셈 · 기록</li><li><span class="k s">보내기</span>멈춤 — LoRa · LTE 둘 다 안 보냄</li><li><span class="k s">보내기</span>나오면 밀린 기록을 다시 보내기로 (7일 안)</li></ul></td><td class="st"><b>12/1 부터 측정 · 기록은 안 멈춤</b> — 보내기만 멈춤. 셀 3.25 V 아래 두 번이면 들어가고 3.45 V 위로 오르면 나옴. 들어갈 때 1분 보고에 '배터리 낮아 송신 멈춤'(BATT_OFF) 표시</td></tr>
+          <tr><th scope="row"><span class="cad-v">그때그때</span></th><td><ul class="cad-items"><li><span class="k m">관리</span>켤 때 영점 — 처음 16번 평균</li><li><span class="k s">보내기</span>켠 뒤 첫 가입 — 시각 맞추기 · 횟수 보고 · 교정값 보고</li><li><span class="k w">기록</span>설정 · 영점 → 내장 EDATA (바뀔 때만)</li><li><span class="k s">보내기</span>교정값 보고(포트 4) — 설정 명령 05(포트 10 으로 내려보냄)를 받을 때. 05 FF = 안 바꾸고 지금 값만</li><li><span class="k s">보내기</span>이벤트 기록 포트 9 (20 B) — 조리 · 고갈 · 방출 · 계량기 뒤 누설이 끝날 때 하나 (종류 · 순번 · 시작 · 길이 · 표준 · 실제 부피)</li><li><span class="k s">보내기</span>LTE 결과 포트 2 — 시험 02 · 보고 연결 열림 · 닫힘</li><li><span class="k m">관리</span>LTE 보고 연결 다시 열기 (벤치 빌드)</li></ul></td><td class="st">영점은 저장된 게 없을 때만 · ±50 Pa 넘으면 안 잡음. 보통 빌드의 LTE 는 60분마다 · 시험 02 때 켜짐 (셀 3.30 V 아래면 안 켬). 이벤트 기록은 LoRa 로 바로, LTE 로는 60분 묶음에 같이. 장시간 시험 빌드(LTE_MINUTE)는 LTE 를 켜 두고 1분 보고를 두 길로 보냄. 보고 연결은 못 열면 5분 뒤, 끊기면 바로, 대답이 30 s 없으면 다시 엶</td></tr>
+          <tr><th scope="row"><span class="cad-v">포트</span><span class=cad-s>LoRa · LTE 같음</span></th><td><ul class="cad-items"><li><span class="k s">올림</span>1 1분 보고 v3 34 B · 2 LTE 결과 11 B · 3 횟수 19 B · 4 교정값 34 B · 5 빠른 보고 21 B · 7 원격 갱신 (줄 달라 · 상태) · 9 이벤트 기록 20 B</li><li><span class="k m">내림</span>10 설정 명령 — 01 정압 만점 · 02 LTE 시험 · 03 방출 기준 · 04 SDP810 끄기 · 켜기 · 05 교정값 · 06 빠른 보고 길 · 간격 · 07 원격 갱신 · 08 받은 순번 알림</li></ul></td><td class="st">포트 8 은 Nucleo 벤치 기본 포트라 안 씀. LTE 로는 본문 한 줄 '&lt;DevEUI&gt;,&lt;포트&gt;,&lt;16진&gt;', 서버 대답 줄은 C(명령 07) · F(갱신 줄) · A(받은 순번)</td></tr>
           <tr class="grp"><td colspan="3">맥 · 이 페이지</td></tr>
           <tr><th scope="row"><span class="cad-v">100 ms</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>브레드보드 탭 (NUCLEO) 보드 측정 — 페이지는 1 s 마다 받음</li></ul></td><td class="st">MQTT → 수집기 → nucleo-h563zi-breadboard 서버</td></tr>
           <tr><th scope="row"><span class="cad-v">2 s</span></th><td><ul class="cad-items"><li><span class="k r">읽기</span>페이지가 맥 서버 gasmeter-lora 를 읽음</li></ul></td><td class="st">5 s 마다 '몇 초 전' · 멈춤 표시를 다시 셈. 5초 보고가 2분 안에 왔으면 위 그래프는 5초 점</td></tr>
-          <tr><th scope="row"><span class="cad-v">올 때마다</span></th><td><ul class="cad-items"><li><span class="k w">기록</span>수신기 latest.json — 1분 보고 240개(4시간) · 5초 보고 720개(1시간)</li><li><span class="k w">기록</span>수신기 CSV 한 줄 — 날짜.csv · lte-날짜.csv · live-날짜.csv · live-lte-날짜.csv</li></ul></td><td class="st">~/bench/server/logs/lora/. 1분 보고: LoRa → 날짜.csv · LTE → lte-날짜.csv (전파 칸 빔). 5초 보고: live-… 같은 방식. latest.json 에서는 같은 보고가 두 길로 15분 안에 오면 한 줄로 합침 (CSV 는 길마다 따로 한 줄)</td></tr>
+          <tr><th scope="row"><span class="cad-v">올 때마다</span></th><td><ul class="cad-items"><li><span class="k w">기록</span>수신기 latest.json — 1분 보고 240개(4시간) · 5초 보고 720개(1시간)</li><li><span class="k w">기록</span>수신기 CSV 한 줄 — 날짜.csv · lte-날짜.csv · live-날짜.csv · live-lte-날짜.csv · events-날짜.csv</li></ul></td><td class="st">~/bench/server/logs/lora/. 1분 보고: LoRa → 날짜.csv · LTE → lte-날짜.csv (전파 칸 빔). 5초 보고: live-… 같은 방식. latest.json 에서는 같은 보고가 두 길로 15분 안에 오면 한 줄로 합침 (CSV 는 길마다 따로 한 줄). 이벤트 기록은 latest.json 에 최근 100개 · CSV 도 처음 온 한 번만 (같은 순번 · 시작이면 같은 기록)</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="hist cadence" id="lspec" aria-label="LoRa 사양">
+    <div class="lora-h"><h2>LoRa 사양</h2><span class="pill">KR920 · 국내 시험 · 12/1 기준</span></div>
+    <p class="hist-note">계량기(RAK3172)가 게이트웨이(SenseCAP M2)로 보낼 때 쓰는 전파 설정. 근거 칸: 펌웨어 = 펌웨어가 정한 값 · 실측 = 12/1 받은 기록 · 표준 = LoRaWAN KR920 대역 규격 · 기본 = 모듈 기본값(펌웨어가 안 바꿈, 보드에서 읽어 보진 않음).</p>
+    <div class="table-wrap cad-tbl">
+      <table>
+        <thead><tr><th>항목</th><th>값</th><th>근거</th></tr></thead>
+        <tbody>
+          <tr><th>대역</th><td><span class="cad-v">KR920</span><span class="cad-s">920–923 MHz 대 · 국내 시험용. 케냐 현장은 EU868 로 바꿔 구움</span></td><td>펌웨어</td></tr>
+          <tr><th>대역폭</th><td><span class="cad-v">125 kHz</span><span class="cad-s">채널 하나의 폭. 모든 속도 단계(DR0–5)가 같음</span></td><td>표준 · 실측</td></tr>
+          <tr><th>채널</th><td><span class="cad-v">922.1 · 922.3 · 922.5 MHz</span><span class="cad-s">가입 때 쓰는 기본 3개. 가입 뒤 망이 923.3 MHz 까지 더 알려 줌. 내려받기 둘째 창은 921.9 MHz</span></td><td>표준</td></tr>
+          <tr><th>속도 단계</th><td><span class="cad-v">DR5 = SF7</span><span class="cad-s">약 5.5 kbps. 자동 조절(ADR) 켬 — 멀어지면 망이 SF12(DR0)까지 낮춤. 12/1 받은 817건 모두 DR5</span></td><td>펌웨어 · 실측</td></tr>
+          <tr><th>송신 출력</th><td><span class="cad-v">최대 14 dBm</span><span class="cad-s">대역 한도(EIRP). 펌웨어는 출력을 따로 안 정함</span></td><td>표준 · 기본</td></tr>
+          <tr><th>보내기 전 듣기</th><td><span class="cad-v">LBT 켬 · −65 dBm</span><span class="cad-s">채널이 비었는지 5 ms 듣고 보냄(국내 고시). 시간 값의 단위는 보드에서 아직 확인 못 함</span></td><td>펌웨어</td></tr>
+          <tr><th>방식</th><td><span class="cad-v">LoRaWAN Class A · OTAA</span><span class="cad-s">보낸 뒤 1 s · 2 s 에 잠깐 듣고 잠. 올림은 확인 응답 없이 보냄</span></td><td>펌웨어 · 기본</td></tr>
+          <tr><th>보고 크기</th><td><span class="cad-v">34 B</span><span class="cad-s">1분 보고 v3(포트 1, 12/1 — 옛 v2 는 28 B). SF7 에서 한 번 보내는 데 약 90 ms. 빠른 보고 21 B · 이벤트 기록 20 B · LTE 결과 11 B</span></td><td>펌웨어 · 계산</td></tr>
+          <tr><th>한 번에 최대</th><td><span class="cad-v">242 B</span><span class="cad-s">DR4–5 일 때. DR3 은 115 B · DR0–2 는 51 B</span></td><td>표준</td></tr>
+          <tr><th>신호</th><td><span class="cad-v">−70 dBm · SNR +14 dB</span><span class="cad-s">책상 위 평균. SF7 은 SNR −7.5 dB 가 한계 — 12/1 13:38 밖으로 나가며 −105 dBm · −8 dB 에서 끊김</span></td><td>실측</td></tr>
+          <tr><th>절전</th><td><span class="cad-v">STOP2 잠</span><span class="cad-s">명령을 받은 뒤 모듈이 스스로 잠 · UART 로 깨움</span></td><td>펌웨어</td></tr>
         </tbody>
       </table>
     </div>
@@ -436,8 +472,8 @@
     <div class="lora-h"><h2>계량기 (LoRa · LTE) · <span id="lo-name">보고 기다리는 중</span></h2><span class="pill" id="lo-conn" data-state="offline">보고 없음</span></div>
     <p class="hist-note">계량기 보드가 LoRa 로 1분마다 보내는 보고. 유량 · 누적은 계량기가 직접 계산한 표준상태(0 °C · 1기압) 값.</p>
     <div class="lora-tiles">
-      <div class="tile"><p class="eyebrow">누적 · 표준상태</p><div class="tv num"><span id="lo-total">—</span><small>NL</small></div><p class="ts num">유량 <b id="lo-flow">—</b> NL/h</p></div>
-      <div class="tile"><p class="eyebrow">차압</p><div class="tv num"><span id="lo-dp">—</span><small>Pa</small></div><p class="ts num">정압 <b id="lo-pg">—</b> Pa · 온도 <b id="lo-t">—</b> °C</p></div>
+      <div class="tile"><p class="eyebrow">누적 · 표준상태</p><div class="tv num"><span id="lo-total">—</span><small>NL</small></div><p class="ts num">유량 <b id="lo-flow">—</b> NL/h · 실제 부피 <b id="lo-m3">—</b> L</p></div>
+      <div class="tile"><p class="eyebrow">차압</p><div class="tv num"><span id="lo-dp">—</span><small>Pa</small></div><p class="ts num">정압 <b id="lo-pg">—</b> Pa · 가스 <b id="lo-t">—</b> °C · 함체 <b id="lo-box">—</b> °C</p></div>
       <div class="tile"><p class="eyebrow">배터리</p><div class="tv num"><span id="lo-batt">—</span><small>V</small></div><p class="ts num">신호 <b id="lo-rssi">—</b> dBm · SNR <b id="lo-snr">—</b> dB</p></div>
       <div class="tile"><p class="eyebrow">보고 번호</p><div class="tv num"><span id="lo-seq">—</span></div><p class="ts num" id="lo-sub">마지막 보고 기준</p></div>
     </div>
@@ -478,9 +514,19 @@
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>받은 시각</th><th>번호</th><th>누적 NL</th><th>유량 NL/h</th><th>차압 Pa</th><th>정압 Pa</th><th>온도 °C</th><th>배터리 V</th><th>신호 dBm</th><th>상태</th></tr></thead>
-        <tbody id="lo-rows"><tr><td class="empty" colspan="10">아직 받은 보고 없음</td></tr></tbody>
+        <thead><tr><th>받은 시각</th><th>번호</th><th>누적 NL</th><th>실제 L</th><th>유량 NL/h</th><th>차압 Pa</th><th>정압 Pa</th><th>온도 °C</th><th>함체 °C</th><th>배터리 V</th><th>신호 dBm</th><th>상태</th></tr></thead>
+        <tbody id="lo-rows"><tr><td class="empty" colspan="12">아직 받은 보고 없음</td></tr></tbody>
       </table>
+    </div>
+    <div class="evs" id="evs">
+      <div class="lte-h"><p class="eyebrow">이벤트 기록 · 포트 9</p><span class="pill" id="ev-conn" data-state="offline">기록 없음</span></div>
+      <div class="table-wrap ev-tbl">
+        <table>
+          <thead><tr><th>종류</th><th>번호</th><th>시작</th><th>끝</th><th>길이</th><th>표준 NL</th><th>실제 L</th></tr></thead>
+          <tbody id="ev-rows"><tr><td class="empty" colspan="7">아직 받은 이벤트 기록 없음</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hist-note">조리 · 고갈 · 방출 · 계량기 뒤 누설이 끝날 때마다 계량기가 한 줄씩 보냄 (LoRa 포트 9 · LTE 같은 바이트). 새것이 위. 표준 NL = 0 °C · 1기압으로 바꾼 부피, 실제 L = 그때 관 속 부피. 같은 기록이 두 길로 와도 한 줄. 맥 수신기는 최근 100개를 쥐고, 전부는 events-날짜.csv 에.</p>
     </div>
   </section>
   <p class="foot-note" id="board-note"></p>
@@ -534,7 +580,7 @@ function meterApp(P, cfg) {
   const MIN_SPANS = [[600000, "10분"], [1800000, "30분"], [3600000, "1시간"], [10800000, "3시간"], [Infinity, "전체"]];
   const FLAG = { FLOWING: ["흐름 있음", "ok"], VENTING: ["방출 중", "warn"], DEPLETED: ["고갈", "warn"], LEAK_B: ["누설 의심", "bad"], OUT_OF_RANGE: ["센서 범위 밖", "bad"],
     BATT_WARN: ["배터리 낮음", "warn"], BATT_QUALITY: ["배터리 매우 낮음", "bad"], ZERO_UNSET: ["영점 안 잡음", "warn"], TIME_UNSYNCED: ["시각 안 맞춤", "warn"], RESENT: ["다시 보낸 기록", ""],
-    CLIPPED: ["잘린 값 있음", "warn"], INCOMPLETE: ["측정 시간 모자람", ""], BOOT: ["켠 뒤 첫 보고", ""], FAULT_RESET: ["오류로 재시작", "bad"], BATT_OFF: ["배터리 낮아 멈춤", "bad"], BARO_HELD: ["기압 고정값", ""] };
+    CLIPPED: ["잘린 값 있음", "warn"], INCOMPLETE: ["측정 시간 모자람", ""], BOOT: ["켠 뒤 첫 보고", ""], FAULT_RESET: ["오류로 재시작", "bad"], BATT_OFF: ["배터리 낮아 송신 멈춤", "bad"], BARO_HELD: ["기압 고정값", ""] };
 
   let savedSel = "dp";
   try { const v = localStorage.getItem(cfg.ls + ".sel"); if (v && CH[v]) savedSel = v; } catch (e) { /* 저장소 없음 */ }
@@ -605,6 +651,7 @@ function meterApp(P, cfg) {
     if (Array.isArray(d.lte_hist)) v.lte_hist = d.lte_hist.filter((r) => r && typeof r.rx_ms === "number");
     if (d.cal && typeof d.cal === "object") v.cal = d.cal;
     if (d.track && typeof d.track === "object") v.track = d.track;
+    if (Array.isArray(d.events)) v.events = d.events.filter((r) => r && typeof r.start_unix === "number");   /* 이벤트 기록 (12/1) — 늘 통째로 옴 */
     return true;
   }
   const newestT = () => { const v = state.dev; if (!v) return 0; return Math.max(v.min.length ? v.min[v.min.length - 1].rx_ms : 0, v.live.length ? v.live[v.live.length - 1].rx_ms : 0, v.lte ? v.lte.rx_ms : 0); };
@@ -1045,6 +1092,8 @@ function meterApp(P, cfg) {
     $("lo-dp").textContent = num(Lm.dp_pa, 2);
     $("lo-pg").textContent = num(Lm.pg_pa, 0);
     $("lo-t").textContent = num(Lm.t_c, 1);
+    $("lo-box").textContent = num(Lm.box_c, 1);   /* 1분 보고 v3 (12/1): 기압계 칩 온도, 없으면 — */
+    $("lo-m3").textContent = typeof Lm.total_m3 === "number" ? L(Lm.total_m3, 1) : "—";
     $("lo-batt").textContent = typeof Lm.batt_mv === "number" ? (Lm.batt_mv / 1000).toFixed(2) : "—";
     $("lo-rssi").textContent = num(Lm.rssi, 0);
     $("lo-snr").textContent = num(Lm.snr, 1);
@@ -1058,8 +1107,34 @@ function meterApp(P, cfg) {
     const tb = $("lo-rows"); tb.textContent = "";
     for (const r of v.min.slice(-60).reverse()) {
       const tr = document.createElement("tr");
-      const cells = [[fmtTime(r.rx_ms), ""], [typeof r.seq === "number" ? String(r.seq) : "—", ""], [L(r.total_nm3, 1), "pv"], [L(r.flow_nm3h, 0), "pv"], [num(r.dp_pa, 2), "pv"], [num(r.pg_pa, 0), ""], [num(r.t_c, 1), ""],
+      const cells = [[fmtTime(r.rx_ms), ""], [typeof r.seq === "number" ? String(r.seq) : "—", ""], [L(r.total_nm3, 1), "pv"], [typeof r.total_m3 === "number" ? L(r.total_m3, 1) : "—", ""], [L(r.flow_nm3h, 0), "pv"], [num(r.dp_pa, 2), "pv"], [num(r.pg_pa, 0), ""], [num(r.t_c, 1), ""], [num(r.box_c, 1), ""],
         [typeof r.batt_mv === "number" ? (r.batt_mv / 1000).toFixed(2) : "—", ""], [num(r.rssi, 0), ""], [flagsOf(r).map((f) => f[0]).join(" · ") || "—", "st"]];
+      for (const [txt, cls] of cells) { const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td); }
+      tb.append(tr);
+    }
+  }
+  /* 이벤트 기록 (포트 9, 12/1): 새것이 위. 부피 null = 넘침 */
+  const EV_TONE = { 1: "k-cook", 2: "k-warn", 3: "k-warn", 4: "k-bad" };
+  const fmtStamp = (unix) => { const d = new Date(unix * 1000); return (d.getMonth() + 1) + "/" + d.getDate() + " " + fmtClock(unix * 1000); };
+  const fmtEnd = (a, b) => (new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString() ? fmtClock(b * 1000) : fmtStamp(b));
+  const evVol = (v) => (typeof v === "number" && isFinite(v) ? v.toFixed(1) : v === null ? "넘침" : "—");
+  function renderEvents() {
+    const v = state.dev, evs = v && Array.isArray(v.events) ? v.events : [], conn = $("ev-conn"), tb = $("ev-rows");
+    tb.textContent = "";
+    if (!evs.length) {
+      conn.dataset.state = "offline"; conn.textContent = "기록 없음";
+      const tr = document.createElement("tr"), td = document.createElement("td");
+      td.className = "empty"; td.colSpan = 7; td.textContent = "아직 받은 이벤트 기록 없음 — 조리 · 고갈 · 방출 · 누설이 끝나면 옴";
+      tr.append(td); tb.append(tr); return;
+    }
+    const newest = evs.reduce((m, r) => Math.max(m, r.rx_ms || 0), 0);
+    conn.dataset.state = "live"; conn.textContent = evs.length + "개 · 마지막 받음 " + fmtTime(newest);
+    const rows = evs.slice().sort((a, b) => b.start_unix - a.start_unix || (b.event_seq || 0) - (a.event_seq || 0));
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      const end = typeof r.end_unix === "number" ? r.end_unix : r.start_unix + (r.dur_s || 0);
+      const cells = [[r.kind_name || "모름", EV_TONE[r.kind] || ""], [typeof r.event_seq === "number" ? String(r.event_seq) : "—", ""], [fmtStamp(r.start_unix), ""], [fmtEnd(r.start_unix, end), ""],
+        [typeof r.dur_s === "number" ? (r.dur_s < 90 ? r.dur_s + "초" : dur(r.dur_s * 1000)) : "—", ""], [evVol(r.std_l), "pv"], [evVol(r.act_l), ""]];
       for (const [txt, cls] of cells) { const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td); }
       tb.append(tr);
     }
@@ -1272,6 +1347,7 @@ function meterApp(P, cfg) {
     renderFocusHead();
     redraw();
     renderLora();
+    renderEvents();
     renderLte();
     renderPaths();
     renderEndu();
@@ -1488,7 +1564,7 @@ function meterApp(P, cfg) {
     const t = newestT(), now = Date.now();
     if (t === state.pubT || now - state.pubAt < 10000) return;
     state.pubT = t; state.pubAt = now;
-    state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist, cal: v.cal, track: v.track || null } } })
+    state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist, cal: v.cal, track: v.track || null, events: (v.events || []).slice(-30) } } })
       .catch((e) => { const c = e && e.code; if (c === "invalid_argument" || c === "revoked" || c === "not_granted") state.pubOff = true; });
   }
   function subscribeShared() {

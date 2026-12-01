@@ -6,7 +6,13 @@
 #define OFF_FLAG   (OFF_REP + RING_REPORT_SIZE)   /* 32 */
 #define OFF_SPARE  (OFF_FLAG + 1u)              /* 33 */
 #define OFF_CRC    (OFF_FLAG + 2u)              /* 34 */
+#define OFF_EXT    (OFF_CRC + 2u)               /* 36: 내용 뒤쪽 (12/1) */
+#define OFF_LEN    60u
+#define OFF_PORT   61u
+#define OFF_CRC2   62u
 _Static_assert(OFF_CRC + 2u <= RING_REC_SIZE, "링 칸에 보고가 안 들어감");
+_Static_assert(OFF_EXT + (RING_PAYLOAD_MAX - RING_REPORT_SIZE) == OFF_LEN, "뒤쪽 칸 배치가 틀림");
+_Static_assert(OFF_CRC2 + 2u == RING_REC_SIZE, "뒤쪽 CRC 자리가 틀림");
 _Static_assert(256u % RING_REC_SIZE == 0u, "칸이 페이지를 넘음");
 #define FLAG_UNSENT 0x01u
 
@@ -111,23 +117,41 @@ ring_err_t ring_mount(ring_t *r, const spi_dev_t *dev, uint32_t base, uint32_t s
     return RING_OK;
 }
 
-static void build(uint8_t *b, uint32_t seq, const uint8_t *rep)
+static void build(uint8_t *b, uint32_t seq, uint8_t port, const uint8_t *rep, uint8_t len)
 {
-    memset(b, 0xFF, RING_REC_SIZE);      /* 36–63 은 비움 */
+    memset(b, 0xFF, RING_REC_SIZE);      /* 옛 모양(28 B · 포트 1)이면 36–63 은 비움 */
     b[0] = (uint8_t)seq;
     b[1] = (uint8_t)(seq >> 8);
     b[2] = (uint8_t)(seq >> 16);
     b[3] = (uint8_t)(seq >> 24);
-    memcpy(b + OFF_REP, rep, RING_REPORT_SIZE);
+    memcpy(b + OFF_REP, rep, len < RING_REPORT_SIZE ? len : RING_REPORT_SIZE);
     b[OFF_FLAG] = 0xFFu;                 /* 안 보냄 */
     b[OFF_SPARE] = 0xFFu;
     const uint16_t crc = ring_crc16(b, OFF_FLAG);
     b[OFF_CRC] = (uint8_t)crc;
     b[OFF_CRC + 1] = (uint8_t)(crc >> 8);
+    if (len != RING_REPORT_SIZE || port != RING_PORT_REPORT) {
+        if (len > RING_REPORT_SIZE) {
+            memcpy(b + OFF_EXT, rep + RING_REPORT_SIZE, (size_t)(len - RING_REPORT_SIZE));
+        }
+        b[OFF_LEN] = len;
+        b[OFF_PORT] = port;
+        const uint16_t c2 = ring_crc16(b + OFF_EXT, OFF_CRC2 - OFF_EXT);
+        b[OFF_CRC2] = (uint8_t)c2;
+        b[OFF_CRC2 + 1] = (uint8_t)(c2 >> 8);
+    }
 }
 
 ring_err_t ring_append(ring_t *r, const uint8_t report[RING_REPORT_SIZE], uint32_t *seq_out)
 {
+    return ring_append_rec(r, RING_PORT_REPORT, report, RING_REPORT_SIZE, seq_out);
+}
+
+ring_err_t ring_append_rec(ring_t *r, uint8_t port, const uint8_t *report, uint8_t len, uint32_t *seq_out)
+{
+    if (len == 0u || len > RING_PAYLOAD_MAX || port == 0xFFu) {
+        return RING_E_ARG;
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
         const uint32_t seq = r->next_seq;
         const uint32_t addr = slot_addr(r, seq);
@@ -141,8 +165,12 @@ ring_err_t ring_append(ring_t *r, const uint8_t report[RING_REPORT_SIZE], uint32
         set_oldest(r);
 
         uint8_t b[RING_REC_SIZE], chk[RING_REC_SIZE];
-        build(b, seq, report);
-        if (w25q_program(r->dev, addr, b, sizeof(b)) != W25Q_OK ||
+        build(b, seq, port, report, len);
+        /* 뒤쪽(36–63)이 있으면 그것부터 쓰고 앞(0–35)을 나중에 — 한 번에 쓰다 끊기면 앞 CRC 는 맞고 뒤쪽이 다 FFh 인 칸이
+         * 생길 수 있어 옛 칸(28 B)으로 잘못 읽힘. 앞 CRC 가 맞으면 뒤쪽은 이미 다 쓰인 것 (12/1 검수) */
+        const bool ext = b[OFF_PORT] != 0xFFu;
+        if ((ext && w25q_program(r->dev, addr + OFF_EXT, b + OFF_EXT, RING_REC_SIZE - OFF_EXT) != W25Q_OK) ||
+            w25q_program(r->dev, addr, b, ext ? OFF_EXT : RING_REC_SIZE) != W25Q_OK ||
             w25q_read(r->dev, addr, chk, sizeof(chk)) != W25Q_OK) {
             return RING_E_FLASH;
         }
@@ -174,8 +202,30 @@ ring_err_t ring_read(const ring_t *r, uint32_t seq, ring_rec_t *out)
     if (!valid_at(r, b, seq % r->slots) || rd32(b + OFF_SEQ) != seq) {
         return RING_E_MISSING;
     }
+    bool old = true;                        /* 36–63 이 다 FFh = 옛 모양 (28 B · 포트 1) */
+    for (uint32_t i = OFF_EXT; i < RING_REC_SIZE; i++) {
+        if (b[i] != 0xFFu) {
+            old = false;
+            break;
+        }
+    }
+    memset(out->report, 0xFF, sizeof(out->report));
+    if (old) {
+        out->len = RING_REPORT_SIZE;
+        out->port = RING_PORT_REPORT;
+    } else {
+        const uint16_t c2 = (uint16_t)(b[OFF_CRC2] | b[OFF_CRC2 + 1] << 8);
+        if (c2 != ring_crc16(b + OFF_EXT, OFF_CRC2 - OFF_EXT) || b[OFF_LEN] == 0u || b[OFF_LEN] > RING_PAYLOAD_MAX) {
+            return RING_E_MISSING;          /* 뒤쪽을 쓰다 끊김 */
+        }
+        out->len = b[OFF_LEN];
+        out->port = b[OFF_PORT];
+        if (out->len > RING_REPORT_SIZE) {
+            memcpy(out->report + RING_REPORT_SIZE, b + OFF_EXT, (size_t)(out->len - RING_REPORT_SIZE));
+        }
+    }
     out->seq = seq;
-    memcpy(out->report, b + OFF_REP, RING_REPORT_SIZE);
+    memcpy(out->report, b + OFF_REP, out->len < RING_REPORT_SIZE ? out->len : RING_REPORT_SIZE);
     out->sent = (b[OFF_FLAG] & FLAG_UNSENT) == 0u;
     return RING_OK;
 }
@@ -208,6 +258,11 @@ ring_err_t ring_mark_sent(const ring_t *r, uint32_t seq)
 
 ring_err_t ring_find_unsent(const ring_t *r, uint32_t max_back, uint32_t *seq_out)
 {
+    return ring_find_unsent_port(r, max_back, 0xFFu, seq_out);
+}
+
+ring_err_t ring_find_unsent_port(const ring_t *r, uint32_t max_back, uint8_t port, uint32_t *seq_out)
+{
     bool found = false;
     for (uint32_t i = 1; i <= max_back && i <= r->next_seq; i++) {
         const uint32_t seq = r->next_seq - i;
@@ -219,7 +274,7 @@ ring_err_t ring_find_unsent(const ring_t *r, uint32_t max_back, uint32_t *seq_ou
         if (e == RING_E_FLASH) {
             return e;
         }
-        if (e == RING_OK && !rec.sent) {
+        if (e == RING_OK && !rec.sent && (port == 0xFFu || rec.port == port)) {   /* FFh = 모든 포트 */
             *seq_out = seq;                 /* 거슬러 가며 덮어써서 가장 오래된 것이 남음 */
             found = true;
         }

@@ -150,3 +150,60 @@ void HAL_ADC_MspDeInit(ADC_HandleTypeDef *hadc)
         __HAL_RCC_ADC_CLK_DISABLE();
     }
 }
+
+#ifdef HAL_PKA_MODULE_ENABLED
+#include <stdbool.h>
+/* 원격 갱신 서명 검사 (ota_stm32.c) — 검사하는 동안만 켰다가 끔.
+ * PKA 는 켜질 때(INITOK) RNG 에서 난수를 받아야 하므로 RNG 를 먼저 켬 (ST 예제 PKA_ECDSA_Verify: RNG 커널 시계 HSI48 → RNG → PKA).
+ * HSI48 은 평소 꺼져 있음 → 여기서 켠 것이면 끝날 때 다시 끔 */
+static bool s_hsi48_ours;
+
+void HAL_RNG_MspInit(RNG_HandleTypeDef *hrng)
+{
+    if (hrng->Instance == RNG) {
+        if ((RCC->CR & RCC_CR_HSI48ON) == 0u) {
+            RCC_OscInitTypeDef osc = {0};
+            osc.OscillatorType = RCC_OSCILLATORTYPE_HSI48;
+            osc.HSI48State = RCC_HSI48_ON;
+            osc.PLL.PLLState = RCC_PLL_NONE;
+            s_hsi48_ours = true;
+            (void)HAL_RCC_OscConfig(&osc);      /* 안 켜지면 HAL_RNG_Init 이 시간 초과로 실패함 */
+        }
+        __HAL_RCC_RNG_CONFIG(RCC_RNGCLKSOURCE_HSI48);
+        __HAL_RCC_RNG_CLK_ENABLE();
+    }
+}
+
+void HAL_RNG_MspDeInit(RNG_HandleTypeDef *hrng)
+{
+    if (hrng->Instance == RNG) {
+        __HAL_RCC_RNG_FORCE_RESET();
+        __HAL_RCC_RNG_RELEASE_RESET();
+        __HAL_RCC_RNG_CLK_DISABLE();
+        if (s_hsi48_ours) {
+            RCC_OscInitTypeDef osc = {0};
+            osc.OscillatorType = RCC_OSCILLATORTYPE_HSI48;
+            osc.HSI48State = RCC_HSI48_OFF;
+            osc.PLL.PLLState = RCC_PLL_NONE;
+            (void)HAL_RCC_OscConfig(&osc);
+            s_hsi48_ours = false;
+        }
+    }
+}
+
+void HAL_PKA_MspInit(PKA_HandleTypeDef *hpka)
+{
+    if (hpka->Instance == PKA) {
+        __HAL_RCC_PKA_CLK_ENABLE();         /* 인터럽트는 안 씀 (기다리는 방식) */
+    }
+}
+
+void HAL_PKA_MspDeInit(PKA_HandleTypeDef *hpka)
+{
+    if (hpka->Instance == PKA) {
+        __HAL_RCC_PKA_FORCE_RESET();
+        __HAL_RCC_PKA_RELEASE_RESET();
+        __HAL_RCC_PKA_CLK_DISABLE();
+    }
+}
+#endif /* HAL_PKA_MODULE_ENABLED */

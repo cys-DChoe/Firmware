@@ -366,6 +366,7 @@ static void test_sensors_read(void)
     near("대기압 Pa (BMP280)", r.sample.patm_pa, BMP_P_PA, 0.05);
     near("가스 온도 °C (BMP280)", r.sample.t_gas_c, BMP_T_C, 1e-5);
     ok("기압을 쟀으니 '못 잼' 표시 없음", !r.sample.patm_held);
+    ok("함체 안 온도 = 기압계 칩 온도 (1분 보고 v3, 12/1)", r.sample.t_box_ok && fabs(r.sample.t_box_c - BMP_T_C) < 1e-5);
 
     printf("기압 센서가 죽으면 마지막 기압 · 정압 센서 온도로 대신\n");
     f.bmp_dead = true;
@@ -374,6 +375,7 @@ static void test_sensors_read(void)
     near("마지막 기압 사용", r.sample.patm_pa, BMP_P_PA, 0.05);
     near("온도는 ABP2 것", r.sample.t_gas_c, 25.0, 1e-5);
     ok("'기압 못 잼' 표시", r.sample.patm_held);
+    ok("기압계를 못 읽으면 함체 안 온도 없음 (보고 0x8000)", !r.sample.t_box_ok);
 
     printf("범위를 살짝 벗어나면 버리지 않고 끝값으로\n");
     f.bmp_dead = false;

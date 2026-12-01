@@ -55,19 +55,65 @@ static void tick(fake_lte_t *f)
     }
     if (f->on && f->tls_open && f->resp_due > 0 && !f->no_reply && T(f) >= f->resp_at) {
         /* 서버 대답 (터널 앞단이 붙이는 머리글 흉내 — 128자를 넘는 줄도 있음) */
+        const int sock0 = f->sock_len;
         while (f->resp_due > 0) {
             f->resp_due--;
-            const bool was_empty = f->sock_len == 0;
-            f->sock_len += snprintf(f->sock + f->sock_len, sizeof(f->sock) - (size_t)f->sock_len,
+            /* 본문: 시험이 정한 것(body_cb)이 있으면 그것, 없으면 기본 */
+            const char *body = "{\"ok\": true, \"n\": 1}";
+            int blen = 20;
+            char own[4096];
+            if (f->body_n > 0) {
+                if (f->body_len[0] > 0) {
+                    blen = f->body_len[0];
+                    memcpy(own, f->bodies, (size_t)blen);
+                    body = own;
+                }
+                memmove(f->bodies, f->bodies + f->body_len[0], (size_t)(f->bodies_len - f->body_len[0]));
+                f->bodies_len -= f->body_len[0];
+                memmove(f->body_len, f->body_len + 1, sizeof(f->body_len) - sizeof(f->body_len[0]));
+                f->body_n--;
+            }
+            char len_hdr[48];
+            if (f->chunked) {
+                snprintf(len_hdr, sizeof(len_hdr), "Transfer-Encoding: chunked\r\n");
+            } else {
+                snprintf(len_hdr, sizeof(len_hdr), "Content-Length: %d\r\n", blen);
+            }
+            char one[6144];
+            int n = snprintf(one, sizeof(one),
                 "HTTP/1.1 %u %s\r\nDate: Mon, 30 Nov 2026 07:42:00 GMT\r\nContent-Type: application/json; charset=utf-8\r\n"
-                "Content-Length: 20\r\nConnection: keep-alive\r\n"
+                "%sConnection: keep-alive\r\n%s"
                 "Report-To: {\"endpoints\":[{\"url\":\"https:\\/\\/a.nel.cloudflare.com\\/report\\/v4?s=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz\"}],\"group\":\"cf-nel\",\"max_age\":604800}\r\n"
                 "NEL: {\"success_fraction\":0,\"report_to\":\"cf-nel\",\"max_age\":604800}\r\nServer: cloudflare\r\n"
-                "CF-RAY: a62836852e0bdd08-ICN\r\nalt-svc: h3=\":443\"; ma=86400\r\n\r\n{\"ok\": true, \"n\": 1}",
-                f->http_status, f->http_status == 200u ? "OK" : "Not Found");
-            if (was_empty) {
-                say(f, "\r\n+QSSLURC: \"recv\",0\r\n");
+                "CF-RAY: a62836852e0bdd08-ICN\r\nalt-svc: h3=\":443\"; ma=86400\r\n\r\n",
+                f->http_status, f->http_status == 200u ? "OK" : "Not Found", len_hdr, f->hdr_extra != NULL ? f->hdr_extra : "");
+            if (f->chunked) {
+                n += snprintf(one + n, sizeof(one) - (size_t)n, "%X\r\n", (unsigned)blen);
             }
+            if (f->split_body_at > 0 && f->split_at == 0 && f->split_body_at < blen) {
+                f->split_at = f->sock_len - sock0 + n + f->split_body_at;
+                f->split_body_at = 0;
+            }
+            memcpy(one + n, body, (size_t)blen);
+            n += blen;
+            if (f->chunked) {
+                memcpy(one + n, "\r\n0\r\n\r\n", 7);
+                n += 7;
+            }
+            if (f->sock_len + n <= (int)sizeof(f->sock)) {
+                memcpy(f->sock + f->sock_len, one, (size_t)n);
+                f->sock_len += n;
+            }
+        }
+        if (f->split_at > 0 && f->late_len == 0 && f->sock_len - sock0 > f->split_at) {
+            /* 대답이 두 조각으로 옴: 뒤쪽은 앞쪽을 다 읽어 간 뒤에 도착 */
+            f->late_len = f->sock_len - sock0 - f->split_at;
+            memcpy(f->late, f->sock + sock0 + f->split_at, (size_t)f->late_len);
+            f->sock_len = sock0 + f->split_at;
+            f->split_at = 0;
+        }
+        if (sock0 == 0 && f->sock_len > 0) {
+            say(f, "\r\n+QSSLURC: \"recv\",0\r\n");
         }
         if (f->close_after_posts > 0 && f->posts >= f->close_after_posts) {
             f->close_after_posts = 0;
@@ -75,12 +121,20 @@ static void tick(fake_lte_t *f)
             say(f, "\r\n+QSSLURC: \"closed\",0\r\n");
         }
     }
+    if (f->on && f->tls_open && f->late_len > 0 && f->sock_len == 0) {
+        /* 나눠 온 대답의 뒤쪽 조각이 도착 → 알림이 한 번 더 */
+        memcpy(f->sock, f->late, (size_t)f->late_len);
+        f->sock_len = f->late_len;
+        f->late_len = 0;
+        say(f, "\r\n+QSSLURC: \"recv\",0\r\n");
+    }
     if (f->on && f->off_at != 0u && T(f) >= f->off_at) {
         f->on = false;
         f->io = false;
         f->tls_open = false;
         f->sock_len = 0;
         f->resp_due = 0;
+        f->late_len = f->body_n = f->bodies_len = 0;
         if (f->key_down) {
             f->key_t = f->off_at;       /* 꺼진 뒤에도 눌려 있으면 그때부터 '켜기 누름'으로 셈 (2 s 넘으면 다시 켜짐) */
         }
@@ -223,6 +277,7 @@ static void handle(fake_lte_t *f, const char *c)
         f->tls_urc_at = 0;
         f->sock_len = 0;
         f->resp_due = 0;
+        f->late_len = f->body_n = f->bodies_len = 0;
         say(f, "\r\nOK\r\n");
     } else if (strcmp(c, "AT+QPOWD=1") == 0) {
         say(f, "\r\nOK\r\n");
@@ -262,6 +317,17 @@ static int w(void *ctx, const char *s, size_t n)
                                 if (k < 32) f->got_mask |= 1u << k;
                             }
                         }
+                    }
+                    if (f->body_cb != NULL && f->body_n < (int)(sizeof(f->body_len) / sizeof(f->body_len[0]))) {
+                        /* 시험이 정하는 대답 본문 — 이 POST 의 본문을 보고 만듦 (줄 달라 → F 줄 등) */
+                        char out[4096];
+                        int n = f->body_cb(f->body_ctx, body != NULL ? body + 4 : "", out, (int)sizeof(out));
+                        if (n < 0 || n > (int)sizeof(out) || f->bodies_len + n > (int)sizeof(f->bodies)) {
+                            n = 0;
+                        }
+                        memcpy(f->bodies + f->bodies_len, out, (size_t)n);
+                        f->bodies_len += n;
+                        f->body_len[f->body_n++] = n;
                     }
                     if (f->resp_due++ == 0) {
                         f->resp_at = T(f) + f->resp_delay;

@@ -14,6 +14,7 @@ echo "\n== 1분 보고 묶기 (report)"
 cc $CFLAGS -o "$OUT/test_report" Core/Src/report.c tests/host/test_report.c -lm
 "$OUT/test_report" "$OUT/report_vectors.txt"
 python3 tools/report_decode.py --selftest "$OUT/report_vectors.txt"
+python3 tools/report_decode.py --event-selftest   # 포트 9 이벤트 기록 (12/1)
 
 echo "\n== 센서 드라이버 (HSC · ABP2 · BMP280)"
 cc $CFLAGS -o "$OUT/test_sensors" Core/Src/hsc.c Core/Src/abp2.c Core/Src/bmp280.c Core/Src/sdp810.c Core/Src/ds18b20.c Core/Src/sensors.c \
@@ -41,9 +42,24 @@ echo "\n== LTE 켜기 · 망 확인 · 끄기 (EG915U)"
 cc $CFLAGS -Itests/host -o "$OUT/test_lte" Core/Src/lte.c tests/host/fake_lte.c tests/host/test_lte.c
 "$OUT/test_lte"
 
+echo "\n== 원격 갱신 받기 · 검사 (OTA)"
+cc $CFLAGS -o "$OUT/test_ota" Core/Src/ota.c Core/Src/sha256.c tests/host/test_ota.c
+"$OUT/test_ota"
+# 파이썬(서버 쪽 ota_srv.py)이 묶은 파일을 C 가 받아 해시가 같은지 대조
+PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT" <<'PY'
+import sys
+sys.path.insert(0, "bench/server")
+import ota_srv as o
+f = o.build(bytes((i * 31 + 7) & 0xFF for i in range(30001)), 0x6B0E5000, 2, lambda h: bytes(range(64)))
+open(sys.argv[1] + "/t.ota", "wb").write(f)
+open(sys.argv[1] + "/t.sha", "w").write(o.info(f)["sha256"])
+PY
+"$OUT/test_ota" "$OUT/t.ota" "$(cat "$OUT/t.sha")"
+
 echo "\n== 전체 흐름 (센서 → 계산 → 저장 → LoRa)"
 cc $CFLAGS -Itests/host -o "$OUT/test_app" Core/Src/app.c Core/Src/meter.c Core/Src/report.c Core/Src/ring.c Core/Src/w25q.c \
    Core/Src/nvlog.c Core/Src/persist.c Core/Src/nv_w25q.c Core/Src/rak3172.c Core/Src/lowpower.c Core/Src/lte.c \
+   Core/Src/ota.c Core/Src/sha256.c \
    tests/host/fake_w25q.c tests/host/fake_rak.c tests/host/fake_lte.c tests/host/test_app.c -lm
 "$OUT/test_app" "$OUT/cal_vectors.txt"
 python3 tools/report_decode.py --selftest "$OUT/cal_vectors.txt"
@@ -75,7 +91,7 @@ print("  LTE 결과 파이썬 풀기:", "통과" if not lbad else f"다름 {lbad
 sys.exit(1 if bad or lbad else 0)
 PY
 if command -v node >/dev/null; then
-  node tools/codec_selftest.js bench/nucleo_lora/chirpstack_codec.js "$OUT/cal_vectors.txt"
+  node tools/codec_selftest.js bench/nucleo_lora/chirpstack_codec.js "$OUT/cal_vectors.txt" "$OUT/report_vectors.txt"
 else
   echo "  (node 없음 — ChirpStack 코덱 대조 건너뜀)"
 fi

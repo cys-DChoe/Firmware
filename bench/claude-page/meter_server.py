@@ -22,9 +22,13 @@ RECENT_MAX = 240     # 1분 보고 (4시간)
 LIVE_MAX = 720       # 5초 빠른 보고 (1시간)
 LIVE_FIRST = 360     # 처음 부를 때 빠른 보고는 30분치만 (응답이 너무 크면 앱 다리를 못 넘음)
 RECENT_KEYS = ("rx_ms", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c", "patm_pa", "batt_mv",
-               "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "via", "lora_ms", "lte_ms")
+               "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "via", "lora_ms", "lte_ms",
+               "box_c", "total_m3")   # 12/1 보고 v3
 LIVE_KEYS = ("rx_ms", "fcnt", "live_seq", "dp_pa", "pg_pa", "flow_nm3h", "total_nm3", "total_m3", "t_c", "state", "flowing",
              "zero_unset", "read_miss", "n", "rssi", "snr", "via", "lora_ms", "lte_ms")
+EVENT_KEYS = ("rx_ms", "kind", "kind_name", "event_seq", "start_unix", "end_unix", "dur_s", "std_l", "act_l", "via",
+              "lora_ms", "lte_ms")   # 이벤트 기록 (포트 9, 12/1)
+EVENTS_MAX = 100
 
 mcp = FastMCP("gasmeter-lora")
 _cache = {"mtime": None, "data": None}
@@ -53,7 +57,8 @@ def _slim(rows, keys, since_ms, cap):
 def get_meter(since_ms: int = 0) -> dict:
     """계량기 LoRa 보고. since_ms 보다 뒤에 받은 것만 (0 이면 최근 것 전부 — 1분 보고 4시간 · 5초 보고 30분).
     devices{devEui: {name, last(마지막 1분 보고), recent[1분 보고], live[5초 빠른 보고], lte(마지막 LTE 시험), lte_hist[],
-    counts(횟수 보고), cal(교정값 보고), joined_ms, rx_total, track(장시간 시험 추적)}} — 각 줄의 rx_ms 는 맥이 받은 시각(ms).
+    counts(횟수 보고), cal(교정값 보고), joined_ms, rx_total, track(장시간 시험 추적),
+    events[이벤트 기록 — 조리 · 고갈 · 방출 · 누설, 시작 시각 순, since_ms 와 상관없이 최근 100개]}} — 각 줄의 rx_ms 는 맥이 받은 시각(ms).
     receiver = {ok, age_s}: 수신기 파일이 마지막으로 바뀐 뒤 흐른 초."""
     data, mtime = _load()
     now = time.time()
@@ -74,6 +79,7 @@ def get_meter(since_ms: int = 0) -> dict:
             "joined_ms": v.get("joined_ms"),
             "rx_total": v.get("rx_total"),
             "track": v.get("track"),
+            "events": _slim(v.get("events"), EVENT_KEYS, 0, EVENTS_MAX),
         }
     return {
         "now_ms": int(now * 1000),

@@ -158,6 +158,8 @@ typedef struct {
     size_t tx_len;
     size_t tx_sent;                 /* tx 앞쪽 이만큼은 보냈고 대답(HTTP 상태 줄)을 기다리는 중 — 대답 없이 연결이 닫히면 다시 보냄 (11/30 검수 고칠 것 1) */
     size_t post_len[2];             /* 대답을 기다리는 POST 마다 본문 길이 (보낸 순서) */
+    void (*on_line)(void *ctx, const char *line);   /* 서버 대답 본문 중 "F," · "C," · "A," 로 시작하는 줄 (원격 갱신 줄 · 명령 · 받은 순번 알림) — lte_set_line_cb */
+    void *on_line_ctx;
 } lte_t;
 
 void lte_init(lte_t *l, const lte_io_t *io);
@@ -169,11 +171,15 @@ bool lte_start(lte_t *l, uint32_t now_s);
 bool lte_link_cfg(lte_t *l, const char *host, const char *path);
 /* 보고 연결 켜기 시작: 켜고 → 망 등록 → 데이터 연결 → TLS 열기, 그 뒤 lte_stop 할 때까지 켜 둠. 주소가 없거나 하는 중이면 false */
 bool lte_link_start(lte_t *l, uint32_t now_s);
+/* 서버가 대답 본문에 실어 준 줄을 받을 곳 (12/1 원격 갱신 · 받은 순번 알림). "F," · "C," · "A," 로 시작하는 줄만 넘김 — lte_step 안에서 불리니 짧게 끝낼 것 */
+void lte_set_line_cb(lte_t *l, void (*fn)(void *ctx, const char *line), void *ctx);
 /* TLS 가 열려 있어 지금 보낼 수 있나 */
 bool lte_link_up(const lte_t *l);
 /* 보낼 줄 하나를 쌓음 (줄바꿈은 여기서 붙임). 다음 lte_step 에서 쌓인 줄을 POST 하나로 보냄.
  * 연결을 여는 중 · 다시 여는 중에도 쌓임 (넘치면 오래된 줄부터 버림). 보고 연결이 아니면 false */
 bool lte_link_put(lte_t *l, const char *line, size_t n);
+/* 보낼 줄 칸에 남은 자리 (B). 보고 연결이 아니면 0 — 이만큼 안에서만 넣으면 오래된 줄을 안 버림 (12/1 한 시간 묶음) */
+size_t lte_link_room(const lte_t *l);
 /* 지금 켜져 있나 (STATUS) */
 bool lte_is_on(const lte_t *l);
 /* 켜져 있는 모듈을 끄기만 함 (PWRKEY → 안 되면 리셋 뒤 PWRKEY). 꺼져 있거나 하는 중이면 false */

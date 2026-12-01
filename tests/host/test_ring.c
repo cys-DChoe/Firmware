@@ -236,6 +236,88 @@ static void test_ring_verify(void)
     ok("섹터 경계 아닌 시작 주소 거부", ring_mount(&r, &DEV, 100, 4) == RING_E_ARG);
 }
 
+static void test_ring_ext(void)
+{
+    printf("링 — 긴 내용 · 포트 (12/1: 1분 보고 v3 34 B · 다른 포트 기록)\n");
+    chip_new();
+    ring_t r;
+    ring_mount(&r, &DEV, 0, 4);
+    uint8_t old[RING_REPORT_SIZE], v3[34], ev[22];
+    rep_for(0, old);
+    for (unsigned k = 0; k < sizeof(v3); k++) {
+        v3[k] = (uint8_t)(0x30 + k);
+    }
+    for (unsigned k = 0; k < sizeof(ev); k++) {
+        ev[k] = (uint8_t)(0x90 + k);
+    }
+    uint32_t s0 = 9, s1 = 9, s2 = 9;
+    ok("옛 모양(28 B) · v3(34 B) · 다른 포트 22 B 차례로 씀",
+       ring_append(&r, old, &s0) == RING_OK && ring_append_rec(&r, 1, v3, 34, &s1) == RING_OK &&
+           ring_append_rec(&r, 8, ev, 22, &s2) == RING_OK && s0 == 0 && s1 == 1 && s2 == 2);
+    const uint8_t *raw1 = C.mem + 64;
+    ok("v3 칸: 앞 28 B 는 4–31 · 뒤 6 B 는 36–41 · 길이 34 · 포트 1 · 뒤쪽 CRC",
+       raw1[4] == 0x30 && raw1[31] == 0x30 + 27 && raw1[36] == 0x30 + 28 && raw1[41] == 0x30 + 33 && raw1[42] == 0xFF &&
+           raw1[60] == 34 && raw1[61] == 1 && (raw1[62] | raw1[63] << 8) == ring_crc16(raw1 + 36, 26) &&
+           (raw1[34] | raw1[35] << 8) == ring_crc16(raw1, 32));
+    ring_rec_t rec;
+    ok("옛 칸 읽기: 길이 28 · 포트 1 · 안 보냄",
+       ring_read(&r, 0, &rec) == RING_OK && rec.len == 28 && rec.port == 1 && !rec.sent &&
+           memcmp(rec.report, old, 28) == 0);
+    ok("v3 읽기: 34 B 그대로", ring_read(&r, 1, &rec) == RING_OK && rec.len == 34 && rec.port == 1 && memcmp(rec.report, v3, 34) == 0);
+    ok("다른 포트 읽기: 22 B · 포트 8", ring_read(&r, 2, &rec) == RING_OK && rec.len == 22 && rec.port == 8 &&
+                                      memcmp(rec.report, ev, 22) == 0);
+    ok("보냄 표시 → FEh", ring_mark_sent(&r, 1) == RING_OK && raw1[32] == 0xFE && ring_read(&r, 1, &rec) == RING_OK && rec.sent);
+    ok("표시를 고쳐도 내용 · 두 CRC 그대로", ring_read(&r, 1, &rec) == RING_OK && memcmp(rec.report, v3, 34) == 0);
+    ok("길이 0 · 53 · 포트 FFh 거부", ring_append_rec(&r, 1, v3, 0, NULL) == RING_E_ARG &&
+                                         ring_append_rec(&r, 1, v3, 53, NULL) == RING_E_ARG &&
+                                         ring_append_rec(&r, 0xFF, v3, 34, NULL) == RING_E_ARG);
+    uint32_t us = 99;
+    ok("포트로 골라 찾기: 포트 1 은 0 · 포트 8 은 2 · 포트 9 는 없음 · 모두면 0",
+       ring_find_unsent_port(&r, 10, 1, &us) == RING_OK && us == 0 && ring_find_unsent_port(&r, 10, 8, &us) == RING_OK &&
+           us == 2 && ring_find_unsent_port(&r, 10, 9, &us) == RING_E_MISSING && ring_find_unsent(&r, 10, &us) == RING_OK &&
+           us == 0);
+    ring_t r2;
+    ring_mount(&r2, &DEV, 0, 4);
+    ok("다시 켜도 다음 순번 3", r2.next_seq == 3);
+
+    printf("링 — 뒤쪽(36–63)을 쓰다 끊김\n");
+    C.cut_program_at = 10;                  /* 뒤쪽을 먼저 씀 (12/1 검수) — 뒤쪽 10 B 만 쓰이고 앞은 아직 안 씀 */
+    ring_append_rec(&r2, 1, v3, 34, NULL);
+    C.dead = false;
+    ring_t r3;
+    ring_mount(&r3, &DEV, 0, 4);
+    ok("다시 켜면 깨진 칸 건너 다음 순번 4", r3.next_seq == 4);
+    ok("깨진 3 은 없는 기록 (앞이 안 쓰임) · 2 는 그대로", ring_read(&r3, 3, &rec) == RING_E_MISSING &&
+                                                             ring_read(&r3, 2, &rec) == RING_OK && rec.port == 8);
+    ok("마지막 기록은 깨진 칸 앞 2", ring_last(&r3, &rec) == RING_OK && rec.seq == 2);
+
+    /* 12/1 검수: 칸을 쓰는 어느 바이트에서 끊겨도 v3 기록이 옛 칸(28 B)으로 읽히면 안 됨 — 없는 기록이거나 34 B 그대로.
+     * 한 번에 64 B 를 쓰던 때는 앞 36 B 만 쓰이고 끊기면 '28 B · 포트 1 · 앞 바이트 3' 기록으로 읽혀 다시 보낼 때 28 B 로 나갔음 */
+    printf("링 — v3 칸을 쓰는 어느 자리에서 끊겨도 반쪽 기록으로 안 읽힘\n");
+    int half = 0, whole = 0, missing = 0;
+    for (int cut = 0; cut <= 64; cut++) {
+        chip_new();
+        ring_t w;
+        ring_mount(&w, &DEV, 0, 4);
+        ring_append(&w, old, NULL);
+        C.cut_program_at = cut;               /* 이 칸을 쓰는 페이지 쓰기 중 이 바이트 수를 넘는 첫 쓰기에서 끊김 */
+        ring_append_rec(&w, 1, v3, 34, NULL);
+        C.cut_program_at = -1;
+        C.dead = false;
+        ring_t w2;
+        ring_mount(&w2, &DEV, 0, 4);
+        const ring_err_t e = ring_read(&w2, 1, &rec);
+        if (e == RING_E_MISSING) {
+            missing++;
+        } else if (e == RING_OK && rec.len == 34 && rec.port == 1 && memcmp(rec.report, v3, 34) == 0) {
+            whole++;
+        } else {
+            half++;
+        }
+    }
+    ok("끊긴 자리 65곳: 반쪽 기록 0 · 없는 기록 또는 34 B 그대로", half == 0 && missing > 0 && whole > 0);
+}
+
 int main(void)
 {
     test_w25q();
@@ -244,6 +326,7 @@ int main(void)
     test_ring_power_cut();
     test_ring_sent();
     test_ring_verify();
+    test_ring_ext();
     free(C.mem);
     printf("\n%d / %d 통과\n", checks - fails, checks);
     return fails ? 1 : 0;

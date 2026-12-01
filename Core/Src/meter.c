@@ -158,6 +158,43 @@ bool meter_is_flowing(const meter_t *m)
     return m->evt_active || m->above_s > 0.0 || m->last_flow_m3h > m->cfg.event_start_m3h;
 }
 
+/* ---------- 끝난 이벤트 (12/1, meter.h meter_ev_t) ---------- */
+
+static void ev_push(meter_t *m, uint8_t kind, double start_clk, double dur_s, double nm3, double m3)
+{
+    if (m->evq_n >= METER_EV_QUEUE) {
+        m->evq_dropped++;                   /* 앱이 걸음마다 꺼내 가므로 실제로는 안 참 */
+        return;
+    }
+    meter_ev_t *e = &m->evq[m->evq_n++];
+    e->kind = (uint8_t)kind;
+    e->start_clk = start_clk;
+    e->dur_s = dur_s > 0.0 ? dur_s : 0.0;
+    e->nm3 = nm3;
+    e->m3 = m3;
+}
+
+bool meter_event_pop(meter_t *m, meter_ev_t *out)
+{
+    if (m->evq_n == 0u) {
+        return false;
+    }
+    *out = m->evq[0];
+    m->evq_n--;
+    memmove(&m->evq[0], &m->evq[1], (size_t)m->evq_n * sizeof(m->evq[0]));
+    return true;
+}
+
+/* 고갈 구간 닫기: end_clk 까지, sub 는 depl 누적 중 end 뒤 몫 */
+static void depl_close(meter_t *m, double end_clk, double sub_m3, double sub_nm3)
+{
+    if (end_clk < m->depl_start_clk) {
+        end_clk = m->depl_start_clk;
+    }
+    ev_push(m, METER_EV_DEPLETION, m->depl_start_clk, end_clk - m->depl_start_clk, fmax(m->depl_nm3 - sub_nm3, 0.0),
+            fmax(m->depl_m3 - sub_m3, 0.0));
+}
+
 /* ---------- 사용 이벤트 (4절) ---------- */
 
 static void evt_bins_clear(meter_t *m)
@@ -225,6 +262,13 @@ static void evt_step(meter_t *m, double q_h, double dv, double dvn, double dt)
             m->events.last_volume_m3 = m->evt_m3 - m->tail_m3;
             m->events.last_volume_nm3 = m->evt_nm3 - m->tail_nm3;
             m->events.last_duration_s = m->evt_s - m->tail_s;
+            /* 시작 = 지금 − 쌓은 시간 전부(확정 전 몫 포함), 끝 = 지금 − 꼬리 */
+            ev_push(m, METER_EV_COOK, m->clock_s - m->evt_s, m->events.last_duration_s, m->events.last_volume_nm3,
+                    m->events.last_volume_m3);
+            if (m->depl_latched) {
+                /* 고갈이 선 채 조리가 끝남 → 고갈 끝 = 조리 끝. 고갈 누적은 지난 읽기까지라 꼬리에서 이번 몫을 뺀 만큼 뺌 */
+                depl_close(m, m->clock_s - m->tail_s, m->tail_m3 - dv, m->tail_nm3 - dvn);
+            }
             m->evt_active = false;
             m->above_s = 0.0;
             m->cand_m3 = m->cand_nm3 = m->cand_s = 0.0;
@@ -254,7 +298,7 @@ static double idle_pressure(const meter_t *m)
     return meter_median(v, n);
 }
 
-static void depl_step(meter_t *m, double pg, double q_h, double dt)
+static void depl_step(meter_t *m, double pg, double q_h, double dv, double dvn, double dt)
 {
     const meter_cfg_t *c = &m->cfg;
     if (!m->evt_active) {
@@ -272,12 +316,21 @@ static void depl_step(meter_t *m, double pg, double q_h, double dt)
         cond = q_h < c->depl_flow_ratio * med;
     }
     if (cond) {
+        if (m->depl_s == 0.0) {
+            m->depl_m3 = m->depl_nm3 = 0.0;
+        }
         m->depl_s += dt;
+        m->depl_m3 += dv;
+        m->depl_nm3 += dvn;
         if (m->depl_s >= c->depl_hold_s && !m->depl_latched) {
             m->depletions++;
             m->depl_latched = true;     /* 조건이 풀릴 때까지 한 번만 셈 */
+            m->depl_start_clk = m->clock_s - m->depl_s;
         }
     } else {
+        if (m->depl_latched) {
+            depl_close(m, m->clock_s - dt, 0.0, 0.0);   /* 끝 = 조건이 선 마지막 읽기 구간의 뒤 */
+        }
         m->depl_s = 0.0;
         m->depl_latched = false;
     }
@@ -291,6 +344,7 @@ void meter_step(meter_t *m, const meter_sample_t *s, double dt)
     if (dt <= 0.0) {
         return;
     }
+    m->clock_s += dt;                       /* 이벤트 시각용 (이 읽기 구간의 뒤) */
     /* HSC 영점 따라가기 — SDP810 이 있고 흐름이 없을 때만 (meter_cfg_t 설명). 이번 값부터 새 영점으로 계산 */
     if (c->zero_track_tau_s > 0.0 && s->dp2_ok && !m->evt_active && s->dp2_pa > -c->zero_track_band_pa &&
         s->dp2_pa < c->zero_track_band_pa) {
@@ -320,6 +374,7 @@ void meter_step(meter_t *m, const meter_sample_t *s, double dt)
     m->last_t_k = t_k;
     m->last_flow_m3h = q_h;
     m->last_flow_nm3h = q_h * nf;
+    m->last_nf = nf;
 
     /* 4절: 사용량 = Σ Qₙ × Δt — 컷오프 아래는 잡음으로 보고 0 */
     const double dv = (q_h < c->cutoff_m3h) ? 0.0 : q * dt;
@@ -328,7 +383,7 @@ void meter_step(meter_t *m, const meter_sample_t *s, double dt)
     m->total_nm3 += dvn;
 
     evt_step(m, q_h, dv, dvn, dt);
-    depl_step(m, s->pg_pa, q_h, dt);
+    depl_step(m, s->pg_pa, q_h, dv, dvn, dt);
 
     /* 1분 누적 (시간 가중 평균) */
     m->m_s += dt;
@@ -395,12 +450,27 @@ void meter_minute(meter_t *m, meter_minute_t *out)
         if (venting) {
             m->vent_minutes++;
         }
+        if (venting) {
+            if (!m->vent_on) {
+                m->vent_on = true;
+                m->vent_start_clk = m->minute_clk;
+                m->vent_m3 = m->vent_nm3 = 0.0;
+            }
+            m->vent_m3 += m->m_m3;
+            m->vent_nm3 += m->m_nm3;
+        }
         /* flat_pg[head] = 지금 분, head 를 하나 밀면 vent_flat_min 칸 뒤가 10분 전 */
         m->flat_pg[m->flat_head] = r.pg_mean_pa;
         m->flat_head = (uint16_t)((m->flat_head + 1u) % METER_FLAT_SLOTS);
         if (m->flat_n < METER_FLAT_SLOTS) {
             m->flat_n++;
         }
+    }
+
+    if (m->vent_on && !r.venting) {
+        /* 방출 덩어리 끝 = 이 분(방출 아님)의 앞 경계 */
+        m->vent_on = false;
+        ev_push(m, METER_EV_VENT, m->vent_start_clk, m->minute_clk - m->vent_start_clk, m->vent_nm3, m->vent_m3);
     }
 
     /* 8절: 누설 B — 조리가 없는 30분 구간의 평균 차압이 문턱을 넘는 구간이 4개 이어지면 판정.
@@ -418,6 +488,14 @@ void meter_minute(meter_t *m, meter_minute_t *out)
                                           ? meter_discharge_c(c, dp_avg, m->last_rho, m->last_t_k, NULL)
                                           : c->discharge_c_low;
                 m->leak_flow_m3h = 3600.0 * meter_flow_m3s(dp_avg, m->last_rho, c_leak, c->throat_d_m, c->inlet_d_m);
+                if (m->leak_streak == 1u) {
+                    m->leak_run_clk = m->lw_start_clk;      /* 새 연속: 이 구간 앞이 시작 */
+                    m->leak_run_m3 = m->leak_run_nm3 = m->leak_run_s = 0.0;
+                }
+                const double v = m->leak_flow_m3h * m->lw_s / 3600.0;
+                m->leak_run_m3 += v;
+                m->leak_run_nm3 += v * m->last_nf;
+                m->leak_run_s += m->lw_s;
             } else {
                 m->leak_streak = 0;
             }
@@ -429,6 +507,12 @@ void meter_minute(meter_t *m, meter_minute_t *out)
         if (m->leak_active && !was_leak) {
             m->leaks++;
         }
+        if (was_leak && !m->leak_active) {
+            /* 끝 = 이 구간(문턱 못 넘음 · 조리 낌)의 앞. 부피 = 잰 구간 평균 유량 × 전체 길이 (다시 켜지지 않았으면 합 그대로) */
+            const double dur = m->lw_start_clk - m->leak_run_clk;
+            const double k = m->leak_run_s > 0.0 ? dur / m->leak_run_s : NAN;
+            ev_push(m, METER_EV_LEAK, m->leak_run_clk, dur, m->leak_run_nm3 * k, m->leak_run_m3 * k);
+        }
         if (!m->leak_active && m->leak_streak == 0) {
             m->leak_flow_m3h = 0.0;
         }
@@ -436,6 +520,7 @@ void meter_minute(meter_t *m, meter_minute_t *out)
         m->lw_s = 0.0;
         m->lw_minutes = 0;
         m->lw_valid = true;
+        m->lw_start_clk = m->clock_s;
     }
 
     /* 다음 분 준비 */
@@ -444,6 +529,7 @@ void meter_minute(meter_t *m, meter_minute_t *out)
     m->m_flowing = m->evt_active;
     m->m_oor = false;
     m->m_depl = m->depl_latched;
+    m->minute_clk = m->clock_s;
 
     if (out != NULL) {
         *out = r;

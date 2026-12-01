@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""1분 보고(형식 v2 28바이트 · 옛 v1 24바이트) 풀기 — 서버 쪽 참고 구현.
+"""1분 보고(형식 v3 34바이트 · 옛 v2 28 · v1 24바이트) 풀기 — 서버 쪽 참고 구현.
 
 v2(11/24) = v1 24바이트 + SDP810 차압 1분 평균(0.02 Pa) + DS18B20 온도(0.01 °C), 둘 다 부호 있는 16비트, 0x8000 = 없음.
+v3(12/1) = v2 28바이트 + 함체 안 온도(기압계 칩, 0.01 °C, 부호 있는 16비트, 0x8000 = 없음) + 누적 실제 부피(0.1 L, 32비트).
 
 펌웨어의 Core/Inc/report.h 표와 같은 형식. C 코드와 따로 짰고,
 tests/host/run.sh 가 C 가 묶은 값을 이걸로 풀어 맞는지 확인함.
@@ -13,11 +14,14 @@ tests/host/run.sh 가 C 가 묶은 값을 이걸로 풀어 맞는지 확인함.
     python3 tools/report_decode.py --cal 01...     # 포트 4 교정값 보고 풀기 (11/24)
     python3 tools/report_decode.py --live 01...    # 포트 5 빠른 보고 풀기 (11/30, 벤치 빌드)
     python3 tools/report_decode.py --lte 01...     # 포트 2 LTE 시험 결과 풀기
+    python3 tools/report_decode.py --event 01...   # 포트 9 이벤트 기록 풀기 (12/1)
+    python3 tools/report_decode.py --event-selftest  # 이벤트 기록 손으로 만든 벡터 대조 (12/1)
 """
 import struct
 import sys
 
-LEN = 28
+LEN = 34       # v3 (12/1)
+LEN_V2 = 28
 LEN_V1 = 24
 FMT = ">BHIIHhhhHBH"   # 버전 · 순번 · 시각 · 누적 · 유량 · 정압 · 차압 · 온도 · 대기압 · 배터리 · 상태 (앞 24 B)
 NONE16 = -32768        # 24 · 26 번 "값 없음"
@@ -37,20 +41,24 @@ FLAGS = [
     "INCOMPLETE",     # 측정 시간 54 s 미만
     "BOOT",           # 켠 뒤 첫 기록
     "FAULT_RESET",    # 워치독 · 오류로 재시작한 뒤 첫 기록
-    "BATT_OFF",       # 셀이 낮아 이 기록 뒤 측정 · 보고를 멈춤
+    "BATT_OFF",       # 셀이 낮아 이 기록 뒤 송신을 멈춤 (측정 · 기록은 계속 — 12/1 유섭님)
     "BARO_HELD",      # 기압을 못 잰 때가 있음 — 마지막 값(처음엔 해수면 값)으로 계산
 ]
 
 
 def decode(buf: bytes) -> dict:
-    if len(buf) not in (LEN, LEN_V1):
-        raise ValueError(f"길이가 {len(buf)} 바이트임 (28 · 옛 24 여야 함)")
+    if len(buf) not in (LEN, LEN_V2, LEN_V1):
+        raise ValueError(f"길이가 {len(buf)} 바이트임 (34 · 옛 28 · 24 여야 함)")
     ver, seq, unix_s, total, flow, pg, dp, t, patm, batt, flags = struct.unpack(FMT, buf[:LEN_V1])
-    if (ver, len(buf)) not in ((2, LEN), (1, LEN_V1)):
+    if (ver, len(buf)) not in ((3, LEN), (2, LEN_V2), (1, LEN_V1)):
         raise ValueError(f"형식 버전 {ver} 과 길이 {len(buf)} 가 안 맞음")
-    sdp = probe = NONE16
-    if ver == 2:
-        sdp, probe = struct.unpack(">hh", buf[LEN_V1:])
+    sdp = probe = box = NONE16
+    total_m3 = None
+    if ver >= 2:
+        sdp, probe = struct.unpack(">hh", buf[LEN_V1:LEN_V2])
+    if ver >= 3:
+        box, tm3 = struct.unpack(">hI", buf[LEN_V2:LEN])
+        total_m3 = tm3 / 10000.0
     return {
         "version": ver,
         "seq": seq,
@@ -66,12 +74,15 @@ def decode(buf: bytes) -> dict:
         "flag_names": [n for i, n in enumerate(FLAGS) if flags & (1 << i)],
         "sdp810_pa": None if sdp == NONE16 else sdp / 50.0,
         "ds18b20_c": None if probe == NONE16 else probe / 100.0,
+        "box_c": None if box == NONE16 else box / 100.0,        # 함체 안 온도 (v3, 기압계 칩)
+        "total_m3": total_m3,                                    # 누적 실제 부피 (v3)
     }
 
 
 # 눈금의 절반 = 반올림으로 생길 수 있는 최대 차이
 TOL = {"total_nm3": 0.00005, "flow_nm3h": 0.0005, "pg_pa": 0.5, "dp_pa": 0.025,
-       "t_c": 0.05, "patm_pa": 0.5, "batt_mv": 5, "sdp810_pa": 0.01, "ds18b20_c": 0.005}
+       "t_c": 0.05, "patm_pa": 0.5, "batt_mv": 5, "sdp810_pa": 0.01, "ds18b20_c": 0.005,
+       "box_c": 0.005, "total_m3": 0.00005}
 
 
 COUNTS_FMT = ">BHIIII"   # 버전 · 1분 보고 순번 · 조리 · 고갈 · 방출 분 · 누설(계량기 뒤)
@@ -163,9 +174,80 @@ def decode_cal(buf: bytes) -> dict:
     return d
 
 
+EVENT_PORT = 9          # 이벤트 기록 (12/1 유섭님) — 포트 8 은 Nucleo 벤치 기본 포트라 피함
+EVENT_FMT = ">BBHIIII"  # 형식 · 종류 · 이벤트 순번 · 시작 Unix 초 · 길이 초 · 표준 부피 0.1 L · 실제 부피 0.1 L
+EVENT_LEN = struct.calcsize(EVENT_FMT)     # 20 B
+EVENT_KINDS = {1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설"}
+EVENT_OVER = 0xFFFFFFFF  # 부피가 넘침
+
+
+def decode_event(buf: bytes) -> dict:
+    """포트 9 이벤트 기록 (20 B, 형식 1): 이벤트가 끝날 때 하나. 끝 = 시작 + 길이.
+    부피는 0.1 L 단위 (표준 = Nm³ × 10000, 실제 = m³ × 10000), 넘치면 0xFFFFFFFF → None.
+    모르는 종류는 거부하지 않고 '모름' 으로 (펌웨어가 종류를 늘려도 기록은 남게)."""
+    if len(buf) != EVENT_LEN:
+        raise ValueError(f"길이가 {len(buf)} 바이트임 ({EVENT_LEN} 여야 함)")
+    ver, kind, eseq, start, dur, std, act = struct.unpack(EVENT_FMT, buf)
+    if ver != 1:
+        raise ValueError(f"모르는 형식 버전 {ver}")
+    return {"kind": kind, "kind_name": EVENT_KINDS.get(kind, "모름"), "event_seq": eseq,
+            "start_unix": start, "dur_s": dur, "end_unix": start + dur,
+            "std_l": None if std == EVENT_OVER else std / 10.0,     # 표준상태 L (Nm³ × 1000)
+            "act_l": None if act == EVENT_OVER else act / 10.0}     # 실제 L
+
+
+# 표 (COMMON.md 이벤트 기록) 를 보고 손으로 만든 16진 — decode_event 와 따로 씀
+EVENT_VECTORS = [
+    # 조리 · 순번 258 · 시작 0x692D4F80 · 300 s · 표준 3000 (300.0 L) · 실제 3100 (310.0 L)
+    ("0101" "0102" "692D4F80" "0000012C" "00000BB8" "00000C1C",
+     {"kind": 1, "kind_name": "조리", "event_seq": 258, "start_unix": 0x692D4F80, "dur_s": 300,
+      "end_unix": 0x692D4F80 + 300, "std_l": 300.0, "act_l": 310.0}),
+    # 누설 · 순번 FFFF (마지막) · 하루 · 둘 다 넘침
+    ("0104" "FFFF" "692D4F80" "00015180" "FFFFFFFF" "FFFFFFFF",
+     {"kind": 4, "kind_name": "계량기 뒤 누설", "event_seq": 65535, "dur_s": 86400, "std_l": None, "act_l": None}),
+    # 고갈 · 순번 0 · 시각 0 · 길이 0 · 부피 0
+    ("0102" "0000" "00000000" "00000000" "00000000" "00000000",
+     {"kind": 2, "kind_name": "고갈", "event_seq": 0, "start_unix": 0, "dur_s": 0, "end_unix": 0, "std_l": 0.0, "act_l": 0.0}),
+    # 방출 · 순번 8000 · 실제만 넘침 1 칸 아래 (FFFFFFFE = 429496729.4 L) · 표준 1 (0.1 L)
+    ("0103" "8000" "FFFFFFF0" "0000000F" "00000001" "FFFFFFFE",
+     {"kind": 3, "kind_name": "방출", "event_seq": 32768, "start_unix": 0xFFFFFFF0, "dur_s": 15,
+      "end_unix": 0xFFFFFFFF, "std_l": 0.1, "act_l": 429496729.4}),
+    # 모르는 종류 9 — 받되 '모름'
+    ("0109" "0001" "00000001" "00000001" "00000001" "00000001", {"kind": 9, "kind_name": "모름"}),
+]
+EVENT_BAD = [
+    "0101" "0102" "692D4F80" "0000012C" "00000BB8" "000C1C",        # 19 B
+    "0101" "0102" "692D4F80" "0000012C" "00000BB8" "00000C1C00",    # 21 B
+    "0201" "0102" "692D4F80" "0000012C" "00000BB8" "00000C1C",      # 형식 2
+    "",
+]
+
+
+def selftest_event() -> int:
+    bad = n = 0
+    for hexs, want in EVENT_VECTORS:
+        got = decode_event(bytes.fromhex(hexs))
+        for k, v in want.items():
+            n += 1
+            ok = got[k] is None if v is None else (got[k] is not None and abs(got[k] - v) < 1e-6 if isinstance(v, float) else got[k] == v)
+            if not ok:
+                bad += 1
+                print(f"  FAIL 이벤트 {k}: {got[k]} / 표 {v}  ({hexs})")
+    for hexs in EVENT_BAD:
+        n += 1
+        try:
+            decode_event(bytes.fromhex(hexs))
+            bad += 1
+            print(f"  FAIL 이벤트 거부 안 함 ({hexs or '빈 것'})")
+        except ValueError:
+            pass
+    print(f"  이벤트 기록 풀기 대조: {n - bad} / {n} 통과")
+    return 1 if bad else 0
+
+
 def selftest(path: str) -> int:
     keys = ["seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c", "patm_pa", "batt_mv", "flags",
-            "sdp810_pa", "ds18b20_c"]
+            "sdp810_pa", "ds18b20_c", "box_c", "total_m3"]
     bad = n = 0
     for line in open(path, encoding="utf-8"):
         line = line.strip()
@@ -184,6 +266,20 @@ def selftest(path: str) -> int:
                     bad += 1
                     print(f"  FAIL 교정값 {k}: 파이썬 {got[k]} / C {v}  ({hexs})")
             continue
+        if line.startswith("E:"):     # 이벤트 기록 (12/1): 16진|종류|순번|시작|길이|표준 원값|실제 원값 (원값 0.1 L, 4294967295 = 넘침)
+            hexs, *vals = line[2:].split("|")
+            got = decode_event(bytes.fromhex(hexs))
+            raw = {"std_l": got["std_l"], "act_l": got["act_l"]}
+            for k, v in zip(["kind", "event_seq", "start_unix", "dur_s", "std_l", "act_l"], map(int, vals)):
+                n += 1
+                if k in raw:
+                    ok = raw[k] is None if v == EVENT_OVER else (raw[k] is not None and abs(raw[k] - v / 10.0) < 1e-6)
+                else:
+                    ok = got[k] == v
+                if not ok:
+                    bad += 1
+                    print(f"  FAIL 이벤트 {k}: 파이썬 {got[k]} / C {v}  ({hexs})")
+            continue
         if line.startswith("C:"):
             hexs, *vals = line[2:].split("|")
             got = decode_counts(bytes.fromhex(hexs))
@@ -196,7 +292,7 @@ def selftest(path: str) -> int:
         hexs, *vals = line.split("|")
         want = dict(zip(keys, map(float, vals)))
         got = decode(bytes.fromhex(hexs))
-        for k in keys:
+        for k in keys[:len(vals)]:
             n += 1
             if k == "flags":
                 ok = got[k] == int(want[k])
@@ -227,6 +323,12 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--live":
         for k, v in decode_live(bytes.fromhex(sys.argv[2])).items():
             print(f"{k:12} {v}")
+        sys.exit(0)
+    if len(sys.argv) == 2 and sys.argv[1] == "--event-selftest":
+        sys.exit(selftest_event())
+    if len(sys.argv) == 3 and sys.argv[1] == "--event":
+        for k, v in decode_event(bytes.fromhex(sys.argv[2])).items():
+            print(f"{k:12s} {v}")
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--counts":
         for k, v in decode_counts(bytes.fromhex(sys.argv[2])).items():

@@ -238,6 +238,8 @@ int main(void)
             const double sdp_avg = sdp_n > 0u ? sdp_sum / (double)sdp_n : NAN;
             r.sdp_dp_pa = sdp_avg;                       /* NAN 이면 0x8000 */
             r.t_probe_c = s.ds_ok ? s.ds_t_c : NAN;
+            r.t_box_c = NAN;                             /* 보고 v3(12/1) 함체 온도 · 실제 부피 칸은 벤치에선 안 채움 */
+            r.total_m3 = 0.0;
             uint8_t buf[REPORT_LEN];
             const size_t len = report_encode(&r, buf);
             printf("[보고] #%u  정압 %.1f Pa · 차압 평균 %.3f Pa (%lu개) · 온도 %.2f C · 대기압 %.1f Pa · SDP810 평균 %.3f Pa (%lu개) · DS18B20 %.2f C\n",

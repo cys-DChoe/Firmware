@@ -38,6 +38,49 @@ static uint32_t run(uint32_t limit)
     return now - t0;
 }
 
+/* ---------- 서버가 대답 본문에 실어 준 줄 (12/1 원격 갱신) ---------- */
+static char got[16][LTE_LINE_MAX];
+static int got_n, got_tag;
+static void on_line(void *ctx, const char *line)
+{
+    got_tag = *(int *)ctx;
+    if (got_n < 16) {
+        snprintf(got[got_n], sizeof(got[0]), "%s", line);
+    }
+    got_n++;
+}
+/* 가짜 서버: 정해 둔 본문을 그대로 돌려줌 */
+static const char *srv_body;
+static int srv_calls;
+static int body_fixed(void *ctx, const char *req, char *out, int cap)
+{
+    (void)ctx;
+    (void)req;
+    srv_calls++;
+    if (srv_body == NULL) {
+        return 0;
+    }
+    return snprintf(out, (size_t)cap, "%s", srv_body);
+}
+/* 갱신 줄 모양(108자) — CRC 는 여기서 안 봄(ota.c 가 봄) */
+static void f_line(unsigned idx, char *out)
+{
+    int n = snprintf(out, 128, "F,%04X,", idx);
+    for (int i = 0; i < 48; i++) {
+        n += snprintf(out + n, 128u - (size_t)n, "%02X", (unsigned)((idx * 7u + (unsigned)i) & 0xFFu));
+    }
+    snprintf(out + n, 128u - (size_t)n, ",%04X", (idx * 0x1021u) & 0xFFFFu);
+}
+/* 줄 하나를 POST 하고 대답을 다 읽을 때까지 */
+static void post_wait(const char *line, int secs)
+{
+    lte_link_put(&L, line, strlen(line));
+    for (int i = 0; i < secs; i++) {
+        now++;
+        lte_step(&L, now);
+    }
+}
+
 int main(void)
 {
     printf("정상: 켜고 → 유심 → 망 등록 → 신호 · 통신사 → AT+QPOWD 로 끔\n");
@@ -531,6 +574,183 @@ int main(void)
     ok("시작", lte_start(&L, now));
     run(600);
     ok("ping 4/4 · 보고 연결 아님 · 꺼짐", L.res.data == LTE_D_OK && L.res.ping_rcvd == 4u && !L.link_on && F.sslopen_cmds == 0 && !F.on);
+
+    printf("서버 대답 본문의 줄 넘겨받기: \"F,\" · \"C,\" 로 시작하는 줄만 (12/1 원격 갱신)\n");
+    {
+        const char *req = "8992A03278A79D8B,7,016B0E600000000010";
+        char l0[128], l1[128], l2[128], body[1024];
+        f_line(0, l0); f_line(1, l1); f_line(2, l2);
+        int tag = 7;
+        lte_stop(&L); run(120); L.done = false;
+        fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
+        lte_set_line_cb(&L, on_line, &tag);
+        F.body_cb = body_fixed;
+        lte_link_start(&L, now); run(60);
+        ok("(열림)", lte_link_up(&L));
+
+        srv_body = NULL;                             /* 기본 본문 {"ok": true, "n": 1} */
+        got_n = 0;
+        post_wait(req, 4);
+        ok("보통 대답(머리글 · JSON 본문)에선 안 부름 · 200 은 셈", got_n == 0 && srv_calls == 1 && L.link_ok == 1u && L.awaiting == 0u && L.tx_len == 0u);
+
+        snprintf(body, sizeof(body), "%s\n%s\nC,0102\n%s\n", l0, l1, l2);
+        srv_body = body;
+        got_n = 0;
+        post_wait(req, 4);
+        ok("F 줄 3 · C 줄 1 을 온 차례대로 그대로 넘김 · 넘겨준 ctx 그대로", got_n == 4 && got_tag == 7 && strcmp(got[0], l0) == 0 &&
+           strcmp(got[1], l1) == 0 && strcmp(got[2], "C,0102") == 0 && strcmp(got[3], l2) == 0);
+        ok("본문이 있어도 200 은 한 번만 셈 · 칸 비움 · 다시 엶 없음", L.link_ok == 2u && L.link_http_err == 0u && L.awaiting == 0u && L.tx_len == 0u &&
+           L.link_reopens == 0u);
+
+        snprintf(body, sizeof(body), "%s\r\nC,07AABB\r\n%s\r\n", l0, l1);
+        got_n = 0;
+        post_wait(req, 4);
+        ok("줄 끝이 CRLF 여도 같음 (\\r 은 안 딸려 옴)", got_n == 3 && strcmp(got[0], l0) == 0 && strcmp(got[1], "C,07AABB") == 0 && strcmp(got[2], l1) == 0);
+
+        snprintf(body, sizeof(body), "%s\n%s", l0, l1);    /* 끝 줄에 줄바꿈 없음 */
+        got_n = 0;
+        post_wait(req, 4);
+        ok("본문 끝 줄에 줄바꿈이 없어도 끝 줄까지 넘김", got_n == 2 && strcmp(got[1], l1) == 0 && L.link_ok == 4u);
+
+        snprintf(body, sizeof(body), "f,0000,AA\nc,0102\n F,0001\nFX,1\nF\nC\n{\"F,\": 1}\nOKAY\n");
+        got_n = 0;
+        post_wait(req, 4);
+        ok("비슷한 줄(소문자 · 앞 공백 · 쉼표 없음 · JSON)은 안 넘김", got_n == 0 && L.link_ok == 5u);
+
+        /* 머리글이 더 붙음: 128자를 넘는 줄 · F, C, 가 줄 가운데 든 줄 */
+        static char hdr[700];
+        int hn = snprintf(hdr, sizeof(hdr), "X-Long: ");
+        for (int i = 0; i < 300; i++) {
+            hdr[hn++] = (char)('a' + i % 26);
+        }
+        snprintf(hdr + hn, sizeof(hdr) - (size_t)hn, "\r\nX-Note: F,0000,not-a-line\r\nSet-Cookie: C,0102; Path=/\r\nVia: 1.1 F,C,\r\n");
+        F.hdr_extra = hdr;
+        snprintf(body, sizeof(body), "%s\nC,0102\n", l2);
+        got_n = 0;
+        post_wait(req, 4);
+        ok("머리글이 늘고 128자를 넘겨도 본문 줄만 넘김 · 200 셈", got_n == 2 && strcmp(got[0], l2) == 0 && strcmp(got[1], "C,0102") == 0 && L.link_ok == 6u);
+        F.hdr_extra = NULL;
+
+        /* 너무 긴 줄: 줄 칸(128)에서 잘림 — 넘치지 않고, 잘린 채 넘어감 (갱신 줄은 길이 · CRC 로 걸러짐) */
+        static char big[900];
+        int bn = snprintf(big, sizeof(big), "F,0003,");
+        for (int i = 0; i < 400; i++) {
+            big[bn++] = (char)("0123456789ABCDEF"[i % 16]);
+        }
+        snprintf(big + bn, sizeof(big) - (size_t)bn, "\nC,");
+        bn += 3;
+        for (int i = 0; i < 300; i++) {
+            big[bn++] = '5';
+        }
+        snprintf(big + bn, sizeof(big) - (size_t)bn, "\n%s\n", l1);
+        srv_body = big;
+        got_n = 0;
+        post_wait(req, 4);
+        ok("400자 F 줄 · 300자 C 줄 → 127자로 잘려 넘어감 · 다음 줄은 온전", got_n == 3 && strlen(got[0]) == LTE_LINE_MAX - 1u &&
+           strncmp(got[0], "F,0003,0123", 11) == 0 && strlen(got[1]) == LTE_LINE_MAX - 1u && strcmp(got[2], l1) == 0 && L.link_ok == 7u);
+        srv_body = body;
+
+        printf("대답이 두 조각으로 옴 (읽기 두 번): 줄 한가운데 · 줄 경계\n");
+        snprintf(body, sizeof(body), "%s\n%s\n%s\n", l0, l1, l2);
+        F.split_body_at = 109 + 50;                  /* 둘째 줄의 50자 뒤 */
+        got_n = 0;
+        const int rc0 = F.recv_cmds;
+        post_wait(req, 6);
+        ok("읽기 두 번", F.recv_cmds == rc0 + 2);
+        ok("끊긴 줄은 앞 토막(50자)만 넘어가고 뒤 토막은 안 넘김 · 앞뒤 줄은 온전", got_n == 3 && strcmp(got[0], l0) == 0 && strlen(got[1]) == 50u &&
+           strncmp(got[1], l1, 50) == 0 && strcmp(got[2], l2) == 0);
+        ok("200 은 한 번 · 다시 엶 없음", L.link_ok == 8u && L.awaiting == 0u && L.link_reopens == 0u);
+        F.split_body_at = 109;                       /* 첫 줄 줄바꿈 바로 뒤 */
+        got_n = 0;
+        post_wait(req, 6);
+        ok("줄 경계에서 끊기면 세 줄 다 온전", got_n == 3 && strcmp(got[0], l0) == 0 && strcmp(got[1], l1) == 0 && strcmp(got[2], l2) == 0 && L.link_ok == 9u);
+        /* 뒤 토막이 하필 "C," 로 시작: 둘째 줄 끝 16진 한 글자(C) 앞에서 끊김 → 뒤 토막 "C,<CRC 4자>" 가 명령 줄처럼 보임 */
+        {
+            char lc[128];
+            f_line(1, lc);
+            lc[102] = 'C';                           /* 내용 끝 글자 */
+            snprintf(body, sizeof(body), "%s\n%s\n", l0, lc);
+            F.split_body_at = 109 + 102;
+            got_n = 0;
+            post_wait(req, 6);
+            printf("       (뒤 토막: %s)\n", got_n >= 3 ? got[2] : "-");
+            /* 지금은 뒤 토막 "C,1021" 이 명령 줄처럼 넘어감 (받는 쪽 app.c 가 명령 번호 · 길이로 거름) — 읽기 사이 줄 잇기를 넣으면 달라짐 */
+            ok("앞 줄은 온전 · 끊긴 줄 앞 토막은 F 줄 머리로 넘어감", got_n >= 2 && strcmp(got[0], l0) == 0 && strlen(got[1]) == 102u && strncmp(got[1], lc, 102) == 0);
+        }
+
+        printf("본문이 chunked 로 옴 (Content-Length 없음)\n");
+        F.chunked = true;
+        snprintf(body, sizeof(body), "%s\nC,0102\n%s\n", l0, l1);
+        got_n = 0;
+        const uint32_t ok0 = L.link_ok;
+        post_wait(req, 4);
+        ok("조각 길이 줄은 안 넘기고 본문 줄만 · 200 셈", got_n == 3 && strcmp(got[0], l0) == 0 && strcmp(got[1], "C,0102") == 0 && strcmp(got[2], l1) == 0 &&
+           L.link_ok == ok0 + 1u && L.awaiting == 0u);
+        F.chunked = false;
+
+        printf("대답 두 개가 한 번에 옴 · 첫 본문 끝에 줄바꿈 없음 → 둘째 상태 줄이 F 줄 끝에 붙음\n");
+        {
+            snprintf(body, sizeof(body), "%s\n%s", l0, l1);    /* 줄바꿈 없이 끝남 */
+            const uint32_t ok1 = L.link_ok, re1 = L.link_reopens;
+            const int p1 = F.posts;
+            F.resp_delay = 3;
+            got_n = 0;
+            lte_link_put(&L, req, strlen(req)); now++; lte_step(&L, now);
+            lte_link_put(&L, req, strlen(req)); now++; lte_step(&L, now);
+            ok("(POST 2 · 둘 다 대답 기다림)", F.posts == p1 + 2 && L.awaiting == 2u);
+            for (int i = 0; i < 6; i++) { now++; lte_step(&L, now); }
+            printf("       (줄 %d · 200 +%lu · 기다림 %u · 둘째 줄 길이 %u)\n", got_n, (unsigned long)(L.link_ok - ok1), (unsigned)L.awaiting,
+                   got_n >= 2 ? (unsigned)strlen(got[1]) : 0u);
+            ok("상태 줄 둘 다 셈 (대답 기다림 0 · 칸 비움)", L.link_ok == ok1 + 2u && L.awaiting == 0u && L.tx_len == 0u);
+            ok("붙어 온 F 줄은 상태 줄을 떼고 108자 그대로 넘김 · 네 줄 다 옴", got_n == 4 && strcmp(got[1], l1) == 0 && strcmp(got[3], l1) == 0);
+            for (int i = 0; i < 40; i++) { now++; lte_step(&L, now); }
+            ok("그 뒤 30 s 대답 없음으로 다시 열지 않음", L.link_reopens == re1 && lte_link_up(&L));
+            F.resp_delay = 1;
+        }
+
+        printf("받은 순번 알림 \"A,\" 줄도 넘김 (12/1) · 칸 남은 자리\n");
+        {
+            snprintf(body, sizeof(body), "A,0010,1234\na,0010,1234\n A,0011,0000\nAX,1\n%s\n", l0);
+            got_n = 0;
+            const uint32_t ok3 = L.link_ok;
+            ok("빈 칸이면 남은 자리 640 B", lte_link_room(&L) == LTE_LINK_BUF);
+            lte_link_put(&L, req, strlen(req));
+            ok("한 줄 넣으면 그만큼 (줄바꿈 포함) 줄어듦", lte_link_room(&L) == LTE_LINK_BUF - strlen(req) - 1u);
+            post_wait(req, 4);
+            ok("A 줄은 그대로 넘김 · 소문자 · 앞 공백 · 쉼표 없음은 안 넘김 · 200 셈", got_n == 2 && strcmp(got[0], "A,0010,1234") == 0 &&
+               strcmp(got[1], l0) == 0 && L.link_ok == ok3 + 1u && lte_link_room(&L) == LTE_LINK_BUF);
+        }
+
+        printf("받을 곳이 없으면 (lte_set_line_cb 안 함 · NULL) 그냥 지나감\n");
+        lte_set_line_cb(&L, NULL, NULL);
+        snprintf(body, sizeof(body), "%s\nC,0102\n%s", l0, l1);
+        got_n = 0;
+        const uint32_t ok2 = L.link_ok;
+        post_wait(req, 4);
+        ok("안 죽음 · 안 부름 · 200 은 그대로 셈", got_n == 0 && L.link_ok == ok2 + 1u && L.awaiting == 0u && lte_link_up(&L));
+        lte_set_line_cb(&L, on_line, &tag);
+        F.resp_delay = 3;
+        got_n = 0;
+        lte_set_line_cb(&L, NULL, NULL);
+        lte_link_put(&L, req, strlen(req)); now++; lte_step(&L, now);
+        lte_link_put(&L, req, strlen(req)); now++; lte_step(&L, now);
+        for (int i = 0; i < 6; i++) { now++; lte_step(&L, now); }
+        ok("받을 곳이 없어도 F 줄 끝에 붙은 상태 줄은 셈", L.link_ok == ok2 + 3u && L.awaiting == 0u);
+        F.resp_delay = 1;
+
+        printf("보고 연결이 아닐 때(LTE 시험)는 줄을 안 넘김\n");
+        lte_stop(&L); run(120); L.done = false;
+        fresh();
+        lte_set_line_cb(&L, on_line, &tag);
+        got_n = 0;
+        lte_start(&L, now);
+        for (int i = 0; i < 30; i++) { now++; lte_step(&L, now); }
+        fake_lte_urc(&F, "\r\nF,0000,AABB\r\nC,0102\r\n");
+        run(600);
+        ok("안 부름", got_n == 0 && L.done);
+        ok("보고 연결이 아니면 남은 자리 0", lte_link_room(&L) == 0u);
+        F.body_cb = NULL;
+    }
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
     return fails ? 1 : 0;

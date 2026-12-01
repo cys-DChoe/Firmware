@@ -74,13 +74,17 @@ extern "C" {
 /* #define HAL_OTFDEC_MODULE_ENABLED */
 /* #define HAL_OPAMP_MODULE_ENABLED */
 /* #define HAL_PCD_MODULE_ENABLED */
-/* #define HAL_PKA_MODULE_ENABLED */
+#ifdef OTA_ENABLE
+#define HAL_PKA_MODULE_ENABLED     /* 원격 갱신 서명 검사 (ota_stm32.c) — 빌드 옵션 OTA_ENABLE 일 때만 */
+#endif
 /* #define HAL_PLAY_MODULE_ENABLED */
 /* #define HAL_PSSI_MODULE_ENABLED */
 #define HAL_PWR_MODULE_ENABLED
 /* #define HAL_RAMCFG_MODULE_ENABLED */
 #define HAL_RCC_MODULE_ENABLED
-/* #define HAL_RNG_MODULE_ENABLED */
+#ifdef OTA_ENABLE
+#define HAL_RNG_MODULE_ENABLED     /* PKA 가 켜질 때 RNG 가 돌고 있어야 함 */
+#endif
 #define HAL_RTC_MODULE_ENABLED
 /* #define HAL_SAI_MODULE_ENABLED */
 /* #define HAL_SD_MODULE_ENABLED */

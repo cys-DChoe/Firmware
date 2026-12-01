@@ -83,6 +83,7 @@ SECTIONS
   .rodata :
   {
     . = ALIGN(4);
+    KEEP(*(.fwver))    /* 판 번호 글자 "GMFWVER:XXXXXXXX" (main.c) — 안 쓰여도 빼지 않음: 묶는 도구가 .bin 에서 찾음 */
     *(.rodata)         /* .rodata sections (constants, strings, etc.) */
     *(.rodata*)        /* .rodata* sections (constants, strings, etc.) */
     . = ALIGN(4);

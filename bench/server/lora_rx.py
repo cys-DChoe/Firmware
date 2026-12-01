@@ -13,9 +13,17 @@ ChirpStack 쪽 설정: Applications → gasmeter → Integrations → HTTP
     lora/lte-YYYY-MM-DD.csv       1분 보고 중 LTE 로 온 것 (전파 칸 빔)
     lora/live-YYYY-MM-DD.csv      빠른 보고(포트 5, 벤치 빌드) 중 LoRa 로 온 것
     lora/live-lte-YYYY-MM-DD.csv  빠른 보고 중 LTE 로 온 것
+    lora/events-YYYY-MM-DD.csv    이벤트 기록(포트 9, 12/1) — 두 길로 와도 처음 온 한 번만 (via 칸 = 처음 온 길)
 
-환경변수: LORA_RX_PORT(8091) · LORA_RX_BIND(0.0.0.0) · BENCH_LOG_DIR
-보고 풀기는 저장소 tools/report_decode.py 를 그대로 씀(deploy_mac.sh 가 이 파일 옆으로 복사).
+원격 갱신 (12/1, 형식은 ota_srv.py · 저장소 Core/Inc/ota.h): 이 파일 옆 ota 폴더 (BENCH_OTA_DIR 로 바꿀 수 있음)
+    ota/<이름>.ota        tools/ota_pack.py 가 만든 갱신 파일
+    ota/offer.json        {"<DevEUI 소문자>": "<ota 폴더 안 파일 이름>"} — 여기 적힌 기기에만 갱신을 알림. 고치면 바로 반영(다시 안 켜도 됨)
+    ota/done.json         끝난 갱신 기록 (확정 · 되돌림 · 실패 3번 · 이미 그 판) — 끝나면 offer.json 에서 그 기기를 뺌
+  LTE 로 보고가 온 기기에 올려 둔 갱신이 있으면 대답 본문에 명령 줄 "C,<hex>,<CRC>" 를 실음 (1분에 한 번, 받는 중이면 안 실음).
+  계량기가 포트 7 로 줄을 달라고 하면 같은 대답 본문에 "F,…" 줄을 실어 줌. 올려 둔 갱신이 없는 기기엔 아무것도 안 보냄(LTE 데이터 아낌).
+
+환경변수: LORA_RX_PORT(8091) · LORA_RX_BIND(0.0.0.0) · BENCH_LOG_DIR · BENCH_OTA_DIR
+보고 풀기는 저장소 tools/report_decode.py 를 그대로 씀(deploy_mac.sh 가 이 파일 옆으로 복사). 갱신 쪽은 이 파일 옆 ota_srv.py.
 외부 패키지 없이 파이썬 기본 모듈만 씀.
 """
 import base64
@@ -35,6 +43,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(1, os.path.join(_HERE, "..", "..", "tools"))  # 저장소에서 바로 돌릴 때
 import report_decode  # noqa: E402
+import ota_srv  # noqa: E402
 
 PORT = int(os.environ.get("LORA_RX_PORT", "8091"))
 BIND = os.environ.get("LORA_RX_BIND", "0.0.0.0")
@@ -75,12 +84,28 @@ def _token():
 
 
 TOKEN = _token()
+# 원격 갱신 (12/1): 올려 둔 파일은 토큰 파일과 같은 자리(이 파일 옆)의 ota 폴더. 맨 위 설명 참고
+OTA_DIR = os.environ.get("BENCH_OTA_DIR", os.path.join(_HERE, "ota"))
+OTA_REQ_MAX = 32                 # 한 번에 주는 줄 수 상한 (계량기는 16줄씩 달라고 함)
+OTA_POST_MAX = 64                # POST 하나의 대답에 싣는 갱신 줄 상한
+OTA_OFFER_GAP_MS = 60 * 1000     # 명령 줄 "C,…" 은 기기마다 이 간격으로 한 번만
+OTA_FETCH_MS = 60 * 1000         # 줄을 달라고 한 지 이만큼 안 지났으면 받는 중 → 명령 줄 안 보냄
+OTA_HOLD_MS = 60 * 60 * 1000     # "받음 · 바꾸기 직전" · "새 판으로 켜짐" 을 들은 뒤 이만큼은 명령 줄을 쉼 (확정 · 되돌림을 기다림 — 확정은 켠 뒤 10분 + 보고 1번이라 넉넉히)
+OTA_FAIL_MAX = 3                 # 같은 판에서 실패 보고가 이만큼 오면 그만 알림
+OTA_DUP_MS = 30 * 1000           # 같은 길로 이 안에 똑같은 상태가 또 오면 다시 보낸 것으로 봄 (실패를 두 번 세지 않게)
+OTA_LINE_MAX = 127               # 계량기 줄 칸 128 글자(끝 0 포함) — 이보다 긴 줄은 안 보냄
+OTA_DONE_MAX = 500
+# 12/1 보고 v3: 함체 안 온도 · 누적 실제 부피를 맨 끝에 붙임 (옛 칸 자리는 그대로 — 옛 파일과 같이 읽어도 됨)
 CSV_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_pa", "dp_pa", "t_c",
-            "patm_pa", "batt_mv", "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "hex"]
+            "patm_pa", "batt_mv", "flags", "flag_names", "sdp810_pa", "ds18b20_c", "dr", "rssi", "snr", "hex",
+            "box_c", "total_m3"]
 
 _lock = threading.Lock()
 _lte_src = {}  # LTE 요청이 어디서 왔나: 바깥 IP → [처음 ms, 마지막 ms, 수, 나라] (터널이 붙이는 CF-Connecting-IP · CF-IPCountry)
 _devices = {}  # dev_eui → {name, last, recent[], counts, cal, joined_ms, rx_total}
+_ota_offers = {"key": None, "map": {}}   # offer.json 을 읽어 둔 것 (key = 파일 시각 · 크기 — 바뀌면 다시 읽음)
+_ota_files = {}   # 파일 이름 → (파일 시각 · 크기, 내용 또는 None, 꼬리를 푼 것)
+_ota_dev = {}     # 기기 → {offer_ms, req_ms, hold: [판, ms], fails: {판: 수}, st: 마지막 상태 보고, say: {…}, pct10}
 
 
 def _load():
@@ -121,7 +146,7 @@ def _csv(row, eui, name, via="lora"):
         w.writerow([t, eui, name, row.get("fcnt"), row.get("seq"), row.get("unix_s"), row.get("total_nm3"), row.get("flow_nm3h"),
                     row.get("pg_pa"), row.get("dp_pa"), row.get("t_c"), row.get("patm_pa"), row.get("batt_mv"), row.get("flags"),
                     " ".join(row.get("flag_names") or []), row.get("sdp810_pa"), row.get("ds18b20_c"), row.get("dr"),
-                    row.get("rssi"), row.get("snr"), row.get("hex")])
+                    row.get("rssi"), row.get("snr"), row.get("hex"), row.get("box_c"), row.get("total_m3")])
 
 
 LIVE_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "live_seq", "dp_pa", "pg_pa", "flow_nm3h", "total_nm3", "t_c", "state", "n",
@@ -142,6 +167,58 @@ def _csv_live(row, eui, name, via="lora"):
         t = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(row["rx_ms"] / 1000)) + ".%03d" % (row["rx_ms"] % 1000)
         w.writerow([t, eui, name, row.get("fcnt"), row.get("live_seq"), row.get("dp_pa"), row.get("pg_pa"), row.get("flow_nm3h"),
                     row.get("total_nm3"), row.get("t_c"), row.get("state"), row.get("n"), row.get("rssi"), row.get("snr"), row.get("hex")])
+
+
+# 이벤트 기록 (포트 9, 20 B, 12/1 유섭님): 조리 · 고갈 · 방출 · 누설이 끝날 때 하나. 풀기는 report_decode.decode_event.
+# latest.json 의 기기마다 events = 최근 EVENTS_MAX 개 (시작 시각 순). 같은 기록(이벤트 순번 + 시작 시각)이 LoRa · LTE 로 또 오면
+# 도착 시각만 보태고 한 번으로 셈. CSV 도 처음 온 한 번만.
+EVENTS_MAX = 100
+EVENT_HEAD = ["rx_time", "dev_eui", "name", "kind", "event_seq", "start", "end", "dur_s", "std_l", "act_l", "via", "hex"]
+
+
+def _iso(unix_s):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(unix_s))
+
+
+def _csv_event(ev, eui, name):
+    """이벤트 기록 한 줄 → lora/events-YYYY-MM-DD.csv (날짜 = 받은 날, 시작 · 끝 = 맥 시간대)"""
+    os.makedirs(LOG_DIR, exist_ok=True)
+    path = os.path.join(LOG_DIR, "events-" + time.strftime("%Y-%m-%d", time.localtime(ev["rx_ms"] / 1000)) + ".csv")
+    new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(EVENT_HEAD)
+        t = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ev["rx_ms"] / 1000)) + ".%03d" % (ev["rx_ms"] % 1000)
+        w.writerow([t, eui, name, ev["kind_name"], ev["event_seq"], _iso(ev["start_unix"]), _iso(ev["end_unix"]), ev["dur_s"],
+                    ev["std_l"], ev["act_l"], ev["via"], ev["hex"]])
+
+
+def _event_up(dev, eui, name, raw, via, now_ms):
+    """포트 9 올림 하나. 화면 로그 글 또는 None (같은 기록이 또 옴). 잠금(_lock) 안에서 부름.
+    형식이 틀려도 예외를 안 냄 — LTE 로 같이 온 다른 줄(1분 보고)은 그대로 받게. 버린 글은 돌려주고,
+    LTE 로 온 것은 여기서 찍음 (LTE 쪽은 돌려준 글을 안 찍음)."""
+    try:
+        dec = report_decode.decode_event(raw)
+    except ValueError as e:
+        what = f"{name} 이벤트 기록 버림 ({raw.hex()[:48]}) — {e}"
+        if via == "lte":
+            print(time.strftime("%H:%M:%S"), what, flush=True)
+        return what
+    evs = dev.get("events")
+    if not isinstance(evs, list):
+        evs = dev["events"] = []
+    for old in evs:
+        if old.get("event_seq") == dec["event_seq"] and old.get("start_unix") == dec["start_unix"]:
+            old[via + "_ms"] = old.get(via + "_ms") or now_ms   # 다른 길로 또 옴 (또는 다시 보냄) — 처음 도착 시각만 둠
+            return None
+    ev = dict(dec, rx_ms=now_ms, via=via, hex=raw.hex(), **{via + "_ms": now_ms})
+    evs.append(ev)
+    evs.sort(key=lambda e: (e.get("start_unix") or 0, e.get("event_seq") or 0))
+    del evs[:-EVENTS_MAX]
+    _csv_event(ev, eui, name)
+    vol = "넘침" if dec["std_l"] is None else f"{dec['std_l']:.1f} NL"
+    return f"{name} 이벤트 #{dec['event_seq']} {dec['kind_name']} · {dec['dur_s']} s · {vol} ({'LTE' if via == 'lte' else 'LoRa'})"
 
 
 def _pick(d, *names):
@@ -220,9 +297,384 @@ def _track(dev, via, now_ms, port, dec=None):
                 del b[:-TRACK_BATT_MAX]
 
 
+def _ota_log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def _ota_say(st, key, now_ms, *a):
+    """되풀이되는 일은 1분에 한 줄만 찍음"""
+    say = st.setdefault("say", {})
+    if not 0 <= now_ms - say.get(key, -OTA_OFFER_GAP_MS) < OTA_OFFER_GAP_MS:
+        say[key] = now_ms
+        _ota_log(*a)
+
+
+def _ota_stat(path):
+    try:
+        s = os.stat(path)
+        return (s.st_mtime_ns, s.st_size)
+    except OSError:
+        return None
+
+
+def _ota_write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def _ota_offer(eui):
+    """이 기기에 올려 둔 갱신: (파일 이름, 내용, 꼬리를 푼 것) 또는 None.
+    offer.json 은 바뀌었을 때만 다시 읽고, 파일 내용은 (이름 · 파일 시각)으로 기억해 둠. 잠금(_lock)을 잡고 부를 것."""
+    path = os.path.join(OTA_DIR, "offer.json")
+    key = _ota_stat(path)
+    if key != _ota_offers["key"]:
+        m = {}
+        if key is not None:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if not isinstance(d, dict):
+                    raise ValueError("JSON 객체가 아님")
+                m = {str(k).lower(): v for k, v in d.items()}
+            except (OSError, ValueError) as e:
+                _ota_log("갱신: offer.json 을 못 읽음 —", e)
+        _ota_offers.update(key=key, map=m)
+        for k in [k for k in _ota_files if k not in m.values()]:
+            del _ota_files[k]
+    name = _ota_offers["map"].get(eui)
+    if name is None:
+        return None
+    if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\\" in name or os.sep in name:
+        _ota_say(_ota_dev.setdefault(eui, {}), "name", int(time.time() * 1000), "갱신: offer.json 의 파일 이름이 이상함 (폴더 표시는 안 됨) —", eui)
+        return None
+    fpath = os.path.join(OTA_DIR, name)
+    fkey = _ota_stat(fpath)
+    c = _ota_files.get(name)
+    if c is None or c[0] != fkey:
+        data = inf = None
+        try:
+            with open(fpath, "rb") as f:
+                data = f.read(ota_srv.MAX_SIZE + 1)
+            if len(data) > ota_srv.MAX_SIZE:
+                raise ValueError("너무 큼")
+            inf = ota_srv.info(data)
+        except (OSError, ValueError) as e:
+            data = None
+            _ota_log("갱신: 파일을 못 씀", name, "—", e)
+        c = _ota_files[name] = (fkey, data, inf)
+        if data is not None:
+            _ota_log(f"갱신: 올려 둔 파일 {name} · 판 {inf['ver']:08X} · 보드 {inf['board']} · {inf['size']} B · {inf['lines']}줄")
+    if c[1] is None:
+        return None
+    return name, c[1], c[2]
+
+
+def _ota_end(eui, name, inf, result, dec, now_ms):
+    """그만 알림: offer.json 에서 이 기기를 빼고 done.json 에 한 줄 보탬. result = confirmed · rolled_back · failed · already"""
+    path = os.path.join(OTA_DIR, "offer.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            raise ValueError("JSON 객체가 아님")
+        for k in [k for k in d if str(k).lower() == eui]:
+            del d[k]
+        _ota_write_json(path, d)
+        _ota_offers["key"] = None      # 다음에 다시 읽음
+    except (OSError, ValueError) as e:
+        _ota_log("갱신: offer.json 을 못 고침 (이 프로그램이 켜져 있는 동안 · offer.json 이 바뀔 때까지는 안 알림) —", e)
+    _ota_offers["map"].pop(eui, None)
+    done_path = os.path.join(OTA_DIR, "done.json")
+    done = []
+    try:
+        with open(done_path, encoding="utf-8") as f:
+            done = json.load(f)
+        if not isinstance(done, list):
+            done = []
+    except (OSError, ValueError):
+        pass
+    done.append({"eui": eui, "file": name, "ver": "%08X" % inf["ver"], "board": inf["board"], "result": result,
+                 "ms": now_ms, "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ms / 1000)),
+                 "state": dec.get("state"), "err": dec.get("err"), "pct": dec.get("pct"), "run_ver": "%08X" % dec.get("run_ver", 0)})
+    del done[:-OTA_DONE_MAX]
+    try:
+        _ota_write_json(done_path, done)
+    except OSError as e:
+        _ota_log("갱신: done.json 을 못 씀 —", e)
+    st = _ota_dev.get(eui) or {}
+    for k in ("offer_ms", "req_ms", "hold", "fails", "pct10"):   # 마지막 상태(st)는 둠 — 같은 상태가 다른 길로 또 올 때 가려내려고
+        st.pop(k, None)
+    text = {"confirmed": "새 판 확정", "rolled_back": "옛 판으로 되돌림", "failed": f"실패 {OTA_FAIL_MAX}번", "already": "이미 그 판으로 돌고 있음"}[result]
+    _ota_log(f"갱신: {eui} · {name} 그만 알림 — {text}")
+
+
+def _ota_up(dev, eui, name, raw, via, now_ms, replies):
+    """포트 7 (원격 갱신) 올림 하나. latest.json 에 남길 것이 있으면 True. 형식이 틀리면 ValueError. 잠금(_lock) 안에서 부름.
+    줄 달라(LTE 만): 올려 둔 파일의 판과 같으면 replies 에 "F,…" 줄을 보탬. 상태: 기기의 ota 칸 · 추적 사건에 남기고, 끝났으면 그만 알림."""
+    dec = ota_srv.decode_up(raw)
+    off = _ota_offer(eui)
+    st = _ota_dev.setdefault(eui, {})
+    if dec["type"] == "req":
+        if via != "lte" or replies is None:
+            _ota_say(st, "lora_req", now_ms, f"갱신: {name} 줄 달라는 보고가 LTE 가 아닌 길로 옴 — 무시")
+            return False
+        st["req_ms"] = now_ms              # 받는 중 → 명령 줄을 쉼
+        if off is None:
+            _ota_say(st, "no_offer", now_ms, f"갱신: {name} 가 판 {dec['ver']:08X} 줄을 달라는데 올려 둔 파일이 없음 — 안 줌")
+            return False
+        fname, data, inf = off
+        if inf["ver"] != dec["ver"]:
+            _ota_say(st, "ver", now_ms, f"갱신: {name} 가 달라는 판 {dec['ver']:08X} 이 올려 둔 판 {inf['ver']:08X} 과 다름 — 안 줌")
+            return False
+        room = OTA_POST_MAX - sum(1 for r in replies if r.startswith("F,"))
+        got = ota_srv.lines(data, dec["idx"], min(dec["n"], OTA_REQ_MAX, max(room, 0)))
+        # 16진은 소문자로: 대답이 1500 B 씩 끊겨 읽힐 때 줄 꼬리 "C,<CRC>" 가 명령 줄처럼 보이는 일을 없앰 (계량기는 대소문자 다 받음)
+        replies.extend("F," + r[2:].lower() for r in got)
+        dev["ota_req"] = {"ver": dec["ver"], "idx": dec["idx"], "n": len(got), "lines": inf["lines"], "rx_ms": now_ms}
+        p10 = min(dec["idx"] * 10 // max(inf["lines"], 1), 10)
+        if st.get("pct10") != (inf["ver"], p10):
+            st["pct10"] = (inf["ver"], p10)
+            _ota_log(f"갱신: {name} 받는 중 · 판 {inf['ver']:08X} · 줄 {dec['idx']}/{inf['lines']}")
+        return False
+    hx = raw.hex()
+    last = st.get("st")
+    if last and last["hex"] == hx and (0 <= now_ms - last[via + "_ms"] < OTA_DUP_MS if last.get(via + "_ms") is not None
+                                        else 0 <= now_ms - last["ms"] < MERGE_MIN_MS):
+        last[via + "_ms"] = now_ms         # 같은 상태가 다른 길로 한 번 더 옴 (또는 다시 보냄) — 도착 시각만 적음
+        if isinstance(dev.get("ota"), dict) and dev["ota"].get("hex") == hx:
+            dev["ota"][via + "_ms"] = now_ms
+        return True
+    st["st"] = {"hex": hx, "ms": now_ms, via + "_ms": now_ms}
+    dev["ota"] = dict(dec, rx_ms=now_ms, via=via, hex=hx, **{via + "_ms": now_ms})
+    text = f"{dec['state_name']} · 판 {dec['ver']:08X}" + (f" · 오류: {dec['err_name']}" if dec["err"] or dec["state"] == 5 else "") + \
+           f" · {dec['pct']} % · 지금 판 {dec['run_ver']:08X}"
+    _ota_log(f"갱신: {name} 상태({'LTE' if via == 'lte' else 'LoRa'}) — {text}")
+    if isinstance(dev.get("track"), dict):
+        _track_event(dev["track"], now_ms, "ota", "갱신: " + text)
+    if off is not None:
+        fname, data, inf = off
+        ver = inf["ver"]
+        if dec["state"] == 7 and dec["run_ver"] == ver:
+            _ota_end(eui, fname, inf, "confirmed", dec, now_ms)
+        elif dec["state"] == 8:
+            _ota_end(eui, fname, inf, "rolled_back", dec, now_ms)
+        elif dec["state"] == 5 and dec["ver"] == ver:
+            if dec["err"] == 3 and dec["run_ver"] == ver:      # 지금 판과 같음 → 더 알릴 것 없음
+                _ota_end(eui, fname, inf, "already", dec, now_ms)
+            else:
+                fails = st.setdefault("fails", {})
+                fails[ver] = fails.get(ver, 0) + 1
+                _ota_log(f"갱신: {name} 판 {ver:08X} 실패 {fails[ver]}/{OTA_FAIL_MAX}")
+                if fails[ver] >= OTA_FAIL_MAX:
+                    _ota_end(eui, fname, inf, "failed", dec, now_ms)
+        elif dec["state"] in (4, 6) and ver in (dec["ver"], dec["run_ver"]):
+            st["hold"] = [ver, now_ms]     # 곧 다시 켜지거나 지켜보는 중 → 확정 · 되돌림을 기다림
+        elif dec["state"] in (1, 2, 3) and dec["ver"] == ver:
+            st["req_ms"] = now_ms          # 지우는 중 · 받는 중 · 검사 중 → 받는 중으로 침
+    return True
+
+
+def _ota_offer_line(eui, now_ms):
+    """LTE 로 보고가 온 기기에 올려 둔 갱신이 있으면 명령 줄 "C,<hex>,<CRC>" 하나. 1분에 한 번만 · 받는 중이면 안 보냄. 잠금(_lock) 안에서 부름."""
+    off = _ota_offer(eui)
+    if off is None:
+        return None
+    fname, data, inf = off
+    st = _ota_dev.setdefault(eui, {})
+    if 0 <= now_ms - st.get("req_ms", -OTA_FETCH_MS) < OTA_FETCH_MS or 0 <= now_ms - st.get("offer_ms", -OTA_OFFER_GAP_MS) < OTA_OFFER_GAP_MS:
+        return None
+    hold = st.get("hold")
+    if hold and hold[0] == inf["ver"] and 0 <= now_ms - hold[1] < OTA_HOLD_MS:
+        return None
+    st["offer_ms"] = now_ms
+    _ota_log(f"갱신: {eui} 에 알림 — {fname} · 판 {inf['ver']:08X} · {inf['size']} B")
+    return ota_srv.offer_line(inf["ver"], inf["size"], inf["board"])
+
+
+# ── 받은 순번 알림 (ack, 12/1 유섭님) ──
+# 1분 보고(포트 1) 순번(16비트, 한 바퀴 돎)을 기기마다 두 길(LoRa · LTE) 합쳐 셈 → S 를 계량기에 알림.
+#   S = 7일 창 안에서 가장 오래된 순번부터 빠짐없이 이어 받은 가장 큰 순번.
+#   - 받은 순번은 이어진 덩어리 runs = [[처음, 끝, 처음 시각, 끝 시각], …] 로 둠 (순번은 한 바퀴 넘어도 계속 커지게 편 값, 시각 = 보고 안 RTC 초).
+#   - 빠진 순번은 바로 뒤에 받은 순번의 시각에 만들어진 것으로 침(가장 늦은 경우) → 그 시각이 7일 창을 벗어나야 건너뜀.
+#     그래서 계량기가 아직 다시 보낼 수 있는 순번을 '받음'으로 알리는 일은 없음. 빈 칸 하나 = 그 뒤 덩어리는 7일 동안 S 에 안 들어감.
+#   - 처음 보는 기기(또는 순번을 다시 센 기기)는 처음 받은 순번부터 셈. 이 기능 전부터 받던 기기는 recent 의 1분 보고로 채우고 시작.
+#   - 계량기가 다시 켜져도 순번은 이어짐(app.c 가 링에서 되살림). 순번이 뒤로 갔는데 시각은 새것이거나, 지난 시간으로는 못 갈 만큼
+#     앞으로 뛰면 '순번을 다시 셈'(플래시 지움 · 기기 바꿈)으로 보고 새로 시작 — RTC 시각이 맞을 때만 판단.
+#   - latest.json 기기 칸 ack 에 남김 (다시 켜도 이어 감): s · s_hex · s_ms(바뀐 시각) · sent_s · sent_ms · sent_via · lte · lora · runs · resets
+# LTE: /lte/<토큰> 대답 본문에 "A,<SSSS>,<CRC-16>" 한 줄 — 1분 보고가 실린 POST 에만, S 가 바뀌었거나 10분 지났을 때.
+# LoRa: 설정 명령(포트 10) 08 SS SS — ChirpStack 큐에 넣는 길이 아직 없어 꺼 둠(ACK_LORA_SEND). 넣을 것은 ack.lora.want 에 남김.
+ACK_CFG = 0x08                    # 설정 명령 08: 받은 순번
+ACK_WIN_S = 7 * 24 * 3600         # 계량기가 다시 보내는 창 7일
+ACK_LTE_GAP_MS = 10 * 60 * 1000   # S 가 그대로여도 LTE 대답에 이 간격마다 한 번
+ACK_LORA_GAP_MS = 30 * 60 * 1000  # LoRa 내림은 기기마다 이 간격 이상 · S 가 바뀌었을 때만 (이 안에 LTE 로 알렸으면 안 함)
+ACK_LORA_SEND = False             # True 로 바꾸기 전에 _ack_chirpstack_enqueue 를 채울 것
+ACK_SLACK_S = 60                  # 다시 셈 판단 여유 — 보고 안 RTC 시각(만든 시각)으로 보므로 길에서 늦게 와도 상관없음
+ACK_JUMP_MIN = 1024               # 앞으로 이보다 적게 뛴 것은 다시 셈으로 안 봄 (더 크면 '1초에 1번'보다 빨리 늘었을 때만 다시 셈)
+ACK_RTC_MIN = 1_700_000_000       # 이보다 이른 보고 시각은 RTC 가 안 맞은 것 → 받은 시각을 씀
+ACK_RUNS_MAX = 2000               # 덩어리가 이보다 많으면 두 번째 것을 버림 (빈 칸이 늘어 S 가 늦어질 뿐 · 잘못 알리지는 않음)
+
+
+def ack_cmd(s):
+    """LoRa 설정 명령(포트 10) 08 SS SS"""
+    return bytes([ACK_CFG]) + (s & 0xFFFF).to_bytes(2, "big")
+
+
+def ack_line(s):
+    """LTE 대답 줄 A,<SSSS>,<CRC-16> — CRC 는 순번 2 B(큰 쪽 먼저)"""
+    s &= 0xFFFF
+    return "A,%04X,%04X" % (s, ota_srv.crc16(s.to_bytes(2, "big")))
+
+
+def _ack_add(ak, seq, t_s, rtc):
+    """순번 하나를 runs 에 보탬. 새로 받은 것이면 True, 다시 셈이면 "reset"."""
+    runs = ak.setdefault("runs", [])
+    if not runs:
+        runs.append([seq, seq, t_s, t_s])
+        return True
+    top = runs[-1]
+    d = (seq - top[1] + 0x8000) % 0x10000 - 0x8000      # 가장 큰 순번과의 차 (-32768 … 32767)
+    if rtc and ((d <= 0 and t_s > top[3] + ACK_SLACK_S) or (d > ACK_JUMP_MIN and d > max(t_s - top[3], 0) + ACK_SLACK_S)):
+        runs[:] = [[seq, seq, t_s, t_s]]
+        return "reset"
+    u = top[1] + d
+    if u < runs[0][0]:
+        return False                                     # 창 밖으로 넘긴 칸 · 세기 전 것
+    i = 0
+    while i < len(runs) and runs[i][1] < u:
+        i += 1
+    if i < len(runs) and runs[i][0] <= u:
+        return False                                     # 이미 받음 (다른 길 · 다시 보냄)
+    left = runs[i - 1] if i > 0 and runs[i - 1][1] == u - 1 else None
+    right = runs[i] if i < len(runs) and runs[i][0] == u + 1 else None
+    if left and right:
+        left[1], left[3] = right[1], right[3]
+        del runs[i]
+    elif left:
+        left[1], left[3] = u, t_s
+    elif right:
+        right[0], right[2] = u, t_s
+    else:
+        runs.insert(i, [u, u, t_s, t_s])
+        if len(runs) > ACK_RUNS_MAX:
+            del runs[1]
+    return True
+
+
+def _ack_settle(ak, now_ms):
+    """빈 칸이 7일 창을 벗어났으면 건너뛰고 S 를 다시 정함. S 가 바뀌었으면 True."""
+    runs = ak.get("runs") or []
+    if not runs:
+        return False
+    old = now_ms // 1000 - ACK_WIN_S
+    while len(runs) > 1 and runs[1][2] <= old:
+        del runs[0]          # 첫 덩어리 뒤 빈 칸이 창 밖 → 다음 덩어리까지 받은 것으로
+    s = runs[0][1] & 0xFFFF
+    if s == ak.get("s"):
+        return False
+    ak.update(s=s, s_hex="%04X" % s, s_ms=now_ms)
+    return True
+
+
+def _ack_note(dev, eui, raw, now_ms, via):
+    """1분 보고 하나를 순번 셈에 넣음 (두 길 다, 같은 보고가 두 번 와도 됨). 잠금(_lock) 안에서 부름. 실패해도 받기는 그대로."""
+    try:
+        dec = report_decode.decode(raw)
+        ak = dev.get("ack")
+        if not isinstance(ak, dict):
+            ak = dev["ack"] = {"s": None, "runs": [], "resets": 0}
+            for r in dev.get("recent") or []:              # 이 기능 전부터 받던 것으로 채움
+                if r.get("port") == 1 and isinstance(r.get("seq"), int):
+                    _ack_put(ak, r["seq"], r.get("unix_s"), r.get("rx_ms") or now_ms)
+        if _ack_put(ak, dec["seq"], dec["unix_s"], now_ms) == "reset":
+            ak["resets"] = int(ak.get("resets") or 0) + 1
+            ak["reset_ms"] = now_ms
+            ak.pop("lte", None)
+            ak.pop("lora", None)
+            _ota_log(f"받은 순번: {dev.get('name')} 순번을 다시 셈 — #{dec['seq']} 부터 새로")
+            if isinstance(dev.get("track"), dict):
+                _track_event(dev["track"], now_ms, "ack_reset", f"1분 보고 순번 다시 셈 (#{dec['seq']} 부터)")
+        _ack_settle(ak, now_ms)
+        if via == "lora":
+            _ack_lora(eui, ak, now_ms)
+    except Exception as e:
+        print("받은 순번 셈 실패:", type(e).__name__, e, flush=True)
+
+
+def _ack_put(ak, seq, unix_s, rx_ms):
+    now_s = rx_ms // 1000
+    rtc = isinstance(unix_s, int) and ACK_RTC_MIN <= unix_s <= now_s + 86400
+    return _ack_add(ak, seq & 0xFFFF, unix_s if rtc else now_s, rtc)
+
+
+def _ack_sent(ak, via, now_ms):
+    ak[via] = dict(ak.get(via) or {}, s=ak["s"], ms=now_ms)
+    ak.update(sent_s=ak["s"], sent_ms=now_ms, sent_via=via)
+
+
+def _ack_lte_reply(euis, replies, now_ms):
+    """1분 보고가 실린 LTE POST 의 대답에 "A,…" 한 줄 (POST 에 기기가 하나일 때만 — 줄에 기기 표시가 없음).
+    S 가 마지막으로 LTE 로 알린 값과 다르거나 10분 지났을 때. 명령 줄 "C,…" 바로 뒤(없으면 맨 앞)에 넣음."""
+    if len(euis) != 1:
+        return
+    with _lock:
+        dev = _devices.get(euis[0]) or {}
+        ak = dev.get("ack")
+        if not isinstance(ak, dict) or ak.get("s") is None:
+            return
+        last = ak.get("lte") or {}
+        if last.get("s") == ak["s"] and 0 <= now_ms - (last.get("ms") or 0) < ACK_LTE_GAP_MS:
+            return
+        _ack_sent(ak, "lte", now_ms)
+        replies.insert(1 if replies and replies[0].startswith("C,") else 0, ack_line(ak["s"]))
+        _save(now_ms)
+
+
+def _ack_lora(eui, ak, now_ms):
+    """LoRa 로 1분 보고가 오면: S 가 마지막 LoRa 알림과 다르고 30분 지났고 그 사이 LTE 로 안 알렸으면 08 SS SS 를 내림."""
+    lo = ak.setdefault("lora", {})
+    lte = ak.get("lte") or {}
+    if lo.get("s") == ak["s"] or 0 <= now_ms - (lo.get("ms") or -ACK_LORA_GAP_MS) < ACK_LORA_GAP_MS:
+        return
+    if lte.get("s") == ak["s"] or 0 <= now_ms - (lte.get("ms") or -ACK_LORA_GAP_MS) < ACK_LORA_GAP_MS:
+        return
+    payload = ack_cmd(ak["s"])
+    lo.update(want=payload.hex().upper(), want_ms=now_ms)    # 꺼져 있는 동안은 ChirpStack Queue(포트 10)에 손으로 넣을 값
+    if not ACK_LORA_SEND:
+        return
+    try:
+        _ack_chirpstack_enqueue(eui, payload)
+    except Exception as e:
+        _ota_log("받은 순번: LoRa 내림 실패 —", type(e).__name__, e)
+        return
+    _ack_sent(ak, "lora", now_ms)
+
+
+def _ack_chirpstack_enqueue(eui, payload):
+    """TODO(받은 순번 LoRa 내림): ChirpStack 큐에 포트 10 내림을 넣는 길이 저장소에 아직 없음 (지금은 Queue 화면에서 손으로 넣음).
+    필요한 것 — 하나를 골라 채우고 ACK_LORA_SEND = True:
+      · ChirpStack v4 API 키 (웹 화면 API keys 에서 만듦, 저장소 밖 ~/bench/server 에 파일로 · git 에 안 올림) +
+        REST 프록시(chirpstack-rest-api) POST /api/devices/<devEui>/queue  {"queueItem": {"devEui", "confirmed": false, "fPort": 10, "data": <base64>}}
+        (게이트웨이 내장 ChirpStack 은 gRPC 만 열려 있을 수 있음 — 그러면 grpc 패키지가 필요해 '기본 모듈만' 규칙과 부딪힘)
+      · 또는 게이트웨이 MQTT 브로커에 application/<응용 ID>/device/<devEui>/command/down 으로 같은 JSON 을 올림 (브로커 주소 · 계정 · 응용 ID 필요)
+    실패하면 예외를 낼 것 (그때는 보낸 것으로 안 침)."""
+    raise NotImplementedError("ChirpStack 내림 길이 없음")
+
+
+def lte_reply_body(lines):
+    """대답 본문 (text/plain): 줄을 \\n 으로 잇고 끝에도 \\n. 계량기 줄 칸보다 긴 줄은 뺌."""
+    return "".join(r + "\n" for r in lines if len(r) <= OTA_LINE_MAX).encode("ascii")
+
+
 def handle_lte(text, now_ms=None):
-    """LTE 로 온 본문: 한 줄에 '<DevEUI 16진>,<포트>,<보고 16진>' (여러 줄 가능 — 나중에 묶어 보낼 때). 받은 줄 수를 돌려줌."""
+    """LTE 로 온 본문: 한 줄에 '<DevEUI 16진>,<포트>,<보고 16진>' (여러 줄 가능 — 나중에 묶어 보낼 때). 이벤트 기록은 '<DevEUI>,9,<40 hex>'.
+    (받은 줄 수, 대답 본문에 실을 줄들)을 돌려줌 — 실을 줄은 원격 갱신 명령 "C,…" · 갱신 줄 "F,…" · 받은 순번 "A,…" (없으면 빈 목록)."""
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     n = 0
+    replies, euis = [], []
+    acks = []    # 1분 보고가 실린 기기 (받은 순번 알림)
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -233,14 +685,28 @@ def handle_lte(text, now_ms=None):
         eui, port, hx = parts[0].lower(), int(parts[1]), bytes.fromhex(parts[2])
         name = (_devices.get(eui) or {}).get("name") or eui
         handle_event("up", {"deviceInfo": {"devEui": eui, "deviceName": name}, "fPort": port,
-                            "data": base64.b64encode(hx).decode()}, now_ms=now_ms, via="lte")
+                            "data": base64.b64encode(hx).decode()}, now_ms=now_ms, via="lte", replies=replies)
         n += 1
-    return n
+        if eui not in euis:
+            euis.append(eui)
+        if port == 1 and eui not in acks:
+            acks.append(eui)
+    with _lock:
+        for eui in euis:
+            try:
+                c = _ota_offer_line(eui, now_ms)
+            except Exception as e:  # 갱신 쪽 문제로 보고 받기를 막지 않게
+                c = None
+                print("갱신 알림 실패:", type(e).__name__, e, flush=True)
+            if c:
+                replies.insert(0, c)   # 명령 줄을 맨 앞에 (대답 첫 토막에 들어가게)
+    _ack_lte_reply(acks, replies, now_ms)   # 받은 순번 "A,…" (12/1 유섭님)
+    return n, replies
 
 
-def handle_event(event, body, now_ms=None, via="lora"):
+def handle_event(event, body, now_ms=None, via="lora", replies=None):
     """ChirpStack 이벤트 하나 처리. 받아들였으면 짧은 설명 글, 무시했으면 None.
-    형식이 이상하면 ValueError."""
+    형식이 이상하면 ValueError. replies = LTE 대답 본문에 실을 줄을 보탤 목록 (원격 갱신 줄 — LTE 로 온 것만)."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     info = _pick(body, "deviceInfo", "device_info") or {}
     eui = _pick(info, "devEui", "dev_eui")
@@ -272,6 +738,19 @@ def handle_event(event, body, now_ms=None, via="lora"):
             _track(dev, via, now_ms, port, report_decode.decode(raw) if port == 1 else None)
         except Exception as e:  # 추적이 받기를 막지 않게
             print("추적 기록 실패:", e, flush=True)
+        if port == 1:
+            _ack_note(dev, eui, raw, now_ms, via)   # 받은 순번 알림 (12/1 유섭님)
+        if port == ota_srv.PORT:
+            # 원격 갱신: 줄 달라 · 상태. 화면 로그는 _ota_up 이 찍음. 형식이 틀려도 같은 POST 의 다른 줄은 그대로 받음
+            try:
+                keep = _ota_up(dev, eui, name, raw, via, now_ms, replies)
+            except Exception as e:
+                keep = False
+                print(time.strftime("%H:%M:%S"), f"갱신: {name} 포트 7 버림 ({raw.hex()[:32]}) —", type(e).__name__, e, flush=True)
+            if keep:
+                dev["rx_total"] = int(dev.get("rx_total") or 0) + 1
+                _save(now_ms)
+            return None
         if port in (1, 5):
             # 두 길로 보내는 시험: 같은 보고가 다른 길로 먼저 와 있으면 새 줄을 안 만들고 도착 시각만 보탬
             hit = _other_path(dev["recent"] if port == 1 else dev.setdefault("live", []), row, via, now_ms,
@@ -318,6 +797,8 @@ def handle_event(event, body, now_ms=None, via="lora"):
         elif port == 4:
             dev["cal"] = dict(report_decode.decode_cal(raw), rx_ms=now_ms)
             what = f"{name} 교정값 보고"
+        elif port == report_decode.EVENT_PORT:
+            what = _event_up(dev, eui, name, raw, via, now_ms)
         else:
             what = f"{name} 포트 {port} (안 풂)"
         dev["rx_total"] = int(dev.get("rx_total") or 0) + 1
@@ -340,6 +821,15 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _reply_text(self, code, lines):
+        """원격 갱신 줄 · 명령을 실은 대답: text/plain, 줄마다 \n (끝에도)"""
+        body = lte_reply_body(lines)
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -386,10 +876,12 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             try:
-                cnt = handle_lte(raw.decode("ascii"))   # 잠금은 handle_event 안에서 잡음
+                cnt, lines = handle_lte(raw.decode("ascii"))   # 잠금은 handle_event 안에서 잡음
             except Exception as e:
                 print(time.strftime("%H:%M:%S"), "LTE 버림:", type(e).__name__, e, flush=True)
                 return self._reply(400, {"error": "bad body"})
+            if lines:
+                return self._reply_text(200, lines)   # 원격 갱신: 명령 "C,…" · 갱신 줄 "F,…"
             return self._reply(200, {"ok": True, "n": cnt})
         if self._outside():
             return self._reply(404, {"error": "not found"})   # 바깥에서는 /lte/<토큰> 만

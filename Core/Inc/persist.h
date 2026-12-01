@@ -11,7 +11,7 @@
 #include "nvlog.h"
 
 #define PERSIST_SETTINGS_LEN  54u   /* 옛 50 · 52 B 판도 읽힘: 빠진 칸은 0 */
-#define PERSIST_COUNTER_LEN   43u   /* 옛 38 · 42 B 판도 읽힘: 빠진 칸은 0 (11/18) */
+#define PERSIST_COUNTER_LEN   49u   /* 옛 38 · 42 · 43 B 판도 읽힘: 빠진 칸은 0 (11/18, 12/1 이벤트 순번 · 누설 시작 +6 B) */
 #define PERSIST_CAL_LEN       34u   /* 교정값: 형식 1 · 칸 표시 1 · float 8개 (11/24) */
 #define CAL_N                 8u
 
@@ -39,6 +39,8 @@ typedef struct {
     uint32_t unix_s;         /* 저장한 시각 */
     uint32_t leaks;          /* 누설(계량기 뒤) 켜진 횟수 */
     bool leak_active;        /* 지금 누설 판정 중 — 다시 켠 뒤 같은 누설을 또 세지 않게 */
+    uint16_t evt_seq;        /* 다음 이벤트 기록(포트 9) 순번 (12/1) */
+    uint32_t leak_start_s;   /* 누설 판정 중이면 그 누설 시작 Unix 초 — 다시 켜도 이벤트 기록 시작을 이음. 0 = 없음 · 모름 (12/1) */
 } counter_t;
 
 /* 계량기 한 대의 교정값 (11/24 검수 2번 — 설계서 2번 "설정값" · 대당 교정). 설정 명령 05 로 넣음.

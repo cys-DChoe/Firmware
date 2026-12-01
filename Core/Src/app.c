@@ -7,6 +7,10 @@
 static void boot_zero(app_t *a);
 static void live_take(app_t *a, bool got, const meter_sample_t *s);
 static bool live_work(app_t *a, uint32_t now, bool lora_idle);
+static bool ota_cmd(app_t *a, const uint8_t *d);
+static bool ota_busy(const app_t *a);
+static void ota_work(app_t *a);
+static void evt_drain(app_t *a, uint32_t now);
 
 static void say(app_t *a, const char *m)
 {
@@ -30,6 +34,59 @@ static void hex(const uint8_t *b, size_t n, char *out)
         out[2 * i + 1] = H[b[i] & 15];
     }
     out[2 * n] = '\0';
+}
+
+/* 켤 때: 링 끝에서 거슬러 최근 기록 몇 개를 봄 — 가장 새 순번과 마지막 1분 보고 (12/1: 칸마다 길이 · 포트가 있음) */
+static void ring_tail(const ring_t *ring, bool *top_ok, uint16_t *top, bool *rep_ok, report_t *rep)
+{
+    *top_ok = *rep_ok = false;
+    for (uint32_t i = 1; i <= 16u && i <= ring->next_seq; i++) {
+        ring_rec_t rec;
+        if (ring_read(ring, ring->next_seq - i, &rec) != RING_OK) {
+            continue;
+        }
+        uint16_t n;
+        if (!*top_ok && report_peek_seq(rec.report, rec.len, &n)) {
+            *top = n;                       /* 링엔 순번 차례로 쓰므로 가장 뒤 칸이 가장 새 순번 */
+            *top_ok = true;
+        }
+        if (!*rep_ok && rec.port == RING_PORT_REPORT && report_decode(rec.report, rec.len, rep)) {
+            *rep_ok = true;
+        }
+        if (*top_ok && *rep_ok) {
+            return;
+        }
+    }
+}
+
+/* 계산 모듈 시계(clock_s) 의 한 때 → Unix 초: 지금 RTC 에서 그만큼 거꾸로 (이벤트 기록 시작, 12/1) */
+static uint32_t evt_unix(const app_t *a, uint32_t now, double clk)
+{
+    const double back = a->meter.clock_s - clk;
+    if (back <= 0.0) {
+        return now;
+    }
+    const double t = (double)now - back;
+    return t > 0.0 ? (uint32_t)lround(t) : 0u;
+}
+
+/* 켤 때: 링 끝 쪽 마지막 이벤트 기록(포트 9)의 다음 순번으로 — 링에 쓰고 누적을 저장하기 전에 끊겼으면 같은 순번이 또 나가지 않게.
+ * 누적 기록이 있으면 그보다 조금(64 안) 앞설 때만 */
+static void evt_tail(app_t *a, bool saved)
+{
+    for (uint32_t i = 1; i <= 16u && i <= a->ring->next_seq; i++) {
+        ring_rec_t rec;
+        report_event_t e;
+        if (ring_read(a->ring, a->ring->next_seq - i, &rec) != RING_OK || rec.port != APP_EVT_PORT ||
+            !report_event_decode(rec.report, rec.len, &e)) {
+            continue;
+        }
+        const uint16_t n = (uint16_t)(e.seq + 1u);
+        if (!saved || (uint16_t)(n - a->counter.evt_seq) < 64u) {
+            a->counter.evt_seq = n;
+        }
+        return;
+    }
 }
 
 void app_init(app_t *a, const app_hw_t *hw, ring_t *ring, nvlog_t *nv_set, nvlog_t *nv_ctr, rak_t *rak)
@@ -63,7 +120,8 @@ void app_init(app_t *a, const app_hw_t *hw, ring_t *ring, nvlog_t *nv_set, nvlog
         meter_set_zero(&a->meter, a->settings.zero_pa);
     }
 
-    if (counter_load(nv_ctr, &a->counter) == NVLOG_OK) {
+    const bool saved = counter_load(nv_ctr, &a->counter) == NVLOG_OK;
+    if (saved) {
         a->meter.total_nm3 = a->counter.total_nm3;
         a->meter.total_m3 = a->counter.total_m3;
         a->meter.vent_minutes = a->counter.vent_minutes;
@@ -74,34 +132,48 @@ void app_init(app_t *a, const app_hw_t *hw, ring_t *ring, nvlog_t *nv_set, nvlog
             /* 누설 판정 중에 다시 켜짐: 판정을 이어 감 (안 그러면 2시간 뒤 다시 켜지며 한 번 더 셈) */
             a->meter.leak_active = true;
             a->meter.leak_streak = a->meter.cfg.leak_windows;
+            /* 이벤트 기록 시작도 이음 (12/1) — 저장이 없으면(옛 판) 켠 때가 시작 */
+            const uint32_t t0 = a->hw.now_s(a->hw.ctx);
+            if (a->counter.leak_start_s != 0u && t0 >= a->counter.leak_start_s) {
+                a->meter.leak_run_clk = -(double)(t0 - a->counter.leak_start_s);
+            }
         }
         /* 1분마다 링에 먼저 쓰고 누적을 나중에 저장함 → 그 사이 전원이 끊기면 링이 한 분 앞섬.
-         * 링 마지막 보고가 누적이 아직 안 센 순번이면:
+         * 링 마지막 기록이 누적이 아직 안 센 순번이면:
          *   순번은 늘 그 다음으로 (안 그러면 다음 보고가 같은 순번으로 나감),
          *   누적은 큰 쪽으로 (보고는 0.1 L 로 반올림돼 있어, 그 분에 안 썼으면 저장값이 더 클 수 있음) */
-        ring_rec_t last;
+        bool top_ok, rep_ok;
+        uint16_t top = 0;
         report_t r;
-        if (ring_last(ring, &last) == RING_OK && report_decode(last.report, RING_REPORT_SIZE, &r) &&
-            r.seq == a->counter.report_seq) {
-            a->counter.report_seq = (uint16_t)(r.seq + 1u);
-            if (r.total_nm3 > a->counter.total_nm3) {
+        ring_tail(ring, &top_ok, &top, &rep_ok, &r);
+        const uint16_t saved = a->counter.report_seq;
+        if (top_ok && (uint16_t)(top - saved) < 64u) {
+            a->counter.report_seq = (uint16_t)(top + 1u);
+            if (rep_ok && (uint16_t)(r.seq - saved) < 64u && r.total_nm3 > a->counter.total_nm3) {
                 const double add = r.total_nm3 - a->counter.total_nm3;
                 const double ratio = a->counter.total_nm3 > 0.0 ? a->counter.total_m3 / a->counter.total_nm3 : 1.0;
                 a->meter.total_nm3 = r.total_nm3;
-                a->meter.total_m3 += add * ratio;       /* 실제 부피는 보고에 없어 비율로 */
+                /* 실제 부피: v3 보고엔 들어 있음, 옛 v2 는 비율로 */
+                a->meter.total_m3 = !isnan(r.total_m3) ? fmax(r.total_m3, a->counter.total_m3) : a->counter.total_m3 + add * ratio;
             }
             say(a, "누적: 링이 한 분 앞서 있어 순번을 이음");
         }
     } else {
-        /* 누적 기록이 없으면 링의 마지막 1분 보고로 되살림 (0.1 L 단위) */
-        ring_rec_t last;
+        /* 누적 기록이 없으면 링의 마지막 1분 보고로 되살림 (0.1 L 단위, v3 면 실제 부피도) */
+        bool top_ok, rep_ok;
+        uint16_t top = 0;
         report_t r;
-        if (ring_last(ring, &last) == RING_OK && report_decode(last.report, RING_REPORT_SIZE, &r)) {
+        ring_tail(ring, &top_ok, &top, &rep_ok, &r);
+        if (rep_ok) {
             a->meter.total_nm3 = r.total_nm3;
-            a->counter.report_seq = (uint16_t)(r.seq + 1u);
+            if (!isnan(r.total_m3)) {
+                a->meter.total_m3 = r.total_m3;
+            }
+            a->counter.report_seq = (uint16_t)((top_ok ? top : r.seq) + 1u);
             say(a, "누적: 링 마지막 보고에서 되살림");
         }
     }
+    evt_tail(a, saved);
     flash_on(a, false);
     a->boot_flags = REPORT_F_BOOT;
 }
@@ -288,6 +360,7 @@ static bool cal_command(app_t *a, const uint8_t *d, uint8_t len)
         return false;
     }
     a->cal_report_pending = true;           /* 바뀌었든 아니든 지금 값을 올려 서버가 확인 */
+    a->cal_due_s = a->up_s + APP_CAL_DAY_S; /* 하루 한 번 보고는 여기서부터 다시 셈 */
     if (cal_same(&c, &a->cal)) {
         say(a, "설정: 교정값 같은 값 — 그대로");
         return true;
@@ -298,6 +371,58 @@ static bool cal_command(app_t *a, const uint8_t *d, uint8_t len)
     flash_on(a, false);
     cal_to_cfg(&a->cal, &a->meter.cfg);
     say(a, ok ? "설정: 교정값 바꿈" : "설정: 교정값 바꿈 (저장 실패 — 다시 켜면 옛 값)");
+    return true;
+}
+
+/* ── 받은 순번 알림 (app.h APP_CFG_ACK) ── */
+
+/* 가장 새로 만든 1분 보고 순번 */
+static uint16_t top_seq(const app_t *a)
+{
+    return (uint16_t)(a->counter.report_seq - 1u);
+}
+
+/* 받음 있음: 켠 뒤 알림을 받았고 마지막 알림이 24시간 안 */
+static bool ack_mode(const app_t *a)
+{
+    return a->ack_ok && a->up_s - a->ack_up_s < APP_ACK_STALE_S;
+}
+
+/* 순번 s 를 서버가 받았나 — 가장 새 순번에서 거슬러 잼 (16비트 한 바퀴를 넘어도 7일 창 안이면 맞음) */
+static bool seq_acked(const app_t *a, uint16_t s)
+{
+    const uint16_t top = top_seq(a);
+    const uint16_t d = (uint16_t)(top - s), da = (uint16_t)(top - a->ack_seq);
+    return d < 0x8000u && d >= da;
+}
+
+/* 알림 하나 받기 (LoRa 08 · LTE A 줄). lte_step 안에서도 불리므로 플래시는 안 만짐 — 링 표시는 다시 보내기 쪽이 함 */
+static bool ack_take(app_t *a, uint16_t s, const char *via)
+{
+    char m[96];
+    if (a->reports == 0u && a->counter.report_seq == 0u) {
+        say(a, "받음 알림: 아직 만든 1분 보고가 없음 — 무시");
+        return false;
+    }
+    const uint16_t da = (uint16_t)(top_seq(a) - s);
+    if (da >= 0x8000u) {
+        snprintf(m, sizeof(m), "받음 알림(%s): #%u 는 아직 안 만든 순번 (가장 새 #%u) — 무시", via, (unsigned)s, (unsigned)top_seq(a));
+        say(a, m);
+        return false;
+    }
+    const bool was = ack_mode(a);
+    a->acks++;
+    a->ack_up_s = a->up_s;                  /* 뒤로 간 알림이어도 서버가 알림을 준다는 것은 맞음 */
+    if (was && da > (uint16_t)(top_seq(a) - a->ack_seq)) {
+        return true;                        /* 뒤로 감 (늦게 온 LoRa 알림 등) — 큰 쪽 그대로 */
+    }
+    const bool moved = !was || s != a->ack_seq;
+    a->ack_seq = s;
+    a->ack_ok = true;
+    if (moved) {
+        snprintf(m, sizeof(m), "받음 알림(%s): #%u 까지 (안 받은 것 %u개)", via, (unsigned)s, (unsigned)da);
+        say(a, m);
+    }
     return true;
 }
 
@@ -369,9 +494,15 @@ bool app_downlink(app_t *a, uint8_t port, const uint8_t *d, uint8_t len)
     if (d[0] == APP_CFG_CAL) {
         return cal_command(a, d, len);
     }
+    if (d[0] == APP_CFG_ACK && len == 3u) {
+        return ack_take(a, (uint16_t)((d[1] << 8) | d[2]), "LoRa");
+    }
     if (d[0] == APP_CFG_LTE_TEST && len == 1u) {
         (void)app_lte_test(a);
         return true;
+    }
+    if (d[0] == APP_CFG_OTA && len == 9u) {
+        return ota_cmd(a, d);
     }
     if (d[0] == APP_CFG_PATHS && len == 4u) {
         const uint32_t secs = (uint32_t)((d[2] << 8) | d[3]);
@@ -406,6 +537,248 @@ void app_set_lte(app_t *a, lte_t *lte)
     a->lte = lte;
     if (lte != NULL) {
         lte->data_on = true;                /* 11/30: LTE 시험은 데이터(ping)까지 */
+    }
+}
+
+/* ── 원격 갱신 (app.h APP_CFG_OTA) ── */
+static int hexv(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* 서버가 LTE 대답 본문에 실어 준 줄 — lte_step 안에서 불림: 갱신 줄은 바로 쓰고, 명령은 적어 뒀다 ota_work 에서 처리 */
+static void on_lte_line(void *ctx, const char *line)
+{
+    app_t *a = ctx;
+    if (line[0] == 'F') {
+        if (a->ota != NULL) {
+            (void)ota_line(a->ota, line, a->up_s);
+        }
+        return;
+    }
+    if (line[0] == 'A') {
+        /* 받은 순번 알림 "A,<SSSS>,<CRC-16 4 hex>" — CRC = ota_crc16(순번 2 B 큰 쪽 먼저). 끊긴 줄 토막 · 틀린 CRC 는 버림 (12/1) */
+        if (strlen(line) != 11u || line[6] != ',') {
+            return;
+        }
+        uint32_t v[2] = {0u, 0u};
+        for (int k = 0; k < 2; k++) {
+            for (int i = 0; i < 4; i++) {
+                const int h = hexv(line[2 + 5 * k + i]);
+                if (h < 0) {
+                    return;
+                }
+                v[k] = v[k] << 4 | (uint32_t)h;
+            }
+        }
+        const uint8_t b[2] = {(uint8_t)(v[0] >> 8), (uint8_t)v[0]};
+        if (v[1] == ota_crc16(b, 2u)) {
+            (void)ack_take(a, (uint16_t)v[0], "LTE");
+        }
+        return;
+    }
+    /* 명령 줄 "C,<hex>,<CRC-16 4 hex>" — CRC = ota_crc16(명령 바이트). 대답이 끊겨 읽힐 때 줄 토막이 명령으로 보이는 일을 막음.
+     * LTE 로는 원격 갱신(07)만 받음: 보고 연결 TLS 는 인증서를 확인하지 않아(seclevel 0) 길 중간에서 넣은 명령일 수 있음 —
+     * 07 은 받은 파일을 서명으로 다시 검사하니 괜찮고, 교정값 등 다른 설정은 LoRa(망 키로 보호)로만 (12/1 검수) */
+    const char *comma = strchr(line + 2, ',');
+    const size_t n = comma != NULL ? (size_t)(comma - (line + 2)) : 0u;
+    if (n < 2u || n % 2u != 0u || n / 2u > sizeof(a->lte_cmd) || strlen(comma + 1) != 4u || a->lte_cmd_len != 0u) {
+        return;
+    }
+    uint8_t b[sizeof(a->lte_cmd)];
+    for (size_t i = 0; i < n / 2u; i++) {
+        const int h = hexv(line[2u + 2u * i]), l = hexv(line[3u + 2u * i]);
+        if (h < 0 || l < 0) {
+            return;
+        }
+        b[i] = (uint8_t)(h << 4 | l);
+    }
+    uint16_t crc = 0;
+    for (int i = 0; i < 4; i++) {
+        const int v = hexv(comma[1 + i]);
+        if (v < 0) {
+            return;
+        }
+        crc = (uint16_t)(crc << 4 | (uint16_t)v);
+    }
+    if (crc != ota_crc16(b, n / 2u) || b[0] != APP_CFG_OTA) {
+        return;
+    }
+    memcpy(a->lte_cmd, b, n / 2u);
+    a->lte_cmd_len = (uint8_t)(n / 2u);
+}
+
+void app_set_ota(app_t *a, ota_t *o)
+{
+    a->ota = o;
+    a->ota_prev = o != NULL ? (uint8_t)o->state : 0u;
+    if (a->lte != NULL) {
+        lte_set_line_cb(a->lte, (o != NULL || a->lte_link_set) ? on_lte_line : NULL, a);   /* LTE 주소가 있으면 받음 알림(A 줄)도 */
+    }
+}
+
+static bool ota_busy(const app_t *a)
+{
+    return a->ota != NULL && (ota_active(a->ota) || a->ota->state == OTA_READY);
+}
+
+/* 올릴 상태를 적어 둠 (LoRa 는 차례가 오면, LTE 는 연결이 열려 있으면 다음 걸음에) */
+static void ota_status(app_t *a, uint8_t state, uint8_t err, uint32_t ver)
+{
+    uint8_t *b = a->ota_st;
+    const uint32_t run = a->ota != NULL ? a->ota->run_ver : 0u;
+    b[0] = 2u;
+    b[1] = (uint8_t)(ver >> 24); b[2] = (uint8_t)(ver >> 16); b[3] = (uint8_t)(ver >> 8); b[4] = (uint8_t)ver;
+    b[5] = state;
+    b[6] = err;
+    b[7] = a->ota != NULL ? ota_progress(a->ota) : 0u;
+    b[8] = (uint8_t)(run >> 24); b[9] = (uint8_t)(run >> 16); b[10] = (uint8_t)(run >> 8); b[11] = (uint8_t)run;
+    a->ota_lora_pending = true;
+    a->ota_lte_pending = true;
+    a->ota_hold = false;                    /* 받기를 마친 상태만 ota_work 가 다시 켬 — 거절 · 보드 알림 때문에 LTE 를 새로 켜진 않음 (LoRa 로 감) */
+}
+
+void app_ota_note(app_t *a, uint8_t state, uint32_t ver)
+{
+    ota_status(a, state, 0u, ver);
+    say(a, state == APP_OTA_ST_TRIAL ? "갱신: 새 판으로 켜짐 — 지켜보는 중" :
+           state == APP_OTA_ST_CONFIRMED ? "갱신: 새 판 확정" : state == APP_OTA_ST_ROLLED ? "갱신: 옛 판으로 되돌림" : "갱신: 상태 알림");
+}
+
+static bool ota_cmd(app_t *a, const uint8_t *d)
+{
+    const uint32_t ver = (uint32_t)d[1] << 24 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 8 | d[4];
+    const uint32_t size = (uint32_t)d[5] << 16 | (uint32_t)d[6] << 8 | d[7];
+    if (a->ota == NULL) {
+        say(a, "갱신: 이 빌드엔 원격 갱신이 꺼져 있음");
+        return false;
+    }
+    uint8_t err;
+    const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
+    if (ota_busy(a)) {
+        /* 이미 받는 중: 같은 것을 또 알리면 그대로(0), 다른 것이면 받는 중(4). 셀 검사를 먼저 하면, LTE 짐으로 셀이 3.50 V 아래로
+         * 처진 때 서버가 같은 명령을 다시 보낼 때마다 '실패(셀 낮음)' 가 올라가는데 받기는 계속됨 (12/1 검수) */
+        err = (uint8_t)ota_begin(a->ota, ver, size, d[8], a->up_s);
+    } else if (a->lte == NULL || !a->lte_link_set) {
+        err = APP_OTA_E_NO_LTE;
+    } else if (a->batt_off || mv < APP_OTA_MIN_MV) {
+        err = APP_OTA_E_BATT;
+    } else {
+        err = (uint8_t)ota_begin(a->ota, ver, size, d[8], a->up_s);
+    }
+    char m[96];
+    if (err != 0u) {
+        snprintf(m, sizeof(m), "갱신: 안 받음 (%s)", err == APP_OTA_E_NO_LTE ? "LTE 주소 없음" : err == APP_OTA_E_BATT ? "셀이 낮음" :
+                                                    ota_err_name((ota_err_t)err));
+        say(a, m);
+        if (err != (uint8_t)OTA_E_BUSY) {
+            ota_status(a, (uint8_t)OTA_FAILED, err, ver);
+        }
+        return true;
+    }
+    snprintf(m, sizeof(m), "갱신: 받기 시작 · 판 %08lX · %lu B", (unsigned long)ver, (unsigned long)size);
+    say(a, m);
+    a->lte_link_next_s = a->up_s;           /* LTE 연결을 바로 엶 */
+    return true;
+}
+
+/* 다 받았을 때: 은행을 바꾸기 전에 지금 누적값을 저장 (새 판이 이어받음) */
+static void ota_save(app_t *a)
+{
+    a->counter.total_nm3 = a->meter.total_nm3;
+    a->counter.total_m3 = a->meter.total_m3;
+    a->counter.vent_minutes = a->meter.vent_minutes;
+    a->counter.depletions = a->meter.depletions;
+    a->counter.events = a->meter.events.count;
+    a->counter.leaks = a->meter.leaks;
+    a->counter.leak_active = a->meter.leak_active;
+    if (a->ring != NULL) {
+        a->counter.ring_next_seq = a->ring->next_seq;
+    }
+    if (a->hw.now_s != NULL) {
+        a->counter.unix_s = a->hw.now_s(a->hw.ctx);
+    }
+    flash_on(a, true);
+    if (a->nv_ctr == NULL || counter_save(a->nv_ctr, &a->counter) != NVLOG_OK) {
+        say(a, "갱신: 누적 저장 실패");
+    }
+    flash_on(a, false);
+}
+
+/* LTE 보고 연결에 한 줄 실음. 연결이 받아 줬으면 true (닫는 중이면 안 받음) */
+static bool ota_put_lte(app_t *a, const uint8_t *b, size_t n)
+{
+    char line[16 + 3 + 2 * APP_OTA_STATUS_LEN + 1];
+    hex(a->settings.dev_eui, 8, line);
+    line[16] = ',';
+    line[17] = (char)('0' + APP_OTA_PORT);
+    line[18] = ',';
+    hex(b, n, line + 19);
+    return lte_link_put(a->lte, line, 19u + 2u * n);
+}
+
+static void ota_work(app_t *a)
+{
+    if (a->lte_cmd_len != 0u) {
+        const uint8_t n = a->lte_cmd_len;
+        uint8_t c[sizeof(a->lte_cmd)];
+        memcpy(c, a->lte_cmd, n);
+        a->lte_cmd_len = 0u;
+        (void)app_downlink(a, APP_CFG_PORT, c, n);
+    }
+    ota_t *o = a->ota;
+    if (o == NULL) {
+        return;
+    }
+    const uint32_t now = a->up_s;
+    if (a->batt_off && ota_busy(a)) {
+        ota_abort(o, OTA_E_ABORT);          /* 셀이 낮아 쉬러 감 */
+    }
+    ota_step(o, now);
+    if ((uint8_t)o->state != a->ota_prev) {
+        a->ota_prev = (uint8_t)o->state;
+        char m[96];
+        if (o->state == OTA_FETCH) {
+            say(a, "갱신: 받을 자리를 지움 → 받는 중");
+        } else if (o->state == OTA_VERIFY) {
+            snprintf(m, sizeof(m), "갱신: 다 받음 (달라고 %lu번 · 깨진 줄 %lu) → 검사 중", (unsigned long)o->reqs, (unsigned long)o->bad_lines);
+            say(a, m);
+        } else if (o->state == OTA_READY) {
+            say(a, "갱신: 서명 맞음 → 곧 새 판으로 바꿈");
+            a->ota_ready_s = now;
+            ota_save(a);
+        } else if (o->state == OTA_FAILED) {
+            snprintf(m, sizeof(m), "갱신: 실패 (%s)", ota_err_name(o->err));
+            say(a, m);
+        }
+        if (o->state == OTA_FETCH || o->state == OTA_READY || o->state == OTA_FAILED) {
+            ota_status(a, (uint8_t)o->state, (uint8_t)o->err, o->ver);
+            if (o->state != OTA_FETCH) {
+                a->ota_hold = true;         /* 받던 연결을 상태를 실을 때까지(최대 2분) 열어 둠 (12/1 검수: 실패 상태가 LTE 로 안 갔음) */
+                a->ota_st_s = now;
+            }
+        }
+    }
+    const bool up = a->lte != NULL && lte_link_up(a->lte);
+    if (a->ota_lte_pending && up && ota_put_lte(a, a->ota_st, APP_OTA_STATUS_LEN)) {
+        a->ota_lte_pending = false;         /* 닫는 중이라 못 실었으면 그대로 둠 — 다음에 연결이 열릴 때 올림 (12/1 검수) */
+    }
+    uint16_t idx;
+    uint8_t n;
+    if (up && ota_want(o, &idx, &n, now)) {
+        const uint8_t b[8] = {1u, (uint8_t)(o->ver >> 24), (uint8_t)(o->ver >> 16), (uint8_t)(o->ver >> 8), (uint8_t)o->ver,
+                              (uint8_t)(idx >> 8), (uint8_t)idx, n};
+        (void)ota_put_lte(a, b, sizeof(b));     /* 못 실었으면 OTA_REQ_S 뒤에 다시 달라고 함 */
+    }
+    if (o->state == OTA_READY && now - a->ota_ready_s >= APP_OTA_GO_S) {
+        say(a, "갱신: 은행을 바꾸고 다시 켬");
+        ota_save(a);                        /* 틈(APP_OTA_GO_S) 동안 흐른 양까지 — READY 때 저장한 값만 넘기면 그 15 s 치가 빠짐 (12/1 검수) */
+        if (!ota_activate(o)) {             /* 보드에선 여기서 안 돌아옴 */
+            ota_abort(o, OTA_E_FLASH);
+        }
     }
 }
 
@@ -446,7 +819,9 @@ static void lte_work(app_t *a, bool report)
         (void)lte_start(a->lte, now);
     }
     const bool link_want = a->lte_link_set && !a->batt_off &&
-                           ((a->live_s != 0u && (a->live_paths & APP_PATH_LTE) != 0u) || a->lte_keep);
+                           ((a->live_s != 0u && (a->live_paths & APP_PATH_LTE) != 0u) || a->lte_keep || ota_busy(a) ||
+                            (a->ota != NULL && a->ota_hold && a->ota_lte_pending && now - a->ota_st_s < APP_OTA_STATUS_HOLD_S) ||
+                            a->hb_on);
     if (link_want && !lte_busy(a->lte) && !a->lte->done && (int32_t)(now - a->lte_link_next_s) >= 0) {
         a->lte_link_next_s = now + APP_LTE_LINK_RETRY_S;    /* 못 열고 꺼지면 이때 다시 */
         const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
@@ -476,7 +851,7 @@ static void lte_work(app_t *a, bool report)
     if (a->lte->link_evt) {
         a->lte->link_evt = false;               /* 보고 연결이 열림 — 켜 둔 채로 결과를 한 번 올림 */
         a->lte_last = a->lte->res;
-        a->lte_report_pending = report;
+        a->lte_report_pending = report && !a->hb_on;   /* 한 시간 묶음은 열림을 안 올림 (시간마다 LoRa 한 번 아낌) */
         char m[120];
         snprintf(m, sizeof(m), "LTE: 보고 연결 열림 · 신호 %u · %s · %u s · IP %s", (unsigned)a->lte_last.csq, a->lte_last.oper,
                  (unsigned)a->lte_last.secs, a->lte_last.ip[0] ? a->lte_last.ip : "-");
@@ -485,7 +860,8 @@ static void lte_work(app_t *a, bool report)
     if (a->lte->done) {
         a->lte->done = false;
         a->lte_last = a->lte->res;
-        a->lte_report_pending = report;
+        a->lte_report_pending = report && !(a->hb_quiet && a->lte_last.data == LTE_D_LINK_STOP);   /* 묶음을 다 보내고 닫음은 안 올림 */
+        a->hb_quiet = false;
         char m[160];
         snprintf(m, sizeof(m), "LTE: %s · 신호 %u · %s · %u s%s · 데이터 %s (ping %u/%u · %u ms · IP %s)", lte_code_name(a->lte_last.code),
                  (unsigned)a->lte_last.csq, a->lte_last.oper, (unsigned)a->lte_last.secs,
@@ -514,6 +890,7 @@ bool app_set_lte_link(app_t *a, const char *host, const char *path)
         return false;
     }
     a->lte_link_set = true;
+    lte_set_line_cb(a->lte, on_lte_line, a);    /* 대답 본문의 받음 알림(A 줄) · 갱신 줄 (12/1) */
     a->live_paths = APP_PATH_LORA | APP_PATH_LTE;   /* 기본은 두 길 다 (빌드 옵션 LIVE_PATHS · 명령 06 으로 바꿈) */
     a->lte_link_next_s = a->up_s;
     say(a, "LTE: 빠른 보고를 LTE 로도 보냄 (벤치 빌드)");
@@ -578,6 +955,8 @@ rak_err_t app_lora_start(app_t *a)
     a->tx_is_lte = false;                   /* 보내던 LTE 결과도 버림 — 남아 있으면 다음 링 기록이 '보냄' 표시를 못 받음 */
     a->tx_is_cnt = false;
     a->tx_is_cal = false;
+    a->tx_is_ota = false;
+    a->tx_is_evt = false;
     rak_give_up(a->rak);                    /* 처음부터 다시: 전에 기다리던 소식은 버림 */
     /* 켤 때 셀이 이미 낮으면 가입(송신)부터 하지 않음 — 1분 보고 한 번으로 바로 쉬러 가게 */
     const uint16_t mv0 = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
@@ -647,17 +1026,31 @@ static void build_report(app_t *a, const meter_minute_t *mm, uint32_t now, repor
     /* 비교 시험용 두 칸: 이 분에 읽은 값의 평균, 없으면 NAN → 0x8000 */
     r->sdp_dp_pa = a->sdp_n > 0u ? a->sdp_sum / (double)a->sdp_n : NAN;
     r->t_probe_c = a->probe_n > 0u ? a->probe_sum / (double)a->probe_n : NAN;
-    a->sdp_sum = a->probe_sum = 0.0;
-    a->sdp_n = a->probe_n = 0u;
+    /* v3 (12/1 유섭님): 함체 안 온도(기압계 칩) 1분 평균 · 실제 부피 누적 */
+    r->t_box_c = a->box_n > 0u ? a->box_sum / (double)a->box_n : NAN;
+    r->total_m3 = a->meter.total_m3;
+    a->sdp_sum = a->probe_sum = a->box_sum = 0.0;
+    a->sdp_n = a->probe_n = a->box_n = 0u;
     const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
     if (mv != 0u) {
         a->batt_flags = report_battery_flags(mv, a->batt_flags);
         f |= a->batt_flags;
-        /* 3.3 V 종료: 한 번 튄 값으로 멈추지 않게 이어서 낮을 때만 */
-        a->batt_low_n = (mv < APP_BATT_OFF_MV) ? (uint8_t)(a->batt_low_n + 1u) : 0u;
-        if (a->batt_low_n >= APP_BATT_OFF_COUNT) {
-            f |= REPORT_F_BATT_OFF;
-            a->batt_off_pending = true;
+        if (a->batt_off) {
+            /* 쉬는 중: 매분 잰 셀이 ON 이상이면 이 기록부터 다시 보냄 — 밀린 기록은 다시 보내기로 (12/1 유섭님) */
+            if (mv >= APP_BATT_ON_MV) {
+                a->batt_off = false;
+                a->batt_low_n = 0;
+                char m[64];
+                snprintf(m, sizeof(m), "전원: 셀 %u mV → 보내기 다시 시작", (unsigned)mv);
+                say(a, m);
+            }
+        } else {
+            /* 3.3 V 종료: 한 번 튄 값으로 멈추지 않게 이어서 낮을 때만 */
+            a->batt_low_n = (mv < APP_BATT_OFF_MV) ? (uint8_t)(a->batt_low_n + 1u) : 0u;
+            if (a->batt_low_n >= APP_BATT_OFF_COUNT) {
+                f |= REPORT_F_BATT_OFF;
+                a->batt_off_pending = true;
+            }
         }
     }
     f |= a->boot_flags;                 /* 켠 뒤 첫 기록에만 */
@@ -670,15 +1063,16 @@ static void do_minute(app_t *a, uint32_t now)
 {
     meter_minute_t mm;
     meter_minute(&a->meter, &mm);
+    evt_drain(a, now);                  /* 방출 · 누설은 분 경계에서 끝남 — 순번을 이 분 누적 저장에 같이 넣음 */
     report_t r;
     build_report(a, &mm, now, &r);
     {
         /* 보드에서 값을 바로 보게 1분마다 한 줄 (보드 오면 2 · 4 · 7단계) */
-        char m[320];                    /* 보통 220 B, 값이 다 커도 270 B 안 (11/24 SDP810 · DS18B20 · 영점 칸 더함) */
+        char m[384];                    /* 보통 250 B, 값이 다 커도 320 B 안 (11/24 SDP810 · DS18B20 · 영점, 12/1 실제 부피 · 함체 온도) */
         snprintf(m, sizeof(m),
-                 "1분 #%u: 차압 %.2f Pa · 정압 %.0f Pa · 기압 %.0f Pa · 온도 %.1f C · 셀 %u mV · 유량 %.3f Nm3/h · 누적 %.4f Nm3 · 비트 %04X · SDP810 %.2f Pa · DS18B20 %.2f C · 영점 %.2f Pa",
-                 (unsigned)r.seq, r.dp_pa, r.pg_pa, r.patm_pa, r.t_c, (unsigned)r.batt_mv, r.flow_nm3h, r.total_nm3,
-                 (unsigned)r.flags, r.sdp_dp_pa, r.t_probe_c, a->meter.zero_pa);
+                 "1분 #%u: 차압 %.2f Pa · 정압 %.0f Pa · 기압 %.0f Pa · 온도 %.1f C · 셀 %u mV · 유량 %.3f Nm3/h · 누적 %.4f Nm3 · %.4f m3 · 비트 %04X · SDP810 %.2f Pa · DS18B20 %.2f C · 함체 %.2f C · 영점 %.2f Pa",
+                 (unsigned)r.seq, r.dp_pa, r.pg_pa, r.patm_pa, r.t_c, (unsigned)r.batt_mv, r.flow_nm3h, r.total_nm3, r.total_m3,
+                 (unsigned)r.flags, r.sdp_dp_pa, r.t_probe_c, r.t_box_c, a->meter.zero_pa);
         say(a, m);
     }
     if (a->meter.zero_limit_hits != a->zero_hits_said) {
@@ -687,9 +1081,9 @@ static void do_minute(app_t *a, uint32_t now)
     }
     uint8_t bytes[REPORT_LEN];
     report_encode(&r, bytes);
-    if (a->lte_link_set && (a->live_paths & APP_PATH_LTE) != 0u && a->lte != NULL) {
+    if (a->lte_link_set && (a->live_paths & APP_PATH_LTE) != 0u && a->lte != NULL && !a->hb_on) {
         /* 1분 보고도 LTE 로 (11/30): 같은 바이트를 보고 연결에 실음 — LoRa 첫 송신과 같아 서버가 한 줄로 합침.
-         * LTE 쪽은 받았다는 표시가 없어 링 '보냄' 표시 · 다시 보내기는 LoRa 기준 그대로 */
+         * 링 '보냄' 표시 · 다시 보내기는 LoRa 송신 끝 · 받음 알림 기준. 한 시간 묶음 중엔 묶음이 링에서 실음 (12/1) */
         char line[16 + 3 + 2 * REPORT_LEN + 1];
         hex(a->settings.dev_eui, 8, line);
         line[16] = ',';
@@ -704,7 +1098,7 @@ static void do_minute(app_t *a, uint32_t now)
     flash_on(a, true);
     uint32_t seq;
     bool stored = true;
-    if (ring_append(a->ring, bytes, &seq) == RING_OK) {
+    if (ring_append_rec(a->ring, RING_PORT_REPORT, bytes, REPORT_LEN, &seq) == RING_OK) {
         a->fresh_pending = true;
         a->fresh_seq = seq;
     } else {
@@ -720,6 +1114,7 @@ static void do_minute(app_t *a, uint32_t now)
     a->counter.events = a->meter.events.count;
     a->counter.leaks = a->meter.leaks;
     a->counter.leak_active = a->meter.leak_active;
+    a->counter.leak_start_s = a->meter.leak_active ? evt_unix(a, now, a->meter.leak_run_clk) : 0u;
     a->counter.unix_s = now;
     if (counter_save(a->nv_ctr, &a->counter) != NVLOG_OK) {
         stored = false;
@@ -740,16 +1135,12 @@ static bool send_seq(app_t *a, uint32_t seq, bool resend)
     if (e != RING_OK) {
         return false;
     }
-    uint8_t out[REPORT_LEN];
-    memcpy(out, rec.report, REPORT_LEN);
+    uint8_t out[RING_PAYLOAD_MAX];
+    memcpy(out, rec.report, rec.len);
     if (resend) {
-        report_t r;
-        if (report_decode(out, REPORT_LEN, &r)) {
-            r.flags |= REPORT_F_RESENT;
-            report_encode(&r, out);
-        }
+        (void)report_set_resent(out, rec.len);  /* 비트만 켬 — 옛 v2 기록은 v2 그대로 나감 (12/1) */
     }
-    const rak_err_t se = rak_send_start(a->rak, APP_LORA_PORT, out, REPORT_LEN);
+    const rak_err_t se = rak_send_start(a->rak, rec.port, out, rec.len);
     if (se != RAK_OK) {
         if (no_answer(se)) {
             a->lora_misses++;
@@ -760,10 +1151,154 @@ static bool send_seq(app_t *a, uint32_t seq, bool resend)
     a->tx_is_lte = false;
     a->tx_is_cnt = false;
     a->tx_is_cal = false;
+    a->tx_is_ota = false;
     a->tx_is_live = false;
     a->tx_seq = seq;
     a->tx_start_s = a->hw.now_s(a->hw.ctx);
     return true;
+}
+
+/* ── 이벤트 기록 (포트 9, app.h APP_EVT_PORT · 12/1 유섭님) ── */
+
+/* 계산 모듈에서 끝난 이벤트를 꺼내 묶고 → LTE 한 줄(열려 있으면) → 링에 넣고 보낼 줄에 */
+static void evt_drain(app_t *a, uint32_t now)
+{
+    static const char *const KIND[] = {"?", "조리", "고갈", "방출", "누설"};
+    meter_ev_t m;
+    while (meter_event_pop(&a->meter, &m)) {
+        report_event_t e;
+        e.kind = m.kind;
+        e.seq = a->counter.evt_seq++;
+        e.start_s = evt_unix(a, now, m.start_clk);
+        e.dur_s = (uint32_t)lround(m.dur_s);
+        e.nm3 = m.nm3;
+        e.m3 = m.m3;
+        uint8_t b[REPORT_EVENT_LEN];
+        report_event_encode(&e, b);
+        a->evt_made++;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "이벤트 #%u %s: 시작 %lu · %lu s · %.4f Nm3 · %.4f m3", (unsigned)e.seq,
+                 KIND[m.kind <= 4u ? m.kind : 0u], (unsigned long)e.start_s, (unsigned long)e.dur_s, e.nm3, e.m3);
+        say(a, msg);
+        if (a->lte != NULL && lte_link_up(a->lte)) {
+            /* LTE 쪽은 줄마다 받았다는 표시가 없어 '보냄' 표시 · 다시 보내기는 LoRa 기준 (서버가 순번으로 합침) */
+            char line[16 + 3 + 2 * REPORT_EVENT_LEN + 1];
+            hex(a->settings.dev_eui, 8, line);
+            line[16] = ',';
+            line[17] = (char)('0' + APP_EVT_PORT);
+            line[18] = ',';
+            hex(b, REPORT_EVENT_LEN, line + 19);
+            if (lte_link_put(a->lte, line, 19u + 2u * REPORT_EVENT_LEN)) {
+                a->evt_lte_sent++;
+            }
+        }
+        flash_on(a, true);
+        uint32_t seq;
+        if (ring_append_rec(a->ring, APP_EVT_PORT, b, REPORT_EVENT_LEN, &seq) == RING_OK) {
+            if (a->evt_fresh_n >= APP_EVT_FRESH) {
+                /* 줄이 차면 가장 오래된 것을 뺌 — 링에 '안 보냄'으로 남아 다시 보내기로 감 */
+                memmove(&a->evt_fresh[0], &a->evt_fresh[1], (APP_EVT_FRESH - 1u) * sizeof(a->evt_fresh[0]));
+                a->evt_fresh_n--;
+            }
+            a->evt_fresh[a->evt_fresh_n++] = seq;
+        } else {
+            say(a, "이벤트 기록 저장 실패");
+        }
+        flash_on(a, false);
+    }
+}
+
+/* 링의 이벤트 기록 하나를 포트 9 로 보냄 */
+static bool send_evt(app_t *a, uint32_t seq, uint32_t now)
+{
+    ring_rec_t rec;
+    flash_on(a, true);
+    const ring_err_t e = ring_read(a->ring, seq, &rec);
+    flash_on(a, false);
+    if (e != RING_OK || rec.port != APP_EVT_PORT) {
+        return false;
+    }
+    const rak_err_t se = rak_send_start(a->rak, APP_EVT_PORT, rec.report, rec.len);
+    if (se != RAK_OK) {
+        if (no_answer(se)) {
+            a->lora_misses++;
+        }
+        return false;
+    }
+    a->tx_live = true;
+    a->tx_is_evt = true;
+    a->tx_is_lte = false;
+    a->tx_is_cnt = false;
+    a->tx_is_cal = false;
+    a->tx_is_ota = false;
+    a->tx_is_live = false;
+    a->tx_seq = seq;
+    a->tx_start_s = now;
+    return true;
+}
+
+/* 못 보낸 이벤트 기록 찾기: evt_scan 부터 앞으로 (오래된 것부터). 1 = 찾음 · 0 = 끝까지 봄 · −1 = 다음 걸음에 더 훑음 */
+static int evt_find(app_t *a, uint32_t now, uint32_t *seq_out)
+{
+    const ring_t *r = a->ring;
+    uint32_t lo = r->next_seq > APP_EVT_BACK ? r->next_seq - APP_EVT_BACK : 0u;
+    if (lo < r->oldest_seq) {
+        lo = r->oldest_seq;
+    }
+    if (a->evt_scan < lo) {
+        a->evt_scan = lo;                   /* 7일 넘은 것 · 지워진 것은 안 봄 */
+    }
+    for (uint32_t n = 0; a->evt_scan < r->next_seq; n++) {
+        if (n >= APP_EVT_SCAN) {
+            return -1;
+        }
+        ring_rec_t rec;
+        const ring_err_t e = ring_read(r, a->evt_scan, &rec);
+        if (e == RING_E_FLASH) {
+            return 0;                       /* 다음 차례에 같은 자리부터 */
+        }
+        report_event_t ev;
+        if (e == RING_OK && rec.port == APP_EVT_PORT && !rec.sent && report_event_decode(rec.report, rec.len, &ev)) {
+            const bool old = now >= APP_TIME_SANE_S && ev.start_s >= APP_TIME_SANE_S &&
+                             (uint64_t)now > (uint64_t)ev.start_s + ev.dur_s + APP_EVT_AGE_S;
+            if (!old) {
+                *seq_out = a->evt_scan;     /* 보내지면 다음에 '보냄'을 보고 넘어감 */
+                return 1;
+            }
+        }
+        a->evt_scan++;
+    }
+    return 0;
+}
+
+/* LoRa 보낼 차례: 방금 만든 것 먼저, 없으면 못 보낸 것을 APP_EVT_GAP_S 에 하나. 송신을 해 봤으면 true */
+static bool evt_work(app_t *a, uint32_t now)
+{
+    if (a->evt_fresh_n > 0u) {
+        const uint32_t seq = a->evt_fresh[0];
+        a->evt_fresh_n--;
+        memmove(&a->evt_fresh[0], &a->evt_fresh[1], a->evt_fresh_n * sizeof(a->evt_fresh[0]));
+        (void)send_evt(a, seq, now);        /* 실패해도 링에 남아 다시 보내기로 감 */
+        return true;
+    }
+    if ((int32_t)(now - a->next_evt_s) < 0) {
+        return false;
+    }
+    uint32_t seq;
+    flash_on(a, true);
+    const int f = evt_find(a, now, &seq);
+    flash_on(a, false);
+    if (f > 0) {
+        a->next_evt_s = now + APP_EVT_GAP_S;
+        if (send_evt(a, seq, now)) {
+            a->evt_resends++;
+        }
+        return true;
+    }
+    if (f == 0) {
+        a->next_evt_s = now + APP_EVT_GAP_S;   /* 다 훑음 — −1 이면 다음 걸음에 이어서 훑음 */
+    }
+    return false;
 }
 
 /* 망 시각으로 RTC 맞추기. 맞추면 true (그때 now 가 바뀜) */
@@ -785,7 +1320,7 @@ static void time_sync(app_t *a, uint32_t now)
     const int32_t diff = (int32_t)(t - now);
     if ((diff > APP_TIME_STEP_S || diff < -APP_TIME_STEP_S) && a->hw.set_time(a->hw.ctx, t)) {
         /* 시계가 뛴 만큼 기준도 옮겨서 큰 간격을 적산하지 않게.
-         * RTC 초로 잰 기다림(송신 · 가입 소식 · 다시 보냄 · 다시 가입 · LED · 쉬는 중 셀 재기)도 같이 옮김 —
+         * RTC 초로 잰 기다림(송신 · 가입 소식 · 다시 보냄 · 다시 가입 · LED · 쉬기 직전 마지막 보고 기다림)도 같이 옮김 —
          * 안 옮기면 앞으로 뛸 땐 한꺼번에 끝나고(방금 시작한 송신이 '소식 없음'), 뒤로 뛸 땐 그만큼 멈춤 (11/18 검수) */
         const uint32_t d = (uint32_t)diff;
         a->last_s += d;
@@ -797,7 +1332,6 @@ static void time_sync(app_t *a, uint32_t now)
         a->next_lora_try_s += d;
         a->next_led_s += d;
         a->off_since += d;
-        a->next_batt_check_s += d;
         a->cnt_last_s += d;
         a->next_cnt_try_s += d;
         if (a->live_next_s != 0u) {
@@ -847,14 +1381,292 @@ static bool counts_due(const app_t *a, uint32_t now)
     return c.cooking != a->cnt_sent.cooking || c.depletions != a->cnt_sent.depletions || c.leaks != a->cnt_sent.leaks;
 }
 
+/* ── 다시 보낼 기록 고르기 (app.h APP_CFG_ACK) ── */
+enum { RS_GONE, RS_DONE, RS_WAIT, RS_DUE, RS_ERR, RS_SKIP };   /* RS_SKIP = 1분 보고가 아닌 기록(이벤트 포트 9) — LoRa 다시 보내기는 evt_work 몫 */
+
+/* 링 칸 하나: 없음 · 7일 넘음(GONE) / 끝남 — 받음 · 보냄(DONE) / 안 받았지만 LoRa 로는 아직 기다림(WAIT) / 보낼 것(DUE) */
+static int rs_class(app_t *a, uint32_t seq, ring_rec_t *rec)
+{
+    const ring_err_t e = ring_read(a->ring, seq, rec);
+    if (e == RING_E_FLASH) {
+        return RS_ERR;
+    }
+    if (e != RING_OK) {
+        return RS_GONE;
+    }
+    uint16_t s = 0;
+    const bool rep = rec->port == RING_PORT_REPORT && report_peek_seq(rec->report, rec->len, &s);
+    if (rep && a->hw.now_s != NULL) {
+        const uint32_t now = a->hw.now_s(a->hw.ctx);
+        const uint32_t t = (uint32_t)rec->report[3] << 24 | (uint32_t)rec->report[4] << 16 | (uint32_t)rec->report[5] << 8 | rec->report[6];
+        if (now >= APP_TIME_SANE_S && t >= APP_TIME_SANE_S && now > t && now - t > APP_RESEND_AGE_S) {
+            return RS_GONE;                 /* 기록 · 지금 시각을 다 믿을 때만 (안 맞춘 시계로 쓴 기록은 칸 수 한도로) */
+        }
+    }
+    if (!rep) {
+        return RS_SKIP;                     /* 이벤트 기록은 evt_work 가 따로 (오래된 것부터 1분에 하나 · 7일) — 여기서 같이 보내면 겹침 */
+    }
+    if (!a->rs_ackmode) {
+        return rec->sent ? RS_DONE : RS_DUE;
+    }
+    if (seq_acked(a, s)) {
+        return RS_DONE;
+    }
+    if (!rec->sent) {
+        return RS_DUE;
+    }
+    return a->ring->next_seq - seq > APP_ACK_WAIT_N ? RS_DUE : RS_WAIT;
+}
+
+/* 끝난 칸을 건너 rs_floor 를 앞으로. 받은 기록엔 '보냄' 표시도 (다시 켠 뒤 받음 없음 동작에서 또 안 보내게) */
+static void rs_walk(app_t *a)
+{
+    const bool am = ack_mode(a);
+    if (am && !a->rs_ackmode) {
+        a->rs_floor = 0u;                   /* 받음 있음으로 바뀜: 보냄 표시가 있어도 안 받은 것이 있을 수 있어 7일 앞부터 다시 셈 */
+        a->rs_next = 0u;
+        a->rs_pass_s = a->up_s;
+    }
+    a->rs_ackmode = am;
+    const ring_t *r = a->ring;
+    uint32_t lo = r->next_seq > APP_RESEND_SLOTS ? r->next_seq - APP_RESEND_SLOTS : 0u;
+    if (lo < r->oldest_seq) {
+        lo = r->oldest_seq;
+    }
+    if (a->rs_floor < lo) {
+        a->rs_floor = lo;
+    }
+    for (uint32_t i = 0; i < APP_RESEND_SCAN && a->rs_floor < r->next_seq; i++) {
+        ring_rec_t rec;
+        const int c = rs_class(a, a->rs_floor, &rec);
+        if (c != RS_GONE && c != RS_DONE && c != RS_SKIP) {
+            break;
+        }
+        if (c == RS_DONE && !rec.sent) {
+            (void)ring_mark_sent(r, a->rs_floor);
+        }
+        a->rs_floor++;
+    }
+    if (a->rs_next < a->rs_floor) {
+        a->rs_next = a->rs_floor;
+    }
+}
+
+/* LoRa 로 다시 보낼 것 하나 (오래된 것부터).
+ * 받음 없음: 늘 rs_floor(가장 오래된 못 보낸 것)부터 — 전과 같음.
+ * 받음 있음: 송신은 끝났는데 안 받은 것을 거듭 보내지 않게 rs_floor 부터 한 바퀴씩, 한 바퀴 돈 뒤 1시간 쉼 */
+static bool rs_pick(app_t *a, uint32_t *out)
+{
+    rs_walk(a);
+    const uint32_t end = a->ring->next_seq;
+    if (!a->rs_ackmode) {
+        a->rs_next = a->rs_floor;
+    } else if (a->rs_next >= end) {
+        if (a->rs_ackmode && a->up_s - a->rs_pass_s < APP_ACK_PASS_S) {
+            return false;
+        }
+        a->rs_next = a->rs_floor;
+        a->rs_pass_s = a->up_s;
+    }
+    for (uint32_t i = 0; i < APP_RESEND_SCAN && a->rs_next < end; i++) {
+        ring_rec_t rec;
+        const int c = rs_class(a, a->rs_next, &rec);
+        if (c == RS_ERR) {
+            return false;
+        }
+        if (c == RS_DUE) {
+            *out = a->rs_next++;
+            return true;
+        }
+        a->rs_next++;
+    }
+    return false;
+}
+
+/* ── LTE 한 시간 묶음 (app.h APP_LTE_HOUR_S) ── */
+
+void app_set_lte_hourly(app_t *a, bool on)
+{
+    a->lte_hourly = on;
+    a->hb_next_s = a->up_s + APP_LTE_HOUR_FIRST_S;
+    if (on) {
+        say(a, "LTE: 한 시간마다 안 받은 기록을 LTE 로 묶어 보냄");
+    }
+}
+
+static bool hourly_mode(const app_t *a)
+{
+    return a->lte_hourly && a->lte != NULL && a->lte_link_set && !a->lte_keep && a->live_s == 0u;
+}
+
+static void hourly_end(app_t *a, bool ok, const char *why)
+{
+    a->hb_on = false;
+    a->hb_quiet = ok;
+    if (ok) {
+        a->hb_ok++;
+    }
+    char m[128];
+    snprintf(m, sizeof(m), "LTE 묶음 끝: %s · 줄 %lu · %lu s", why, (unsigned long)a->hb_lines, (unsigned long)(a->up_s - a->hb_start_s));
+    say(a, m);
+}
+
+/* 링 기록 하나를 줄로 실음. 칸에 APP_LTE_HOUR_ROOM 을 남기고 들어가면 true */
+static bool hb_put(app_t *a, const ring_rec_t *rec)
+{
+    char line[16 + 5 + 2 * RING_PAYLOAD_MAX + 1];
+    hex(a->settings.dev_eui, 8, line);
+    const int n = 16 + snprintf(line + 16, 6, ",%u,", (unsigned)rec->port);
+    hex(rec->report, rec->len, line + n);
+    const size_t len = (size_t)n + 2u * rec->len;
+    if (lte_link_room(a->lte) < len + 1u + APP_LTE_HOUR_ROOM) {
+        return false;
+    }
+    return lte_link_put(a->lte, line, len);
+}
+
+/* 다음 묶음을 채움: 첫 묶음은 한 줄(대답의 A 줄로 건너뛰려고), 그 뒤는 칸이 차도록. 실은 줄 수 */
+static uint16_t hb_fill(app_t *a)
+{
+    if (a->hb_mode != a->rs_ackmode) {
+        a->hb_mode = a->rs_ackmode;
+        a->hb_cur = 0u;                     /* 첫 대답으로 받음 있음이 됨 → 안 받은 것부터 다시 */
+    }
+    if (a->hb_cur < a->rs_floor) {
+        a->hb_cur = a->rs_floor;
+    }
+    uint16_t n = 0;
+    for (uint32_t i = 0; i < APP_RESEND_SCAN && a->hb_cur < a->ring->next_seq; i++) {
+        ring_rec_t rec;
+        const int c = rs_class(a, a->hb_cur, &rec);
+        if (c == RS_ERR) {
+            break;
+        }
+        if (c == RS_WAIT || c == RS_DUE || (c == RS_SKIP && !rec.sent)) {   /* LTE 묶음엔 안 보낸 이벤트 기록도 실음 */
+            if (!hb_put(a, &rec)) {
+                break;                      /* 칸이 참 — 이 묶음 대답 뒤에 */
+            }
+            if (n == 0u) {
+                a->hb_rf = a->hb_cur;
+            }
+            a->hb_rl = a->hb_cur;
+            n++;
+            if (a->hb_lines == 0u) {
+                a->hb_cur++;
+                break;                      /* 첫 묶음은 한 줄 */
+            }
+        }
+        a->hb_cur++;
+    }
+    if (n == 0u && a->hb_lines == 0u && a->hb_cur >= a->ring->next_seq) {
+        /* 보낼 게 없음(받음 없음 · 다 보냄): 서버가 어디까지 받았는지 알려 주게 가장 새 1분 보고 하나 */
+        for (uint32_t i = 1; i <= 16u && i <= a->ring->next_seq; i++) {
+            ring_rec_t rec;
+            const uint32_t q = a->ring->next_seq - i;
+            if (ring_read(a->ring, q, &rec) == RING_OK && rec.port == RING_PORT_REPORT) {
+                if (hb_put(a, &rec)) {
+                    a->hb_rf = a->hb_rl = q;
+                    n = 1u;
+                }
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+static void hourly_work(app_t *a)
+{
+    const uint32_t now = a->up_s;
+    if (!a->hb_on) {
+        if (!hourly_mode(a) || (int32_t)(now - a->hb_next_s) < 0) {
+            return;
+        }
+        a->hb_next_s = now + APP_LTE_HOUR_S;
+        const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
+        if (a->batt_off || mv < APP_LTE_MIN_MV) {
+            a->hb_skips++;
+            say(a, a->batt_off ? "LTE 묶음: 쉬는 중 — 이번 시간 건너뜀" : "LTE 묶음: 셀이 3.30 V 아래 — 이번 시간 건너뜀");
+            return;
+        }
+        if (lte_busy(a->lte) && !a->lte->link_on) {
+            a->hb_next_s = now + 60u;       /* LTE 시험 중 — 1분 뒤 다시 */
+            return;
+        }
+        flash_on(a, true);
+        rs_walk(a);
+        flash_on(a, false);
+        if (a->ring->next_seq == 0u || (a->rs_ackmode && a->rs_floor >= a->ring->next_seq)) {
+            say(a, "LTE 묶음: 보낼 것 없음 (다 받음) — 안 켬");
+            return;
+        }
+        a->hb_on = true;
+        a->hb_started = false;
+        a->hb_quiet = false;
+        a->hb_mode = a->rs_ackmode;
+        a->hb_start_s = now;
+        a->hb_end_s = 0u;
+        a->hb_cur = 0u;
+        a->hb_lines = 0u;
+        a->hb_rn = 0u;
+        a->hb_sessions++;
+        a->lte_link_next_s = now;           /* lte_work 가 이번 걸음에 켬 (OTA 로 이미 열려 있으면 그대로 씀) */
+        say(a, "LTE 묶음: 켬");
+        return;
+    }
+    if (a->batt_off || !hourly_mode(a)) {
+        hourly_end(a, false, a->batt_off ? "쉬러 감" : "빠른 보고 · LTE_MINUTE 로 바뀜");
+        return;
+    }
+    if (lte_busy(a->lte) && a->lte->link_on) {
+        a->hb_started = true;
+    }
+    if (a->hb_started && !lte_busy(a->lte)) {
+        hourly_end(a, false, "LTE 가 먼저 끝남");
+        return;
+    }
+    if (now - a->hb_start_s >= APP_LTE_HOUR_MAX_S) {
+        hourly_end(a, false, "시간 넘김");
+        return;
+    }
+    if (!lte_link_up(a->lte) || lte_link_room(a->lte) != LTE_LINK_BUF) {
+        return;                             /* 열리길 · 앞 묶음 대답을 기다림 (칸이 다 비어야 그 묶음이 다 200 인지 앎) */
+    }
+    flash_on(a, true);
+    if (a->hb_rn != 0u) {
+        /* 앞 묶음 대답을 다 받음: 다 200 · 버린 줄 없으면 그 기록에 '보냄' 표시 (받음 없음 동작에서 다시 안 보내게) */
+        if (a->lte->link_http_err == a->hb_err0 && a->lte->link_dropped == a->hb_drop0) {
+            for (uint32_t q = a->hb_rf; q <= a->hb_rl; q++) {
+                (void)ring_mark_sent(a->ring, q);
+            }
+        }
+        a->hb_rn = 0u;
+        a->hb_end_s = now;
+    }
+    rs_walk(a);
+    const uint16_t n = hb_fill(a);
+    flash_on(a, false);
+    if (n != 0u) {
+        a->hb_rn = n;
+        a->hb_lines += n;
+        a->hb_sent += n;
+        a->hb_err0 = a->lte->link_http_err;
+        a->hb_drop0 = a->lte->link_dropped;
+        return;
+    }
+    if (a->hb_cur >= a->ring->next_seq && (a->hb_lines == 0u || now - a->hb_end_s >= APP_LTE_HOUR_LINGER_S)) {
+        hourly_end(a, true, a->hb_lines == 0u ? "보낼 것 없음" : "다 보냄");
+    }
+}
+
 static void lora_work(app_t *a, uint32_t now)
 {
     if (a->rak == NULL) {
         return;
     }
     if (!a->lora_ready) {
-        /* 켤 때 · 리셋 뒤 설정이 안 됐으면 10분마다 다시 (키가 없으면 기록만 쌓음) */
-        if (a->lora_started && a->settings.keys_set && (int32_t)(now - a->next_lora_try_s) >= 0) {
+        /* 켤 때 · 리셋 뒤 설정이 안 됐으면 10분마다 다시 (키가 없으면 기록만 쌓음). 쉬는 중엔 안 함 — 시작하면 바로 가입(송신) */
+        if (a->lora_started && a->settings.keys_set && !a->batt_off && (int32_t)(now - a->next_lora_try_s) >= 0) {
             if (a->lora_need_reset) {
                 a->lora_restarts++;
                 (void)rak_hw_reset(a->rak);
@@ -903,10 +1715,14 @@ static void lora_work(app_t *a, uint32_t now)
         const bool was_lte = a->tx_is_lte;
         const bool was_cnt = a->tx_is_cnt;
         const bool was_cal = a->tx_is_cal;
+        const bool was_ota = a->tx_is_ota;
         const bool was_live = a->tx_is_live;
+        const bool was_evt = a->tx_is_evt;
+        a->tx_is_evt = false;
         a->tx_is_lte = false;
         a->tx_is_cnt = false;
         a->tx_is_cal = false;
+        a->tx_is_ota = false;
         a->tx_is_live = false;
         if (a->rak->last_tx == RAK_EV_TX_DONE || a->rak->last_tx == RAK_EV_CONFIRMED_OK) {
             if (was_cnt) {
@@ -918,7 +1734,14 @@ static void lora_work(app_t *a, uint32_t now)
             if (was_live) {
                 a->live_sent++;
             }
-            if (!was_lte && !was_cnt && !was_cal && !was_live) {
+            if (was_evt) {
+                /* 이벤트 기록은 받음 알림(ack) 대상 아님 — 송신 끝이면 보냄 (12/1) */
+                flash_on(a, true);
+                ring_mark_sent(a->ring, a->tx_seq);
+                flash_on(a, false);
+                a->evt_sent++;
+            }
+            if (!was_lte && !was_cnt && !was_cal && !was_live && !was_ota) {
                 flash_on(a, true);
                 ring_mark_sent(a->ring, a->tx_seq);
                 flash_on(a, false);
@@ -935,7 +1758,7 @@ static void lora_work(app_t *a, uint32_t now)
     }
 
     if (!a->rak->joined) {
-        if (!a->rak->joining && (int32_t)(now - a->next_join_s) >= 0) {
+        if (!a->rak->joining && !a->batt_off && (int32_t)(now - a->next_join_s) >= 0) {
             (void)join(a, now);
         }
         return;
@@ -947,14 +1770,23 @@ static void lora_work(app_t *a, uint32_t now)
     if (a->tx_live || a->rak->tx_pending) {
         return;
     }
-    if (a->fresh_pending) {
+    /* 쉬는 중엔 쉬기 직전 마지막 보고만, 쉰 뒤 APP_OFF_TX_GRACE_S 안에서 (쉬는 동안 만든 기록은 fresh 로 안 둠 — app_step) */
+    if (a->fresh_pending && (!a->batt_off || (int32_t)(now - a->off_since) < (int32_t)APP_OFF_TX_GRACE_S)) {
         a->fresh_pending = false;           /* 실패해도 링에 남아 다시 보내기로 감 */
         send_seq(a, a->fresh_seq, false);
         a->next_resend_s = now + APP_RESEND_GAP_S;
         return;
     }
     if (a->batt_off) {
-        return;                             /* 쉬는 중엔 마지막 보고만 — 밀린 기록 · LTE 결과는 다시 켠 뒤 (11/18 검수) */
+        return;                             /* 쉬는 중엔 마지막 보고만 — 밀린 기록 · 다른 보고는 셀이 오른 뒤 (11/18 검수 · 12/1 유섭님) */
+    }
+    if (evt_work(a, now)) {
+        return;                             /* 이벤트 기록: 1분 보고 바로 뒤 · 교정값 · 횟수 보고 앞 (12/1) */
+    }
+    if ((int32_t)(a->up_s - a->cal_due_s) >= 0) {
+        /* 교정값 보고: 켜고 가입한 뒤 한 번 + 하루에 한 번 (12/1 유섭님) — 바꿀 땐 명령 05 로 바로 바꾸고 바로 올림 */
+        a->cal_due_s = a->up_s + APP_CAL_DAY_S;
+        a->cal_report_pending = true;
     }
     if (a->lte_report_pending) {
         uint8_t b[LTE_RESULT_LEN];
@@ -964,6 +1796,23 @@ static void lora_work(app_t *a, uint32_t now)
             a->lte_report_pending = false;
             a->tx_live = true;
             a->tx_is_lte = true;
+            a->tx_is_cnt = false;
+            a->tx_is_cal = false;
+            a->tx_is_ota = false;
+            a->tx_is_live = false;
+            a->tx_start_s = now;
+        } else if (no_answer(se)) {
+            a->lora_misses++;
+        }
+        return;
+    }
+    if (a->ota_lora_pending) {
+        const rak_err_t se = rak_send_start(a->rak, APP_OTA_PORT, a->ota_st, APP_OTA_STATUS_LEN);
+        if (se == RAK_OK) {
+            a->ota_lora_pending = false;
+            a->tx_live = true;
+            a->tx_is_ota = true;
+            a->tx_is_lte = false;
             a->tx_is_cnt = false;
             a->tx_is_cal = false;
             a->tx_is_live = false;
@@ -1001,6 +1850,7 @@ static void lora_work(app_t *a, uint32_t now)
             a->tx_is_cnt = true;
             a->tx_is_lte = false;
             a->tx_is_cal = false;
+            a->tx_is_ota = false;
             a->tx_is_live = false;
             a->tx_start_s = now;
         } else if (no_answer(se)) {
@@ -1008,84 +1858,45 @@ static void lora_work(app_t *a, uint32_t now)
         }
         return;
     }
-    if ((int32_t)(now - a->next_resend_s) >= 0) {
+    if (!a->hb_on && (int32_t)(now - a->next_resend_s) >= 0) {
+        /* 밀린 기록 다시 보내기 (12/1: 7일 · 받음 알림 기준 — app.h APP_CFG_ACK). LTE 한 시간 묶음 중엔 그쪽이 보냄 */
+        a->next_resend_s = now + APP_RESEND_GAP_S;
+        if (a->up_s - a->rs_hour_s >= 3600u) {
+            a->rs_hour_s = a->up_s;
+            a->rs_hour_n = 0u;
+        }
         uint32_t seq;
         flash_on(a, true);
-        const ring_err_t e = ring_find_unsent(a->ring, APP_RESEND_WINDOW, &seq);
+        const bool got = a->rs_hour_n < APP_RESEND_HOUR_MAX && rs_pick(a, &seq);   /* 1분 보고만 (이벤트 기록은 rs_class 가 RS_SKIP — evt_work 몫) */
         flash_on(a, false);
-        if (e == RING_OK && send_seq(a, seq, true)) {
-            a->resends++;
+        if (got) {
+            if (send_seq(a, seq, true)) {
+                a->resends++;
+                a->rs_hour_n++;
+            } else {
+                a->rs_next = seq;           /* 모듈이 못 받음 — 다음 차례에 같은 것부터 */
+            }
         }
-        a->next_resend_s = now + APP_RESEND_GAP_S;
     }
     if (!a->tx_live && !a->rak->tx_pending) {
         (void)live_work(a, now, true);
     }
 }
 
-static void power_save(app_t *a, bool off)
-{
-    if (a->hw.power_save != NULL) {
-        a->hw.power_save(a->hw.ctx, off);
-    }
-}
-
-/* 셀이 낮음 → 측정 · 보고를 멈추고 쉼 (누적은 방금 1분 저장에서 이미 저장됨) */
+/* 셀이 낮음 → 보내기만 멈춤 (12/1 유섭님: 재기 · 적산 · 1분 기록은 평소대로 계속).
+ * 가입 · 송신 · LTE 를 안 하고, 쉬기 직전 마지막 보고만 APP_OFF_TX_GRACE_S 안에 보냄.
+ * 셀이 ON 이상으로 오르면(build_report 가 매분 봄) 밀린 기록은 다시 보내기로 나감 */
 static void batt_off_enter(app_t *a, uint32_t now)
 {
     a->batt_off_pending = false;
     a->batt_off = true;
     a->batt_offs++;
     a->off_since = now;
-    a->next_batt_check_s = now + APP_OFF_CHECK_S;
     a->lte_want = false;
     if (a->lte != NULL) {
         lte_stop(a->lte);                   /* 켜져 있으면 먼저 끔 (펌웨어 주의 2절) — 쉬는 동안에도 끝까지 진행 */
     }
-    power_save(a, true);
-    say(a, "전원: 셀 낮음 → 측정 · 보고 멈춤");
-}
-
-static void batt_off_leave(app_t *a, uint32_t now, uint16_t mv)
-{
-    a->batt_off = false;
-    a->batt_low_n = 0;
-    power_save(a, false);
-    a->prev_ok = false;                 /* 쉬기 전 값으로 적산하지 않게 */
-    a->dp_n = 0;                        /* 영점도 쉬기 전 차압으로 잡지 않게 */
-    a->dp_head = 0;
-    a->last_s = now;
-    a->last_minute = now / 60u;         /* 첫 분은 반쪽이라 다음 분 경계부터 보고 */
-    char m[48];
-    snprintf(m, sizeof(m), "전원: 셀 %u mV → 다시 시작", (unsigned)mv);
-    say(a, m);
-}
-
-/* 쉬는 동안: 마지막 보고만 마저 보내고, 10분마다 셀을 잼 */
-static uint32_t batt_off_step(app_t *a, uint32_t now)
-{
-    uint32_t dt = now - a->last_s;
-    a->last_s = now;
-    a->up_s += ((int32_t)dt < 0) ? 0u : (dt > APP_MAX_DT_S ? APP_MAX_DT_S : dt);
-    if (a->lte != NULL) {
-        lte_work(a, false);
-        if (lte_busy(a->lte)) {
-            return 1000u;                   /* LTE 를 다 끌 때까지는 1 s 마다 */
-        }
-    }
-    if ((int32_t)(now - a->off_since) < (int32_t)APP_OFF_TX_GRACE_S && a->rak != NULL && a->lora_ready &&
-        a->rak->joined && (a->fresh_pending || a->tx_live)) {
-        lora_work(a, now);
-    }
-    if ((int32_t)(now - a->next_batt_check_s) >= 0) {
-        a->next_batt_check_s = now + APP_OFF_CHECK_S;
-        const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
-        if (mv >= APP_BATT_ON_MV) {
-            batt_off_leave(a, now, mv);
-            return lp_tick_ms(false);
-        }
-    }
-    return APP_OFF_TICK_MS;
+    say(a, "전원: 셀 낮음 → 보내기 멈춤 (재기 · 기록은 계속)");
 }
 
 /* 10 s 마다 상태를 LED 로 한 번 보임 */
@@ -1132,9 +1943,6 @@ static void probe_watch(app_t *a, bool ok)
 uint32_t app_step(app_t *a)
 {
     const uint32_t now = a->hw.now_s(a->hw.ctx);
-    if (a->batt_off) {
-        return batt_off_step(a, now);
-    }
     if (!a->started) {
         a->started = true;
         a->last_s = now;
@@ -1152,9 +1960,18 @@ uint32_t app_step(app_t *a)
     meter_sample_t s;
     const bool got = a->hw.read(a->hw.ctx, &s);
     if (got) {
-        if (dt > 1u && a->prev_ok) {
+        if (dt > 1u && a->prev_ok && !meter_is_flowing(&a->meter)) {
             /* 쉴 때는 10 s 마다 깸 → 이번 값만으로 10 s 를 다 채우면 조리 시작 때 평균 5 s 치를 더 셈.
-             * 앞 절반은 지난 값, 뒤 절반은 이번 값으로 (사다리꼴) — 시작 시점이 간격 안 어디든 평균 오차 0 */
+             * 12/1 유섭님: 보수적으로 — 탄소배출권 검증에서 많이 세지 않게. 지난 값이 흐름 없음이면
+             * 간격의 dt − 1 s 는 지난 값, 마지막 1 s 만 이번 값으로 (흐름은 그것을 본 읽기부터 셈 — 늘 덜 세고 더 세지 않음) */
+            meter_step(&a->meter, &a->prev, (double)(dt - 1u));
+            meter_step(&a->meter, &s, 1.0);
+        } else if (dt > 1u && !meter_is_flowing(&a->meter)) {
+            /* 지난 읽기가 실패했고 그 전 값이 흐름 없음: 이번 값으로 간격 전체를 채우면 위 규칙이 깨짐(10 s 치를 셈) →
+             * 이번 값 1 s 만. 모르는 dt − 1 s 는 안 셈 (실패한 읽기 몫을 안 세는 것과 같음, 12/1 검수) */
+            meter_step(&a->meter, &s, 1.0);
+        } else if (dt > 1u && a->prev_ok) {
+            /* 지난 값이 흐름 중이면 그대로 반씩 (사다리꼴 — 끝나는 시점이 간격 안 어디든 평균 오차 0) */
             meter_step(&a->meter, &a->prev, 0.5 * (double)dt);
             meter_step(&a->meter, &s, 0.5 * (double)dt);
         } else if (dt > 0u) {
@@ -1168,6 +1985,7 @@ uint32_t app_step(app_t *a)
         }
         boot_zero(a);
     }
+    evt_drain(a, now);                  /* 조리 · 고갈은 측정 중에 끝남 */
 
     if (got && s.dp2_ok && a->sdp_n < UINT16_MAX) {
         a->sdp_sum += s.dp2_pa;
@@ -1176,6 +1994,10 @@ uint32_t app_step(app_t *a)
     if (got && s.t_probe_ok && a->probe_n < UINT16_MAX) {
         a->probe_sum += s.t_probe_c;
         a->probe_n++;
+    }
+    if (got && s.t_box_ok && a->box_n < UINT16_MAX) {
+        a->box_sum += s.t_box_c;
+        a->box_n++;
     }
     if (got) {
         probe_watch(a, s.t_probe_ok);
@@ -1190,24 +2012,34 @@ uint32_t app_step(app_t *a)
 
     if (lp_minute_due(a->last_minute, now)) {
         a->last_minute = now / 60u;
+        const bool fp = a->fresh_pending, resting = a->batt_off;
+        const uint32_t fs = a->fresh_seq;
         do_minute(a, now);
+        if (resting && a->batt_off) {
+            /* 쉬는 동안 만든 기록은 링에만 — 셀이 오르면 다시 보내기로 나감. 아직 못 보낸 마지막 보고는 그대로 기다림 */
+            a->fresh_pending = fp;
+            a->fresh_seq = fs;
+        }
         if (a->batt_off_pending) {
             batt_off_enter(a, now);
         }
     }
     lora_work(a, now);                  /* 쉬러 가더라도 마지막 보고 송신은 여기서 시작 */
     (void)live_work(a, now, false);     /* LoRa 가 못 보내는 때(가입 전 · 바쁨 · 길에서 뺌)에도 LTE 로는 보냄 */
-    lte_work(a, true);
+    ota_work(a);
+    hourly_work(a);
+    lte_work(a, !a->batt_off);          /* 쉬러 가며 멈춘 LTE 결과는 안 올림 */
     if (!a->batt_off) {
-        led_tick(a, now);
+        led_tick(a, now);               /* 쉬는 중엔 안 깜빡임 (셀 아낌) */
     }
     if (a->lte != NULL && (lte_busy(a->lte) || a->lte_want)) {
         return 1000u;                       /* LTE 단계는 1 s 마다 */
     }
-    if (a->batt_off) {
-        return APP_OFF_TICK_MS;
+    if (ota_busy(a)) {
+        return 1000u;                       /* 원격 갱신 중엔 1 s 마다 (줄 달라 · 지우기 · 해시) */
     }
-    return a->live_s != 0u ? 1000u : lp_tick_ms(meter_is_flowing(&a->meter));   /* 빠른 보고 중엔 늘 1 s 측정 */
+    /* 빠른 보고 중엔 늘 1 s 측정. 쉬는 중엔 빠른 보고를 안 보내니 평소 간격 (10 s · 흐름 1 s — 워치독보다 짧음) */
+    return (a->live_s != 0u && !a->batt_off) ? 1000u : lp_tick_ms(meter_is_flowing(&a->meter));
 }
 
 /* ── 빠른 보고 (app.h APP_LIVE_PORT) ── */
@@ -1286,7 +2118,7 @@ size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, doub
 /* 한 번 읽을 때마다: 다음 빠른 보고에 실을 평균을 모음 */
 static void live_take(app_t *a, bool got, const meter_sample_t *s)
 {
-    if (a->live_s == 0u) {
+    if (a->live_s == 0u || a->batt_off) {   /* 쉬는 중엔 안 모음 — 셀이 오른 뒤 첫 빠른 보고가 쉰 시간 평균이 되지 않게 */
         return;
     }
     if (!got) {
@@ -1352,6 +2184,7 @@ static bool live_work(app_t *a, uint32_t now, bool lora_idle)
             a->tx_is_lte = false;
             a->tx_is_cnt = false;
             a->tx_is_cal = false;
+            a->tx_is_ota = false;
             a->tx_start_s = now;
             sent = true;
         } else if (no_answer(se)) {
@@ -1371,7 +2204,7 @@ static bool live_work(app_t *a, uint32_t now, bool lora_idle)
 /* 켤 때 영점 — app.h 의 app_zero 설명. 차압을 한 번 읽을 때마다 부름 */
 static void boot_zero(app_t *a)
 {
-    if (a->boot_zero_done || a->settings.zero_set || a->batt_off || a->dp_n < APP_ZERO_SAMPLES) {
+    if (a->boot_zero_done || a->settings.zero_set || a->dp_n < APP_ZERO_SAMPLES) {
         return;
     }
     a->boot_zero_done = true;
@@ -1392,8 +2225,8 @@ static void boot_zero(app_t *a)
 
 bool app_zero(app_t *a)
 {
-    if (a->batt_off || a->dp_n < 4u) {
-        return false;                   /* 쉬는 중(센서 꺼짐) · 너무 적게 읽음 */
+    if (a->dp_n < 4u) {
+        return false;                   /* 너무 적게 읽음 (셀이 낮아 쉬는 중에도 센서는 켜져 있어 받음, 12/1) */
     }
     double sum = 0.0;
     for (uint16_t i = 0; i < a->dp_n; i++) {

@@ -90,6 +90,9 @@ typedef struct {
     double dp2_pa;      /* SDP810 차압 (영점 안 뺌, 대기압 보정함 — sensors.c · sdp810.h SDP810_P_CAL_PA) */
     bool t_probe_ok;    /* DS18B20 값이 있음 (그때 t_gas_c 도 이 값) */
     double t_probe_c;   /* DS18B20 온도 */
+    /* 함체 안 온도 (12/1, 1분 보고 v3 28 번 — 계산에는 안 씀): 기압계(BMP280 · BME280) 칩 온도, 이번에 기압을 잰 때만 */
+    bool t_box_ok;
+    double t_box_c;
 } meter_sample_t;
 
 /* 1분 요약 — 저장 · 보고에 씀 */
@@ -114,6 +117,35 @@ typedef struct {
     double last_volume_m3;
     double last_duration_s;
 } meter_events_t;
+
+/* 끝난 이벤트 하나 (12/1 유섭님: 시작 · 끝 시각 기록) — 앱이 meter_event_pop 으로 꺼내 포트 9 기록(report.h)으로 씀.
+ * 시각은 계산 모듈 시계 clock_s(meter_step dt 합) 기준 — 앱이 지금 RTC 에서 거꾸로 빼서 Unix 초로 바꿈.
+ * 종류(번호는 포트 9 종류와 같음)마다 시작 · 끝:
+ *   1 조리: 시작 = 유량이 0.05 m³/h 를 넘은 순간(그 뒤 30 s 이어져 확정된 오름), 끝 = 0.03 m³/h 밑으로 떨어진 순간
+ *           (그 뒤 60 s 이어져 확정된 내림). 끝 확정(60 s 뒤)에 나옴. 부피 = 그 사이 적산(컷오프 뒤) — events.last_* 와 같음
+ *   2 고갈: 6절 조건(정압 < 0.3 P_idle · 유량 < 0.5 중앙값)이 이어진 구간 중 60 s 넘어 횟수로 센 것만.
+ *           시작 = 조건이 처음 선 읽기 구간의 앞, 끝 = 조건이 마지막으로 선 읽기 구간의 뒤.
+ *           조건이 선 채 조리가 끝나면 끝 = 조리 끝(유량이 떨어진 순간). 부피 = 그 구간 적산
+ *   3 방출: 방출 분(7절 1분 판정)이 이어진 덩어리. 시작 = 첫 방출 분의 앞 경계, 끝 = 마지막 방출 분의 뒤 경계.
+ *           방출 아닌 분(측정이 없는 분 포함)이 끝날 때 나옴. 부피 = 그 분들의 적산(방출은 유량 0 조건이라 보통 0 —
+ *           방출량은 서버가 계산, 설계서 3번)
+ *   4 누설 B: 30분 구간 판정이 켜짐 → 꺼짐. 시작 = 판정을 켠 연속 구간(4개) 중 첫 구간의 앞, 끝 = 판정을 끈 구간의 앞
+ *           (= 마지막으로 문턱을 넘은 구간의 뒤). 부피 = 구간마다 30분 평균 차압으로 구한 누설 유량 × 구간 길이의 합
+ *           (누설은 컷오프 아래라 적산에 안 들어감). 누설 중 다시 켜지면 시작은 앱이 저장해 둔 값으로 잇고, 부피는
+ *           켠 뒤 잰 구간의 평균 유량 × 전체 길이로 채움(켠 뒤 잰 구간이 없으면 NAN = 모름)
+ * 켜지는 동안 진행 중이던 조리 · 고갈 · 방출은 잃음(횟수와 같음). 누설만 이어짐. */
+#define METER_EV_COOK       1u
+#define METER_EV_DEPLETION  2u
+#define METER_EV_VENT       3u
+#define METER_EV_LEAK       4u
+#define METER_EV_QUEUE      8u
+
+typedef struct {
+    uint8_t kind;               /* METER_EV_* */
+    double start_clk;           /* 시작 (clock_s 기준 초, 음수 가능 — 켜기 전) */
+    double dur_s;
+    double nm3, m3;             /* NAN = 모름 */
+} meter_ev_t;
 
 #define METER_IDLE_SLOTS   180   /* P_idle 창 최대 3시간(분) */
 #define METER_FLAT_SLOTS   16    /* 방출 평탄 비교 최대 15분 전 */
@@ -171,6 +203,20 @@ typedef struct {
     uint32_t leaks;             /* 누설(계량기 뒤) 판정이 꺼짐 → 켜짐으로 바뀐 횟수 (누적, 11/18) */
     double leak_flow_m3h;       /* 마지막 30분 평균 차압으로 구한 누설 유량 */
 
+    /* 이벤트 시작 · 끝 (12/1) — meter_ev_t 설명 */
+    double clock_s;             /* 켠 뒤 meter_step dt 합 */
+    double last_nf;             /* 마지막 표준 환산 계수 (누설 부피용) */
+    double minute_clk;          /* 이 분 시작 */
+    double depl_start_clk, depl_m3, depl_nm3;
+    bool vent_on;
+    double vent_start_clk, vent_m3, vent_nm3;
+    double lw_start_clk;        /* 지금 30분 구간 시작 */
+    double leak_run_clk;        /* 지금 누설 연속 구간 시작 (누설 중 다시 켜지면 앱이 넣음) */
+    double leak_run_m3, leak_run_nm3, leak_run_s;
+    meter_ev_t evq[METER_EV_QUEUE];
+    uint8_t evq_n;
+    uint32_t evq_dropped;       /* 꺼내 가지 않아 버린 수 */
+
     /* 이 분 누적 */
     uint32_t minute_index;
     double m_s, m_dp, m_pg, m_t, m_patm, m_m3, m_nm3;
@@ -189,6 +235,9 @@ void meter_minute(meter_t *m, meter_minute_t *out);
 
 /* 영점: 버튼 길게 눌렀을 때, 그동안 읽은 차압 평균을 Z 로 */
 void meter_set_zero(meter_t *m, double zero_pa);
+
+/* 끝난 이벤트를 오래된 것부터 하나 꺼냄. 없으면 false */
+bool meter_event_pop(meter_t *m, meter_ev_t *out);
 
 /* 흐름이 있나 — 측정 주기(1 s / 10 s)를 정할 때 씀 */
 bool meter_is_flowing(const meter_t *m);

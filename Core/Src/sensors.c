@@ -119,6 +119,8 @@ void sensors_read(sensors_t *s, sensors_result_t *r)
         r->sample.patm_pa = b.p_pa;
         r->sample.t_gas_c = b.t_c;
         r->t_board_c = b.t_c;
+        r->sample.t_box_ok = true;          /* 함체 안 온도 (1분 보고 v3, 12/1) — 기압 실패면 없음 */
+        r->sample.t_box_c = b.t_c;
         s->patm_fallback_pa = b.p_pa;
         s->patm_seen = true;
     } else {

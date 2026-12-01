@@ -31,6 +31,8 @@ static counter_t ctr(uint32_t i)
     c.depletions = 2;
     c.events = 30u + i;
     c.unix_s = 1794819600u + 60u * i;
+    c.evt_seq = (uint16_t)(65534u + i);      /* 12/1 이벤트 순번 */
+    c.leak_start_s = 1794810000u + i;
     return c;
 }
 
@@ -38,7 +40,8 @@ static bool same_ctr(const counter_t *a, const counter_t *b)
 {
     return a->total_nm3 == b->total_nm3 && a->total_m3 == b->total_m3 && a->ring_next_seq == b->ring_next_seq &&
            a->report_seq == b->report_seq && a->vent_minutes == b->vent_minutes && a->depletions == b->depletions &&
-           a->events == b->events && a->unix_s == b->unix_s;
+           a->events == b->events && a->unix_s == b->unix_s && a->evt_seq == b->evt_seq &&
+           a->leak_start_s == b->leak_start_s;
 }
 
 /* ---------- 가짜 내장 EDATA: 섹터 6 KB, 16비트 단위, 안 쓴 칸 읽으면 ECC 오류(NMI) 수를 셈, 덮어쓰기 감시 ---------- */
@@ -181,6 +184,21 @@ int main(void)
         ok("보정값은 0 으로, 나머지는 그대로", settings_load(&ls2, &o) == NVLOG_OK && o.batt_cal_mv == 0 && o.sdp_off &&
                                                     o.zero_pa == w.zero_pa && o.keys_set);
         settings_save(&ls2, &w);
+    }
+
+    printf("옛 판(43 B, 이벤트 순번 없음) 계수도 읽힘 (12/1)\n");
+    {
+        counter_t x = ctr(5), o;
+        uint8_t full[PERSIST_COUNTER_LEN];
+        ok("49 B", counter_pack(&x, full) == 49u);
+        nvlog_t lo;
+        nvlog_mount(&lo, &OPS, PERSIST_COUNTER_BASE);
+        nvlog_save(&lo, full, 43);
+        ok("이벤트 순번 · 누설 시작은 0, 나머지는 그대로", counter_load(&lo, &o) == NVLOG_OK && o.evt_seq == 0u &&
+                                                           o.leak_start_s == 0u && o.total_nm3 == x.total_nm3 &&
+                                                           o.events == x.events && o.unix_s == x.unix_s);
+        counter_save(&lo, &x);
+        ok("새 판으로 저장하면 이어짐", counter_load(&lo, &o) == NVLOG_OK && same_ctr(&o, &x));
     }
 
     printf("교정값 칸 (11/24) — 34 B · 형식 1 · 외부 플래시 자리\n");

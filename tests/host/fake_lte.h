@@ -51,8 +51,19 @@ typedef struct {
     int raw_left;                  /* '>' 뒤 받을 글자 수 */
     char req[2048];                /* 마지막으로 받은 POST 전문 */
     int req_len;
-    char sock[4096];               /* 모듈에 쌓인 서버 대답 */
+    char sock[16384];              /* 모듈에 쌓인 서버 대답 */
     int sock_len;
+    /* 원격 갱신 (12/1): 서버 대답 본문 · 머리글 · 끊겨 오는 모양을 시험이 정함 */
+    int (*body_cb)(void *ctx, const char *req_body, char *out, int cap);   /* POST 하나마다 불림: 대답 본문을 out 에 쓰고 길이를 돌려줌 (0 이하 = 기본 본문) */
+    void *body_ctx;
+    const char *hdr_extra;         /* 대답 머리글에 더 끼울 줄들 ("이름: 값\r\n" 꼴, 128자를 넘겨도 됨) */
+    bool chunked;                  /* 본문을 Transfer-Encoding: chunked 로 (Content-Length 없음 — 터널 앞단 흉내) */
+    int split_at;                  /* 다음 대답을 이 바이트에서 둘로 나눠 줌: 앞쪽을 다 읽어 간 뒤에야 뒤쪽이 도착 (TCP 조각, 한 번 쓰고 0 으로) */
+    int split_body_at;             /* 같은데 자리를 본문 처음부터 셈 (머리글 길이를 몰라도 줄 한가운데를 고르게) */
+    char bodies[8192];             /* body_cb 가 만든 본문들 (아직 안 준 대답 차례대로) */
+    int body_len[8], body_n, bodies_len;
+    char late[16384];              /* 나눠 줄 때 뒤쪽 조각 */
+    int late_len;
     char tls_host[80];
     int sslopen_cmds, sslclose_cmds, sslcfg_cmds, posts, recv_cmds;
     int lines_p1, lines_p5;        /* 받은 본문 줄 수 (포트 1 · 5) */

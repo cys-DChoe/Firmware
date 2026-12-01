@@ -426,6 +426,124 @@ static void test_zero_track(void)
     is_true("버튼으로 다시 잡으면 기준이 바뀜", m.zero_pa == 0.5 && m.zero_base_pa == 0.5);
 }
 
+/* 0.4 Pa 평균(−0.1 / +0.9 Pa 번갈아) 차압을 secs 동안 1 s 마다 — 누설 B */
+static void run_leak(meter_t *m, double secs, uint32_t *clk)
+{
+    for (int k = 0; k < (int)secs; k++) {
+        const meter_sample_t s = ex_sample((k & 1) ? 0.9 : -0.1, 300.0);
+        meter_step(m, &s, 1.0);
+        if (++*clk % 60u == 0u) {
+            meter_minute(m, NULL);
+        }
+    }
+}
+
+static bool pop_kind(meter_t *m, uint8_t kind, meter_ev_t *e)
+{
+    while (meter_event_pop(m, e)) {
+        if (e->kind == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_event_times(void)
+{
+    printf("이벤트 시작 · 끝 (12/1, 포트 9 기록용)\n");
+    meter_cfg_t c;
+    g_cfg(&c);
+    meter_t m;
+    meter_ev_t e;
+    uint32_t clk = 0;
+    meter_init(&m, &c);
+    const double dp45 = dp_for_flow(&c, 0.45, 300.0);
+    run(&m, 0.0, 300.0, 120, 10, &clk);
+    run(&m, dp45, 300.0, 600, 1, &clk);
+    run(&m, 0.0, 300.0, 59, 1, &clk);
+    is_true("조리: 끝 확정(60 s) 전엔 안 나옴", m.evq_n == 0u);
+    run(&m, 0.0, 300.0, 241, 1, &clk);
+    is_true("조리 하나", meter_event_pop(&m, &e) && e.kind == METER_EV_COOK && m.evq_n == 0u);
+    near("조리 시작 = 유량이 넘은 순간 (120 s)", e.start_clk, 120.0, 1e-6);
+    near("조리 길이 = 떨어진 순간까지 (600 s)", e.dur_s, 600.0, 1e-6);
+    near("조리 부피 = events.last_volume_m3", e.m3, m.events.last_volume_m3, 1e-12);
+    near("조리 부피 m³ (0.45 × 10분)", e.m3, 0.075, 0.0005);
+    near("표준 부피 = events.last_volume_nm3", e.nm3, m.events.last_volume_nm3, 1e-12);
+
+    printf("고갈: 조건이 선 채 조리가 끝남 → 고갈 끝 = 조리 끝\n");
+    meter_init(&m, &c);
+    clk = 0;
+    run(&m, 0.0, 250.0, 125 * 60, 10, &clk);                 /* P_idle 250 */
+    run(&m, dp_for_flow(&c, 0.45, 250.0), 250.0, 10 * 60, 1, &clk);
+    run(&m, dp_for_flow(&c, 0.15, 60.0), 60.0, 120, 1, &clk);  /* 7500 + 600 = 8100 부터 2분 */
+    run(&m, 0.0, 60.0, 120, 1, &clk);                         /* 8220 에 꺼짐 → 8280 에 조리 끝 확정 */
+    is_true("고갈 1회 · 조리 1회", m.depletions == 1u && m.events.count == 1u);
+    meter_ev_t ec, ed;
+    is_true("조리 · 고갈 기록 차례로", meter_event_pop(&m, &ec) && ec.kind == METER_EV_COOK &&
+                                         meter_event_pop(&m, &ed) && ed.kind == METER_EV_DEPLETION && m.evq_n == 0u);
+    near("조리 7500 s 부터 720 s", ec.start_clk + 1000.0 * ec.dur_s, 7500.0 + 1000.0 * 720.0, 1e-3);
+    near("고갈 시작 = 조건이 처음 선 때 (8100 s)", ed.start_clk, 8100.0, 1e-6);
+    near("고갈 끝 = 조리 끝 (8220 s)", ed.start_clk + ed.dur_s, 8220.0, 1e-6);
+    near("고갈 부피 m³ (0.15 × 2분)", ed.m3, 0.005, 0.0002);
+
+    printf("고갈: 조리 중 압력이 돌아옴 → 끝 = 조건이 선 마지막 읽기\n");
+    meter_init(&m, &c);
+    clk = 0;
+    run(&m, 0.0, 250.0, 125 * 60, 10, &clk);
+    run(&m, dp_for_flow(&c, 0.45, 250.0), 250.0, 10 * 60, 1, &clk);
+    run(&m, dp_for_flow(&c, 0.15, 60.0), 60.0, 90, 1, &clk);
+    run(&m, dp_for_flow(&c, 0.45, 250.0), 250.0, 60, 1, &clk);
+    is_true("고갈 기록 하나 (조리는 아직 중)", pop_kind(&m, METER_EV_DEPLETION, &e) && m.evt_active && m.evq_n == 0u);
+    near("8100 s 부터 90 s", e.start_clk + 1000.0 * e.dur_s, 8100.0 + 90000.0, 1e-3);
+    run(&m, dp_for_flow(&c, 0.15, 60.0), 60.0, 50, 1, &clk);
+    run(&m, dp_for_flow(&c, 0.45, 250.0), 250.0, 60, 1, &clk);
+    is_true("60 s 안 된 조건은 기록 없음 (횟수와 같음)", m.evq_n == 0u && m.depletions == 1u);
+
+    printf("방출: 이어진 방출 분 → 하나\n");
+    meter_init(&m, &c);
+    clk = 0;
+    run(&m, 0.0, 1960.0, 20 * 60, 10, &clk);
+    is_true("방출 중엔 안 나옴", m.vent_minutes == 10u && m.evq_n == 0u);
+    run(&m, 0.0, 1500.0, 3 * 60, 10, &clk);
+    is_true("방출 하나", meter_event_pop(&m, &e) && e.kind == METER_EV_VENT && m.evq_n == 0u);
+    near("시작 = 첫 방출 분 앞 (600 s)", e.start_clk, 600.0, 1e-6);
+    near("길이 = 방출 분 × 60 (600 s)", e.dur_s, 600.0, 1e-6);
+    near("부피 0 (유량 0 조건)", e.m3, 0.0, 1e-12);
+
+    printf("누설 B: 켜짐 → 꺼짐\n");
+    meter_init(&m, &c);
+    clk = 0;
+    run_leak(&m, 5 * 30 * 60, &clk);                          /* 5구간 */
+    const double q_leak = m.leak_flow_m3h;
+    is_true("누설 중엔 안 나옴", m.leak_active && m.evq_n == 0u);
+    run(&m, 0.0, 300.0, 35 * 60, 1, &clk);
+    is_true("누설 하나", meter_event_pop(&m, &e) && e.kind == METER_EV_LEAK && !m.leak_active);
+    near("시작 = 첫 구간 앞 (0 s)", e.start_clk, 0.0, 1e-6);
+    near("끝 = 문턱 못 넘은 구간 앞 (9000 s)", e.dur_s, 9000.0, 1e-6);
+    near("부피 = 누설 유량 × 2.5 h", e.m3, q_leak * 2.5, 1e-9);
+    is_true("표준 부피가 실제보다 작음", e.nm3 > 0.0 && e.nm3 < e.m3);
+
+    printf("누설 중 다시 켜짐: 시작은 앱이 넣은 값, 부피는 켠 뒤 평균 × 전체 길이\n");
+    meter_init(&m, &c);
+    clk = 0;
+    m.leak_active = true;
+    m.leak_streak = c.leak_windows;
+    m.leak_run_clk = -3600.0;                                 /* 켜기 1시간 전 시작 */
+    run_leak(&m, 2 * 30 * 60, &clk);
+    const double q2 = m.leak_flow_m3h;
+    run(&m, 0.0, 300.0, 35 * 60, 1, &clk);
+    is_true("누설 하나 · 다시 세지 않음", meter_event_pop(&m, &e) && e.kind == METER_EV_LEAK && m.leaks == 0u);
+    near("시작 −3600 s · 길이 2시간", e.start_clk + 1e-3 * e.dur_s, -3600.0 + 7.2, 1e-6);
+    near("부피 = 켠 뒤 평균 유량 × 2시간", e.m3, q2 * 2.0, 1e-9);
+    meter_init(&m, &c);
+    clk = 0;
+    m.leak_active = true;
+    m.leak_streak = c.leak_windows;
+    run(&m, 0.0, 300.0, 35 * 60, 1, &clk);
+    is_true("켠 뒤 잰 구간 없이 끝나면 부피 모름(NAN)", meter_event_pop(&m, &e) && e.kind == METER_EV_LEAK &&
+                                                           isnan(e.m3) && isnan(e.nm3) && e.dur_s == 0.0);
+}
+
 int main(void)
 {
     test_c_re();
@@ -435,6 +553,7 @@ int main(void)
     test_depletion_example4();
     test_vent();
     test_leak_example6();
+    test_event_times();
     test_minute_summary();
     test_cutoff();
 
@@ -445,6 +564,7 @@ int main(void)
     test_depletion_example4();
     test_vent();
     test_leak_example6();
+    test_event_times();
     test_cutoff();
     printf("\n%d / %d 통과\n", checks - fails, checks);
     return fails ? 1 : 0;

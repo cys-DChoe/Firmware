@@ -53,3 +53,7 @@ bench/claude-page/web/fonts/
 
 # LTE 수신 토큰 (수신기가 만듦)
 bench/server/lte_token.txt
+
+# 원격 갱신 서명 키 · 묶은 파일 (12/1)
+*.pem
+*.ota

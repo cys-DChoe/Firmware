@@ -23,29 +23,40 @@ static void write_vector(FILE *f, const report_t *r)
 {
     uint8_t b[REPORT_LEN];
     report_encode(r, b);
-    for (unsigned i = 0; i < REPORT_LEN; i++) {
-        fprintf(f, "%02x", b[i]);
-    }
     report_t d;
     report_decode(b, REPORT_LEN, &d);   /* 잘림 비트가 붙었을 수 있으니 실제 flags 는 풀어 낸 값 */
-    fprintf(f, "|%u|%u|%.6f|%.6f|%.3f|%.4f|%.3f|%.3f|%u|%u|%.4f|%.4f\n", r->seq, r->unix_s, r->total_nm3, r->flow_nm3h,
-            r->pg_pa, r->dp_pa, r->t_c, r->patm_pa, r->batt_mv, d.flags, r->sdp_dp_pa, r->t_probe_c);
+    /* 둘째 줄: 같은 값의 옛 v2(28 B, 링에 남은 기록을 다시 보낸 것) — 함체 온도 · 실제 부피는 없음 (12/1 검수) */
+    for (int v2 = 0; v2 < 2; v2++) {
+        const unsigned n = v2 ? REPORT_V2_LEN : REPORT_LEN;
+        if (v2) {
+            b[0] = 2u;
+            report_set_resent(b, n);
+        }
+        for (unsigned i = 0; i < n; i++) {
+            fprintf(f, "%02x", b[i]);
+        }
+        fprintf(f, "|%u|%u|%.6f|%.6f|%.3f|%.4f|%.3f|%.3f|%u|%u|%.4f|%.4f|%.4f|%.6f\n", r->seq, r->unix_s, r->total_nm3,
+                r->flow_nm3h, r->pg_pa, r->dp_pa, r->t_c, r->patm_pa, r->batt_mv,
+                (unsigned)(v2 ? (d.flags | REPORT_F_RESENT) : d.flags), r->sdp_dp_pa, r->t_probe_c, v2 ? NAN : r->t_box_c,
+                v2 ? NAN : r->total_m3);
+    }
 }
 
 int main(int argc, char **argv)
 {
     printf("크기\n");
-    ok("28바이트 (LoRa 한도 32 안) · v1 은 24", REPORT_LEN == 28 && REPORT_LEN <= 32 && REPORT_V1_LEN == 24);
+    ok("34바이트 (v3, 12/1 — LoRa 가장 느린 속도 한도 51 안) · v2 28 · v1 24",
+       REPORT_LEN == 34 && REPORT_LEN <= 51 && REPORT_V2_LEN == 28 && REPORT_V1_LEN == 24);
 
     printf("평소 값: 묶고 풀면 눈금 안에서 같음\n");
     report_t r = {
         .seq = 258, .unix_s = 1794816000u, .total_nm3 = 123.4567, .flow_nm3h = 0.372,
         .pg_pa = 300.0, .dp_pa = 32.4, .t_c = 22.0, .patm_pa = 82501.3, .batt_mv = 3912,
-        .flags = REPORT_F_FLOWING, .sdp_dp_pa = 31.87, .t_probe_c = 21.4375,
+        .flags = REPORT_F_FLOWING, .sdp_dp_pa = 31.87, .t_probe_c = 21.4375, .t_box_c = 27.125, .total_m3 = 140.9876,
     };
     uint8_t b[REPORT_LEN];
-    ok("길이 28 을 돌려줌", report_encode(&r, b) == REPORT_LEN);
-    ok("첫 바이트 = 형식 버전 2", b[0] == 2);
+    ok("길이 34 를 돌려줌", report_encode(&r, b) == REPORT_LEN);
+    ok("첫 바이트 = 형식 버전 3", b[0] == 3);
     ok("순번 258 = 01 02 (큰 쪽 먼저)", b[1] == 0x01 && b[2] == 0x02);
     report_t d;
     ok("풀기 성공", report_decode(b, REPORT_LEN, &d));
@@ -60,22 +71,47 @@ int main(int argc, char **argv)
     ok("상태 비트 그대로 (잘림 없음)", d.flags == REPORT_F_FLOWING);
     ok("SDP810 0.02 Pa 눈금 (31.87 → 1594 = 06 3A)", close(d.sdp_dp_pa, 31.87, 0.01) && b[24] == 0x06 && b[25] == 0x3A);
     ok("DS18B20 0.01 °C 눈금 (21.4375 → 2144 = 08 60)", close(d.t_probe_c, 21.4375, 0.005) && b[26] == 0x08 && b[27] == 0x60);
+    ok("함체 안 온도 0.01 °C 눈금 (27.125 → 2713 = 0A 99, 12/1)", close(d.t_box_c, 27.125, 0.005) && b[28] == 0x0A && b[29] == 0x99);
+    ok("실제 부피 누적 0.1 L 눈금 (140.9876 → 1409876 = 00 15 83 54)", close(d.total_m3, 140.9876, 0.00005) &&
+       b[30] == 0x00 && b[31] == 0x15 && b[32] == 0x83 && b[33] == 0x54);
+    ok("풀면 형식 3", d.version == 3u);
 
     printf("SDP810 · DS18B20 이 없으면 0x8000, 잘림 아님\n");
     {
         report_t n = r;
         n.sdp_dp_pa = NAN;
         n.t_probe_c = NAN;
+        n.t_box_c = NAN;
         report_encode(&n, b);
         report_decode(b, REPORT_LEN, &d);
-        ok("24 · 26 번 = 80 00", b[24] == 0x80 && b[25] == 0x00 && b[26] == 0x80 && b[27] == 0x00);
-        ok("풀면 NAN 둘", isnan(d.sdp_dp_pa) && isnan(d.t_probe_c));
+        ok("24 · 26 · 28 번 = 80 00", b[24] == 0x80 && b[25] == 0x00 && b[26] == 0x80 && b[27] == 0x00 && b[28] == 0x80 && b[29] == 0x00);
+        ok("풀면 NAN 셋", isnan(d.sdp_dp_pa) && isnan(d.t_probe_c) && isnan(d.t_box_c));
         ok("CLIPPED 안 켜짐", (d.flags & REPORT_F_CLIPPED) == 0);
         n.sdp_dp_pa = -700.0;               /* SDP810-500Pa 범위(±500)를 넘는 값 */
         report_encode(&n, b);
         report_decode(b, REPORT_LEN, &d);
         ok("SDP810 −700 Pa → −655.34 Pa 로 잘리고(0x8000 은 안 씀) CLIPPED", close(d.sdp_dp_pa, -655.34, 1e-9) &&
                                                                          (d.flags & REPORT_F_CLIPPED) != 0);
+    }
+
+    printf("옛 v2(28 B · 링에 남은 기록) 도 풂 — v3 두 칸은 없음 (12/1)\n");
+    {
+        report_encode(&r, b);
+        uint8_t v2[REPORT_V2_LEN];
+        memcpy(v2, b, REPORT_V2_LEN);
+        v2[0] = 2;
+        ok("v2 28 B 풀기 성공 · 값 같음 · 함체 온도 · 실제 부피 NAN", report_decode(v2, REPORT_V2_LEN, &d) && d.version == 2u &&
+           d.seq == 258 && close(d.t_probe_c, 21.4375, 0.005) && isnan(d.t_box_c) && isnan(d.total_m3));
+        b[0] = 2;
+        const bool v2_34 = report_decode(b, REPORT_LEN, &d);
+        b[0] = 3;
+        ok("버전 2 + 34 B 거부 · 버전 3 + 28 B 거부", !v2_34 && !report_decode(b, REPORT_V2_LEN, &d));
+        uint16_t sq = 0;
+        ok("다시 보냄 비트만 켬: v2 는 v2 그대로 · 다른 바이트 안 바뀜", report_set_resent(v2, REPORT_V2_LEN) &&
+           report_decode(v2, REPORT_V2_LEN, &d) && d.version == 2u && (d.flags & REPORT_F_RESENT) &&
+           (d.flags & ~REPORT_F_RESENT) == REPORT_F_FLOWING && memcmp(v2 + 1, b + 1, 21) == 0 &&
+           report_peek_seq(v2, REPORT_V2_LEN, &sq) && sq == 258u);
+        ok("모르는 모양엔 비트를 안 켬", !report_set_resent(v2, 27u) && !report_peek_seq(v2, 27u, &sq));
     }
 
     printf("옛 v1(24 B) 도 풂 — 두 칸은 없음\n");
@@ -87,7 +123,7 @@ int main(int argc, char **argv)
         ok("v1 24 B 풀기 성공 · 값 같음 · 두 칸 NAN", report_decode(v1, REPORT_V1_LEN, &d) && d.seq == 258 &&
                                                         close(d.pg_pa, 300.0, 0.5) && isnan(d.sdp_dp_pa) && isnan(d.t_probe_c));
         b[0] = 1;
-        ok("버전 1 + 28 B 거부", !report_decode(b, REPORT_LEN, &d));
+        ok("버전 1 + 28 B 거부", !report_decode(b, REPORT_V2_LEN, &d));
     }
 
     printf("누설 크기의 작은 차압도 남음\n");
@@ -126,10 +162,15 @@ int main(int argc, char **argv)
 
     printf("잘못된 입력은 거부\n");
     ok("길이 23 거부", !report_decode(b, 23, &d));
-    uint8_t v3[REPORT_LEN];
-    report_encode(&r, v3);
-    v3[0] = 3;
-    ok("모르는 버전 거부", !report_decode(v3, REPORT_LEN, &d));
+    uint8_t v4[REPORT_LEN];
+    report_encode(&r, v4);
+    v4[0] = 4;
+    ok("모르는 버전 거부", !report_decode(v4, REPORT_LEN, &d));
+    big = r;
+    big.total_m3 = -1.0;
+    report_encode(&big, b);
+    report_decode(b, REPORT_LEN, &d);
+    ok("실제 부피 음수 → 0 으로 잘림 · CLIPPED", d.total_m3 == 0.0 && (d.flags & REPORT_F_CLIPPED));
 
     printf("배터리 비트 (3.5 V 경고 · 3.35 V 품질, 오르내림 폭 ±50 mV)\n");
     uint16_t f = 0;
@@ -159,21 +200,62 @@ int main(int argc, char **argv)
         ok("길이 다르면 안 풂", !report_counts_decode(want, 18, &d));
     }
 
+    printf("이벤트 기록 (포트 9, 12/1)\n");
+    {
+        const report_event_t e = {REPORT_EV_COOK, 0x0A0B, 1794819600u, 754u, 0.1234, 0.13579};
+        uint8_t eb[REPORT_EVENT_LEN];
+        ok("20 바이트 · 포트 9", report_event_encode(&e, eb) == 20u && REPORT_EVENT_LEN == 20u && REPORT_EVENT_PORT == 9u);
+        /* 1794819600 = 6A FA C6 10 · 754 = 02 F2 · 1234 = 04 D2 · 1358 = 05 4E (0.13579 → 1357.9 반올림) */
+        const uint8_t want[20] = {1, 1, 0x0A, 0x0B, 0x6A, 0xFA, 0xC6, 0x10, 0, 0, 0x02, 0xF2,
+                                  0, 0, 0x04, 0xD2, 0, 0, 0x05, 0x4E};
+        ok("바이트 배치 (큰 쪽 먼저)", memcmp(eb, want, 20) == 0);
+        report_event_t d;
+        ok("풀면 같은 값 (0.1 L 안)", report_event_decode(eb, 20, &d) && d.kind == 1u && d.seq == 0x0A0B &&
+                                         d.start_s == 1794819600u && d.dur_s == 754u && fabs(d.nm3 - 0.1234) < 1e-9 &&
+                                         fabs(d.m3 - 0.1358) < 1e-9);
+        report_event_t big = e;
+        big.kind = REPORT_EV_LEAK;
+        big.nm3 = 500000.0;                         /* 0.1 L 로 50억 → 넘침 */
+        big.m3 = NAN;                               /* 모름 */
+        report_event_encode(&big, eb);
+        ok("넘침 · 모름은 FFFFFFFF → 풀면 NAN", eb[12] == 0xFF && eb[15] == 0xFF && eb[16] == 0xFF && eb[19] == 0xFF &&
+                                                   report_event_decode(eb, 20, &d) && isnan(d.nm3) && isnan(d.m3) &&
+                                                   d.kind == REPORT_EV_LEAK);
+        big.nm3 = -0.5;
+        big.m3 = 0.0;
+        report_event_encode(&big, eb);
+        ok("음수는 0", report_event_decode(eb, 20, &d) && d.nm3 == 0.0 && d.m3 == 0.0);
+        ok("길이 · 형식 · 종류가 틀리면 안 풂", !report_event_decode(eb, 19, &d) && !report_event_decode(want, 21, &d));
+        uint8_t bad[20];
+        memcpy(bad, want, 20);
+        bad[0] = 2;
+        const bool v_bad = !report_event_decode(bad, 20, &d);
+        bad[0] = 1;
+        bad[1] = 0;
+        const bool k0 = !report_event_decode(bad, 20, &d);
+        bad[1] = 5;
+        ok("형식 2 · 종류 0 · 5 거부", v_bad && k0 && !report_event_decode(bad, 20, &d));
+        uint16_t sq;
+        ok("1분 보고로 보지 않음 (순번 엿보기 · 다시 보냄 비트 안 됨)", !report_peek_seq(want, 20, &sq) &&
+                                                                      !report_set_resent(bad, 20));
+    }
+
     /* 파이썬 대조용 벡터 */
     if (argc > 1) {
         FILE *vf = fopen(argv[1], "w");
         if (vf != NULL) {
-            report_t a = {1, 1794816000u, 0.0, 0.0, 0.0, 0.0, 0.0, 101325.0, 4200, 0, NAN, NAN};
+            report_t a = {1, 1794816000u, 0.0, 0.0, 0.0, 0.0, 0.0, 101325.0, 4200, 0, NAN, NAN, NAN, 0.0, 0};
             write_vector(vf, &a);
             report_t b2 = {258, 1794816060u, 123.4567, 0.372, 300.0, 32.4, 22.0, 82501.3, 3912,
-                           REPORT_F_FLOWING | REPORT_F_LEAK_B, 31.87, 21.4375};
+                           REPORT_F_FLOWING | REPORT_F_LEAK_B, 31.87, 21.4375, 27.125, 140.98765, 0};
             write_vector(vf, &b2);
             report_t c = {65535, 4102444800u, 429496.0, 2.5, -120.0, -0.35, -12.4, 50000.0, 3350,
-                          REPORT_F_VENTING | REPORT_F_BATT_WARN | REPORT_F_BATT_QUALITY | REPORT_F_RESENT, -0.42, -12.5};
+                          REPORT_F_VENTING | REPORT_F_BATT_WARN | REPORT_F_BATT_QUALITY | REPORT_F_RESENT, -0.42, -12.5,
+                          -15.0, 429496.0, 0};
             write_vector(vf, &c);
             report_t e = {7, 1794816120u, 0.5100, 0.0544, 1960.0, 999.95, 35.5, 115535.0, 5050,
                           REPORT_F_DEPLETED | REPORT_F_OUT_OF_RANGE | REPORT_F_ZERO_UNSET |
-                          REPORT_F_TIME_UNSYNCED | REPORT_F_INCOMPLETE, 499.98, 85.5};
+                          REPORT_F_TIME_UNSYNCED | REPORT_F_INCOMPLETE, 499.98, 85.5, 60.01, 0.6123, 0};
             write_vector(vf, &e);
             const report_counts_t cv[2] = {{0, 0, 0, 0, 0}, {65535, 4000000000u, 70000u, 123456u, 3u}};
             for (int k = 0; k < 2; k++) {

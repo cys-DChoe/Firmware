@@ -6,7 +6,7 @@
  *   1) 센서 읽기 → 계산(meter_step)
  *   2) LoRa 모듈 소식 처리 (가입됨 · 송신 끝 → 링에 "보냄" 표시)
  *   3) 1분이 넘었으면: 1분 요약 → 24 B 보고 → 링에 저장 → 누적량 저장 → 바로 보냄
- *   4) 보낼 게 없으면 최근 60분 안의 못 보낸 기록을 하나 다시 보냄 (20 s 에 한 번)
+ *   4) 보낼 게 없으면 7일 안의 안 받은(받음 알림 기준) · 못 보낸 기록을 하나 다시 보냄 (20 s 에 한 번, 아래 APP_CFG_ACK)
  *   5) 가입 안 돼 있으면 10분마다 다시 가입
  *      모듈 소식(송신 끝 60 s · 가입 결과 300 s)이 안 오면 놓친 것으로 보고 풂. 무응답 · 놓침이 3번 이어지면
  *      모듈 리셋 → 속도 · 설정 · 가입을 처음부터. 켤 때 모듈이 답 없었어도 10분마다 다시 해 봄
@@ -25,6 +25,7 @@
 #include "report.h"
 #include "ring.h"
 #include "lte.h"
+#include "ota.h"
 
 #define APP_LORA_PORT        1u      /* 1분 보고 형식 v1 */
 /* 설정 바꾸기 (서버 → 계량기, 내려받기 포트 10) — 형식은 서버 담당과 맞출 때 같이 확정
@@ -53,6 +54,7 @@
 /* 교정값 보고 (포트 4, 34 B): 형식 1 · 넣은 칸 표시(비트 k = 칸 k+1) · 지금 쓰는 값 8개 float32 큰 쪽 먼저(칸 01–08 순서) */
 #define APP_CAL_PORT         4u
 #define APP_CAL_LEN          34u
+#define APP_CAL_DAY_S        86400u  /* 교정값 보고: 가입 뒤 한 번 + 이 간격마다 (12/1) */
 /* LTE 1차 (설계서 5번): 켜고 · 망 등록 확인 · 끄기만. 셀이 EG915U 최저 전압(3.3 V) 아래면 안 함.
  * (11/30 까지 3.65 V — 12/1 유섭님: 오래 켜 두고 칩이 언제 꺼지는지 보려고 3.30 V 로 내림. 쉬기 3.25 V 는 그대로)
  * 결과는 LoRa 포트 2 로 7 바이트 (lte_result_encode) — 1분 보고 링에는 안 넣음 */
@@ -72,7 +74,7 @@
 #define APP_LIVE_MIN_S       5u      /* 이보다 짧게는 안 보냄 — 한 번 보내면 수신 창 2개(1 s · 2 s) 동안 모듈이 묶임 */
 #define APP_LIVE_MAX_S       3600u
 /* 빠른 보고 · 1분 보고를 LTE 로도 (11/30, 벤치 빌드 옵션 LTE_POST_HOST · LTE_POST_PATH — app_set_lte_link):
- * 1분 보고는 본문 한 줄 "<DevEUI>,1,<보고 16진>" — LoRa 첫 송신과 같은 바이트. 링 · 다시 보내기는 LoRa 기준 그대로.
+ * 1분 보고는 본문 한 줄 "<DevEUI>,1,<보고 16진>" — LoRa 첫 송신과 같은 바이트. 링 · 다시 보내기는 받음 알림(APP_CFG_ACK) 기준.
  * LoRa 와 LTE 두 길을 맞대 보려고 같은 보고(같은 바이트)를 두 길로 보냄. LTE 쪽은 모듈을 켜 둔 채 TLS 소켓으로
  * HTTP POST, 본문 한 줄 "<DevEUI 16진>,5,<보고 16진>" (lte.h 보고 보내기). 서버가 같은 바이트를 한 줄로 합쳐 도착 시각을 견줌.
  * 연결을 못 열면 APP_LTE_LINK_RETRY_S 뒤에 다시 켬. 셀이 낮으면(APP_LTE_MIN_MV 아래) 안 켬. 켜 두는 동안 LTE 시험(명령 02)은 안 받음.
@@ -83,15 +85,72 @@
 #define APP_PATH_LORA        0x01u
 #define APP_PATH_LTE         0x02u
 #define APP_LTE_LINK_RETRY_S 300u
+/* 원격 갱신 (12/1, 빌드 옵션 OTA_ENABLE 일 때만 켜짐 — 한 번 받는 데 LTE 데이터 약 0.4 MB)
+ *   설정 명령 07 판4 길이3 보드1 (큰 쪽 먼저): 이 판을 LTE 로 받아라. LoRa 내려받기(포트 10) 또는 LTE 대답 본문의 "C,<hex>,<CRC-16 4 hex>" 줄로 옴
+ *   (LTE 명령 줄은 07 만 받음). 판 번호 = 빌드 시각, 지금 판보다 새 판만 받음.
+ *   포트 7 올림: 01 판4 줄번호2 줄수1 = 줄 달라 (LTE 만) / 02 판4 상태1 오류1 진행%1 지금판4 = 상태 (LTE · LoRa)
+ *   상태: 0–5 = ota_state_t · 6 새 판으로 켜져 지켜보는 중 · 7 새 판 확정 · 8 옛 판으로 되돌림 (6–8 은 보드 쪽이 app_ota_note 로 알림)
+ *   오류: ota_err_t · 10 셀이 낮음 · 11 LTE 주소 없음 */
+#define APP_CFG_OTA          0x07u
+#define APP_OTA_PORT         7u
+#define APP_OTA_STATUS_LEN   12u
+#define APP_OTA_MIN_MV       3500u   /* 이보다 낮으면 안 받음 · 받는 중 쉬러 가면 그만둠 */
+#define APP_OTA_STATUS_HOLD_S 120u   /* 상태(실패 · 확정 등)를 LTE 로 올리려고 연결을 열어 두는 최대 시간 */
+#define APP_OTA_GO_S         15u     /* 다 받은 뒤 상태를 올리고 누적값을 저장할 틈 → 그 뒤 은행 바꾸고 다시 켬 */
+#define APP_OTA_ST_TRIAL     6u
+#define APP_OTA_ST_CONFIRMED 7u
+#define APP_OTA_ST_ROLLED    8u
+#define APP_OTA_E_BATT       10u
+#define APP_OTA_E_NO_LTE     11u
 #define APP_LIVE_LORA_WAIT_S 3u      /* 둘 다 보낼 때: LoRa 가 바쁘면 이만큼 기다렸다가 LTE 로만 먼저 보냄 */
 #define APP_CNT_GAP_S        600u
 #define APP_CNT_DAY_S        86400u
 #define APP_LTE_GUARD_S       600u    /* 시키지 않았는데 LTE 가 켜져 있는지 보는 간격 (켤 때 한 번 + 10분마다) */
+/* 이벤트 기록 (포트 9, 20 B — report.h 표 · 시작 · 끝 정의는 meter.h meter_ev_t, 12/1 유섭님):
+ * 이벤트가 끝나면 링에 넣고(1분 기록과 같은 링, 포트 9 칸) 1분 보고 바로 뒤 · 교정값 · 횟수 보고 앞 차례로 LoRa 로 보냄.
+ * LTE 보고 연결이 열려 있으면 "<DevEUI>,9,<40 hex>" 한 줄로도 (만들 때 한 번만). 송신 끝(TX_DONE)이면 링에 '보냄'.
+ * 못 보낸 것은 최근 7일(링 칸 APP_EVT_BACK) 안에서 오래된 것부터 60 s 에 하나씩 다시 보냄 — 같은 기록이면 서버가 순번으로 합침.
+ * 링을 훑는 자리(evt_scan)를 기억해 두어 한 번에 APP_EVT_SCAN 칸까지만 읽음 (켠 뒤 처음 7일 치를 다 훑는 데 1–2분) */
+#define APP_EVT_PORT         REPORT_EVENT_PORT
+#define APP_EVT_BACK         (7u * 1440u + 64u)   /* 7일 치 1분 기록 + 그 사이 이벤트 기록 여유 */
+#define APP_EVT_AGE_S        (7u * 86400u)        /* 시계가 맞으면 끝난 지 7일 넘은 것은 안 보냄 */
+#define APP_EVT_GAP_S        60u
+#define APP_EVT_SCAN         1024u                /* 한 걸음에 읽는 링 칸 최대 (64 KB) */
+#define APP_EVT_FRESH        4u                   /* 방금 만든 것 줄 — 넘치면 다시 보내기로 감 */
 #define APP_PG_FS_DEFAULT_PA 6000u   /* ABP2DRNT006KG2A3XX (보드 U-S2) */
 #define APP_PG_FS_MIN_PA     1000u
 #define APP_PG_FS_MAX_PA     40000u
-#define APP_RESEND_WINDOW    60u     /* 최근 60분 기록까지 다시 보냄 */
+/* 받은 순번 알림(ack) · 밀린 기록 다시 보내기 (12/1 유섭님)
+ *   08 SS SS : 서버가 빠짐없이 받은 가장 큰 1분 보고 순번 S (큰 쪽 먼저). LTE 로는 대답 본문 줄 "A,<SSSS 4 hex>,<CRC-16 4 hex>"
+ *     (CRC = ota_crc16(S 큰 쪽 먼저 2 B), 맞을 때만 받음). '받음' = 순번이 S 이하 — 가장 새로 만든 순번에서 거슬러 재서 16비트 한 바퀴도 맞음.
+ *     아직 안 만든 순번 · 뒤로 간 S 는 무시(늦게 온 LoRa 알림). S 는 RAM 에만: 켤 때는 '받음 없음'으로 시작해 첫 알림부터 다시 앎.
+ *   받음 있음(마지막 알림이 24시간 안): 안 받은 1분 보고를 7일 안에서 오래된 것부터 다시 보냄 — 송신 끝 표시가 없는 것은 바로,
+ *     송신은 끝났는데 안 받은 것은 90칸(≈ 90분) 지난 것만(그 사이 LTE 묶음 · 서버 알림을 기다림). 한 바퀴 돌면 1시간 쉬고 다음 바퀴.
+ *   받음 없음(켠 뒤 알림이 없음 · 24시간 넘게 없음): 전처럼 송신 끝 = 보냄 — 송신 끝 표시가 없는 것만 7일 안에서 (서버가 알림을 안 줘도 한 주를 계속 보내지 않게).
+ *   1분 보고가 아닌 기록(이벤트 포트 9 등)은 늘 송신 끝 · LTE 200 = 보냄.
+ *   받은 기록엔 링 '보냄' 표시도 붙임 → 다시 켠 뒤('받음 없음')에도 또 안 보냄. 받음 표시는 따로 없음(S 하나로 앎).
+ *   LoRa 다시 보내기: 20 s 에 하나 · 시간당 120개까지 · 다른 보낼 것이 없을 때만 · LTE 한 시간 묶음 중엔 안 함 */
+#define APP_CFG_ACK          0x08u
+#define APP_RESEND_AGE_S     (7u * 86400u)        /* 이보다 오래된 기록은 안 보냄 (기록 시각 · 지금 시각을 다 믿을 때) */
+#define APP_RESEND_SLOTS     (7u * 1440u + 512u)  /* 링에서 거슬러 보는 한도 — 7일 치 1분 칸 + 이벤트 기록 여유 (시계를 못 믿을 때도) */
 #define APP_RESEND_GAP_S     20u
+#define APP_RESEND_HOUR_MAX  120u    /* LoRa 다시 보내기 시간당 한도 — 7일 밀림(10080개)은 LoRa 만으로 약 3.5일 */
+#define APP_RESEND_SCAN      1024u   /* 한 걸음에 읽어 보는 링 칸 수 (64 B 읽기, 보드에서 약 0.1 s) */
+#define APP_ACK_WAIT_N       90u
+#define APP_ACK_PASS_S       3600u
+#define APP_ACK_STALE_S      86400u
+/* LTE 한 시간 묶음 (12/1 유섭님, app_set_lte_hourly — LTE 주소가 있고 LTE_MINUTE · 빠른 보고 빌드가 아닐 때 main 이 켬):
+ *   켠 뒤 5분, 그 뒤 60분마다 LTE 를 켜 보고 연결을 열고 안 받은 기록을 오래된 것부터 "<DevEUI>,<포트>,<16진>" 줄로 보냄
+ *   (1분 보고는 포트 1, 링에 든 바이트 그대로 — 1분 줄과 같음). 첫 묶음은 한 줄만: 그 대답의 A 줄로 서버가 어디까지 받았는지 보고 건너뜀.
+ *   그 뒤 칸(LTE_LINK_BUF)이 비면 APP_LTE_HOUR_ROOM 만 남기고 채워 다음 묶음 — 칸이 넘쳐 버리는 줄 없음. 묶음 대답이 다 200 이면 그 기록에 '보냄' 표시.
+ *   다 보내고 대답까지 받으면 닫고 끔(LoRa 로 결과 안 올림 — 실패 · 시간 넘김만). 8분 넘으면 그만두고 다음 시간에.
+ *   셀이 APP_LTE_MIN_MV 아래 · 쉬는 중(batt_off)이면 그 시간은 건너뜀. 받음 있음인데 안 받은 기록이 없으면 안 켬.
+ *   받음 없음이면 '보냄' 표시가 없는 기록만, 없으면 가장 새 1분 보고 하나(서버가 S 를 알려 주게). 빠른 보고 · LTE_MINUTE 동안은 쉼 */
+#define APP_LTE_HOUR_S       3600u
+#define APP_LTE_HOUR_FIRST_S 300u
+#define APP_LTE_HOUR_MAX_S   480u
+#define APP_LTE_HOUR_ROOM    96u     /* 칸에 남겨 두는 자리 — 갱신 상태 · 이벤트 줄이 밀어내지 않게 */
+#define APP_LTE_HOUR_LINGER_S 2u     /* 마지막 대답 뒤 A 줄을 기다리는 틈 */
 #define APP_JOIN_RETRY_S     600u
 #define APP_JOIN_BUSY_RETRY_S 60u     /* AT+JOIN 이 AT_BUSY_ERROR(모듈이 앞 가입 · 송신 중) 이면 10분 말고 1분 뒤 다시 */
 #define APP_ZERO_SAMPLES     16u     /* 영점 = 최근 16번 읽은 차압 평균 */
@@ -107,15 +166,14 @@
 #define APP_JOIN_TIMEOUT_S   300u    /* AT+JOIN=1:0:10:8 = 8번 × 10 s 간격 + 수신 창, 넉넉히 */
 #define APP_LORA_MISS_MAX    3u      /* 무응답 · 소식 놓침이 이만큼 이어지면 모듈 리셋 후 처음부터 */
 /* 셀 3.3 V 종료 (설계서 7번 · 펌웨어 주의 "3.3 셧다운"): MCU 가 끊을 전원 스위치는 없으므로 펌웨어가 쉼.
- *   1분 보고 때 잰 셀이 OFF 아래로 2번 이어지면 그 기록에 BATT_OFF 비트를 붙이고(마지막 보고) →
- *   센서 끄고 측정 · 보고 · 가입을 멈춤. 20 s 마다 깨어 워치독만 밀고, 10분마다 셀을 재서 ON 이상이면 다시 시작.
+ *   1분 보고 때 잰 셀이 OFF 아래로 2번 이어지면 그 기록에 BATT_OFF 비트를 붙이고(마지막 보고) → 보내기만 멈춤.
+ *   12/1 유섭님: 재기 · 적산 · 1분 기록(셀 전압 포함)은 평소 간격 그대로 계속 — 가입 · LoRa 송신 · LTE 만 안 함
+ *   (LTE 는 열려 있으면 닫고 끔). 매분 잰 셀이 ON 이상이면 다시 보내고, 쉬는 동안 쌓인 기록은 다시 보내기로 나감.
  *   문턱은 펌웨어 주의의 0.1 V 여유 규칙(3.3 → 3.25 판정)과, 짐을 내린 뒤 셀이 되튀는 폭을 생각한 다시 켬 값.
  *   [가정 — 보드 · 셀에서 다시 정함] */
 #define APP_BATT_OFF_MV      3250u
 #define APP_BATT_ON_MV       3450u
 #define APP_BATT_OFF_COUNT   2u
-#define APP_OFF_TICK_MS      20000u  /* 쉬는 동안 깨는 간격 — 워치독(최소 28.6 s)보다 짧게 */
-#define APP_OFF_CHECK_S      600u
 #define APP_OFF_TX_GRACE_S   120u    /* 쉬기 직전 마지막 보고를 보낼 시간 */
 /* LED 상태 표시 (설계서 8번, 11/17): 10 s 마다 짧게 한 번 깜빡 — 늘 켜 두지 않음
  *   평균: LED 2.8 mA × 30 ms / 10 s ≈ 8 µA + 그동안 MCU 가 깨어 있는 몫 → 십수 µA [계산, 보드에서 잼]
@@ -124,7 +182,7 @@
  *   빨강 2번 = 센서 문제 (차압 · 정압을 못 읽음 · 기압을 못 재 마지막 값으로 계산 중) — 통신 문제보다 먼저 보임
  *   빨강 3번 = 저장 문제 (1분 기록 · 누적을 저장 못 함 — 그 기록은 못 보냄) — 위 둘보다 먼저 보임 (11/18)
  *   빨강 4번 = 판과 펌웨어가 안 맞음 (켤 때 PA9 로 본 판 ≠ 빌드한 판, 11/25) — 가장 먼저 보임 · 다시 구울 때까지 계속
- *   셀이 낮아 쉴 때는 안 깜빡임 */
+ *   셀이 낮아 쉴 때는 안 깜빡임 (재기는 계속해도 셀을 아낌) */
 /* 셀 전압 1점 보정 (보드 오면 4단계): 멀티미터로 잰 실제 전압을 주면 지금 잰 값과의 차이를 보정값으로 저장.
  * 나눔 저항 · VREFINT 오차라 크지 않음 → 이보다 크면 잘못 넣은 것으로 보고 안 받음 */
 #define APP_BATT_CAL_MAX_MV  300
@@ -145,7 +203,7 @@ typedef struct {
     void *ctx;
     bool (*set_time)(void *ctx, uint32_t unix_s);  /* RTC 맞추기 (없으면 NULL — 시계 맞추기 안 함) */
     void (*set_pg_fs)(void *ctx, double pa);        /* 정압 센서 만점 바꾸기 (없으면 NULL) */
-    void (*power_save)(void *ctx, bool off);        /* 셀 낮아 쉼: 센서 · LED 끄기 / 켜기 (없으면 NULL) */
+    void (*power_save)(void *ctx, bool off);        /* 안 씀 (12/1 부터 셀이 낮아 쉬어도 센서는 켜 둠 — 자리만 남김) */
     void (*led)(void *ctx, bool red, uint8_t blinks); /* 짧게 깜빡 (없으면 NULL) */
     void (*set_sdp)(void *ctx, bool on);            /* SDP810 켜기 · 끄기 (없으면 NULL) */
 } app_hw_t;
@@ -164,20 +222,22 @@ typedef struct {
     bool started;
     uint32_t last_s;            /* 지난 app_step 시각 */
     uint32_t up_s;              /* 켜진 뒤 흐른 초 — RTC 를 맞춰도 안 뜀 (LTE 단계가 이걸로 잼) */
-    meter_sample_t prev;        /* 지난 측정값 — 간격이 길 때 반씩 나눠 적산 */
+    meter_sample_t prev;        /* 지난 측정값 — 간격이 길 때 나눠 적산 (흐름 없던 뒤엔 마지막 1 s 만 이번 값, 12/1) */
     bool prev_ok;
     uint32_t last_minute;       /* 마지막으로 보고 만든 분 번호 (Unix 초 / 60) */
     uint16_t boot_flags;        /* 켠 뒤 첫 기록에 붙일 비트 (REPORT_F_BOOT · FAULT_RESET) */
     uint16_t batt_flags;        /* 배터리 비트 오르내림 폭용 */
     uint8_t batt_low_n;         /* 셀 OFF 문턱 아래 연속 횟수 */
     bool batt_off_pending;      /* 이번 1분 기록이 마지막 — 저장 뒤 쉼 */
-    bool batt_off;              /* 셀이 낮아 쉬는 중 */
-    uint32_t off_since, next_batt_check_s;
+    bool batt_off;              /* 셀이 낮아 쉬는 중 — 재기 · 기록은 하고 보내기만 안 함 (12/1) */
+    uint32_t off_since;
     bool read_ok;               /* 마지막 센서 읽기가 쓸 만했나 */
     bool baro_held;             /* 마지막 읽기에서 기압을 못 재 마지막 값으로 씀 */
     bool no_baro;               /* 판에 기압계 자리가 없음(PCB3_2) → 기압 못 잼을 LED 센서 문제로 안 침. 보고 비트는 그대로 */
     bool baro_held_min;         /* 이번 분에 그런 때가 있었음 → 보고 비트 BARO_HELD */
     double sdp_sum, probe_sum;  /* 이번 분 SDP810 차압 · DS18B20 온도 합 (보고 v2 24 · 26 번 = 평균) */
+    double box_sum;             /* 이번 분 함체 안 온도 합 (보고 v3 28 번 = 평균, 12/1) */
+    uint16_t box_n;
     uint32_t zero_hits_said;    /* 영점 따라가기 한도 닿음을 로그로 알린 횟수 (meter.zero_limit_hits 와 비교) */
     bool boot_zero_done;        /* 켤 때 영점을 이번 켜짐에서 이미 해 봄 (잡았든 거절했든 한 번만) */
     uint8_t probe_state;        /* DS18B20: 0 아직 모름 · 1 있음 · 2 없음 — 바뀐 순간에 로그 한 줄 (설계서 PCB3_3 5번) */
@@ -191,10 +251,27 @@ typedef struct {
     bool lte_want;              /* LTE 시험을 받아 둠 — 다음 app_step 에서 시작 (그때의 up_s 로 재려고) */
     bool lte_report_pending;    /* LTE 시험 결과를 LoRa 로 올릴 차례 */
     bool cal_report_pending;    /* 교정값 보고(포트 4)를 올릴 차례 */
+    uint32_t cal_due_s;         /* 다음 하루 한 번 교정값 보고 (up_s, 0 = 가입 뒤 바로) */
     bool tx_is_cal;             /* 지금 보내는 것이 교정값 보고 (링 기록 아님) */
+    bool tx_is_ota;             /* 지금 보내는 것이 원격 갱신 상태 (링 기록 아님) */
+    ota_t *ota;                 /* 원격 갱신 (app_set_ota, 없으면 명령 07 을 거절) */
+    uint8_t ota_st[APP_OTA_STATUS_LEN];     /* 올릴 상태 */
+    bool ota_lora_pending, ota_lte_pending;
+    uint8_t ota_prev;           /* 지난 걸음의 ota 상태 (바뀌면 상태를 올림) */
+    uint32_t ota_ready_s;
+    uint32_t ota_st_s;          /* 받기를 마친 상태를 적은 때 (up_s) — 이때부터 APP_OTA_STATUS_HOLD_S 동안 LTE 로 올리려고 연결을 열어 둠 */
+    bool ota_hold;
+    uint8_t lte_cmd[16];        /* LTE 대답 본문으로 온 명령 ("C,<hex>") — lte_step 밖에서 처리 */
+    uint8_t lte_cmd_len;
     bool tx_is_lte;             /* 지금 보내는 것이 LTE 결과 (링 기록 아님) */
     bool tx_is_cnt;             /* 지금 보내는 것이 횟수 보고 (링 기록 아님) */
     bool tx_is_live;            /* 지금 보내는 것이 빠른 보고 (링 기록 아님, 실패해도 다시 안 보냄) */
+    bool tx_is_evt;             /* 지금 보내는 것이 이벤트 기록 (링 기록, 송신 끝이면 '보냄') */
+    uint32_t evt_fresh[APP_EVT_FRESH];      /* 방금 링에 넣은 이벤트 기록 순번 (오래된 것부터) */
+    uint8_t evt_fresh_n;
+    uint32_t evt_scan;          /* 못 보낸 이벤트 기록은 모두 이 링 순번부터 뒤에 있음 */
+    uint32_t next_evt_s;        /* 다음 다시 보내기 */
+    uint32_t evt_made, evt_sent, evt_resends, evt_lte_sent;   /* 셈 (로그 · 시험용) */
     uint32_t live_s;            /* 빠른 보고 간격 (0 = 끔) — app_set_live */
     uint32_t live_next_s;
     uint16_t live_seq;
@@ -223,6 +300,30 @@ typedef struct {
     bool tx_live;               /* 모듈이 보내는 중인 기록 */
     uint32_t tx_seq;
     uint32_t next_join_s, next_resend_s;
+    /* 받은 순번 알림 · 다시 보내기 (12/1, APP_CFG_ACK) */
+    bool ack_ok;                /* 켠 뒤 알림을 받음 */
+    uint16_t ack_seq;           /* 서버가 빠짐없이 받은 가장 큰 1분 보고 순번 */
+    uint32_t ack_up_s;          /* 마지막 알림 (up_s) */
+    uint32_t acks;              /* 받은 알림 수 */
+    bool rs_ackmode;            /* rs_floor 를 '받음 있음' 기준으로 셈 */
+    uint32_t rs_floor;          /* 이 링 칸 앞은 다 끝남 (받음 · 보냄 · 없음 · 7일 넘음) */
+    uint32_t rs_next;           /* 이번 바퀴에서 다음에 볼 칸 */
+    uint32_t rs_pass_s;         /* 이번 바퀴 시작 (up_s) */
+    uint32_t rs_hour_s;         /* 시간당 한도를 세기 시작한 때 (up_s) */
+    uint16_t rs_hour_n;
+    /* LTE 한 시간 묶음 (12/1) */
+    bool lte_hourly;            /* app_set_lte_hourly */
+    bool hb_on;                 /* 묶음 중 */
+    bool hb_started;            /* 이번 묶음에서 LTE 가 켜진 것을 봄 */
+    bool hb_quiet;              /* 정상으로 닫음 — 닫힘 결과를 LoRa 로 안 올림 */
+    bool hb_mode;               /* 묶음 커서를 잡을 때의 rs_ackmode */
+    uint32_t hb_next_s, hb_start_s, hb_end_s;   /* up_s */
+    uint32_t hb_cur;            /* 다음에 볼 링 칸 */
+    uint32_t hb_lines;          /* 이번 묶음에 실은 줄 */
+    uint32_t hb_rf, hb_rl;      /* 대답을 기다리는 묶음의 링 칸 범위 */
+    uint16_t hb_rn;             /* 그 묶음 줄 수 (0 = 없음) */
+    uint32_t hb_err0, hb_drop0; /* 그 묶음을 실을 때의 LTE 200 아닌 대답 · 버린 줄 수 */
+    uint32_t hb_sessions, hb_skips, hb_sent, hb_ok;   /* 켠 묶음 · 건너뜀 · 실은 줄 · 다 보내고 닫음 (로그 · 시험용) */
     bool lora_started;          /* app_lora_start 를 한 번이라도 부름 (그 뒤로 실패하면 다시 해 봄) */
     bool lora_need_reset;       /* 다음에 다시 해 볼 때 모듈 리셋부터 */
     uint32_t next_lora_try_s;
@@ -254,6 +355,8 @@ void app_set_live_paths(app_t *a, uint8_t paths);
 /* 1분 보고를 LTE 로도 (12/1, 빌드 옵션 LTE_MINUTE): 빠른 보고 없이도 보고 연결을 늘 열어 둠. app_set_lte_link 가 먼저 있어야 뜻이 있음.
  * 셀이 낮아 쉬러 가면 닫고, 쉬기에서 나오면 다시 엶 */
 void app_set_lte_keep(app_t *a, bool on);
+/* LTE 한 시간 묶음 켜기 (12/1, 위 APP_LTE_HOUR_S). app_set_lte_link 뒤에 부름 — 첫 묶음은 APP_LTE_HOUR_FIRST_S 뒤 */
+void app_set_lte_hourly(app_t *a, bool on);
 /* 빠른 보고 묶기 (시험 · 서버 풀기 대조용) — 돌려준 길이 = APP_LIVE_LEN */
 size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, double pg_pa, double flow_nm3h, double total_nm3,
                        double t_c, uint8_t state, uint8_t n, double total_m3);
@@ -275,6 +378,10 @@ double app_vent_p_pa(const app_t *a);
 uint16_t app_pg_fs_pa(const app_t *a);
 /* LTE 모듈 연결 · 시험 받기 (셀 APP_LTE_MIN_MV 이상일 때만, 하는 중이면 false). 실제 시작은 다음 app_step 에서 */
 void app_set_lte(app_t *a, lte_t *lte);
+/* 원격 갱신 켜기 (빌드 옵션 OTA_ENABLE). app_set_lte 뒤에 부를 것 */
+void app_set_ota(app_t *a, ota_t *o);
+/* 보드 쪽이 켤 때 알림: 새 판으로 켜짐(6) · 확정(7) · 되돌림(8) — 상태를 LoRa · LTE 로 한 번 올림. ver = 그 판 */
+void app_ota_note(app_t *a, uint8_t state, uint32_t ver);
 /* 교정값 자리 연결 · 읽어서 계산에 적용 (app_init 뒤에) */
 void app_set_cal(app_t *a, nvlog_t *nv_cal);
 double app_cal_value(const app_t *a, unsigned k);          /* 지금 쓰는 값 (넣은 값 또는 기본값, cal_t 단위) */

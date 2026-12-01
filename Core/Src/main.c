@@ -2,6 +2,7 @@
  *   켜기: 시계(LSE · RTC) → 센서(I2C2 · I2C3) → 외부 플래시(링) · 내장 EDATA(누적 · 설정 · 키) → 저장값 되살리기 → LoRa(9600 · 설정 · 가입)
  *   반복: app_step(재기 → 계산 → 1분마다 저장 · 보고) → 버튼 3초면 영점 → Stop 잠(1 s 또는 10 s)
  * 실제 흐름은 app.c 에 있고 맥에서 가짜 부품으로 통째로 시험함(tests/host/test_app.c). 여기는 부품 연결만.
+ * 원격 갱신(12/1): 켤 때 맨 앞에서 시험 중 표식 확인 · 되돌리기(ota_stm32_boot), 주 루프에서 확정. 받기는 -DOTA_ENABLE=ON 빌드만.
  */
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 #include "lowpower_stm32.h"
 #include "nv_edata.h"
 #include "nv_w25q.h"
+#include "ota_stm32.h"
 #include "ds18b20.h"
 #include "onewire_stm32.h"
 #include "sensors.h"
@@ -26,7 +28,19 @@
 #include "secrets.h"
 #endif
 
-#define FW_VERSION "0.4.0"           /* 11/24: 보고 v2(28 B) · 링 칸 64 B · SDP810 · DS18B20 */
+#define FW_NAME "0.4.0"              /* 11/24: 보고 v2(28 B) · 링 칸 64 B · SDP810 · DS18B20 */
+/* 판 번호 FW_VERSION (32비트) — CMakeLists.txt 가 넘김: 기본은 cmake 를 돌린 때의 UTC Unix 초, -DFW_VERSION=0x… 로 정할 수 있음.
+ * 원격 갱신이 "지금 판과 같은가" 를 이 번호로 봄. 같은 번호가 글자 "GMFWVER:XXXXXXXX" 로도 판 안에 들어감 (묶는 도구가 .bin 에서 찾음) —
+ * 링커가 빼지 못하게 따로 구역(.fwver, 링커 스크립트 KEEP)에 두고, 켤 때 로그도 이 글자에서 찍음 */
+#ifndef FW_VERSION
+#define FW_VERSION      0u
+#define FW_VERSION_TAG  "GMFWVER:00000000"
+#endif
+_Static_assert(sizeof(FW_VERSION_TAG) == 17u, "GMFWVER: + 16진 8자");
+static const char s_fw_tag[] __attribute__((used, section(".fwver"))) = FW_VERSION_TAG;
+#ifndef OTA_BOARD_ID
+#define OTA_BOARD_ID    0u           /* CMakeLists.txt add_gasmeter 가 넘김: 2 = PCB3_2 · 3 = PCB3_3 */
+#endif
 #define BTN_HOLD_ZERO_MS  3000u      /* 버튼 3초 이상 → 영점 */
 #define BTN_STUCK_MS      10000u     /* 이보다 오래 눌려 있으면 고장으로 보고 그만 봄 (떨어지는 순간에만 깨우므로 다시 안 걸림) */
 
@@ -49,6 +63,10 @@ static rak_t s_rak;
 static void lora_diag(void);
 #endif
 static lte_t s_lte;
+#ifdef OTA_ENABLE
+static ota_ops_t s_ota_ops;            /* 원격 갱신 (빌드 옵션 OTA_ENABLE) — 플래시 · 서명 · 은행 바꾸기는 ota_stm32.c */
+static ota_t s_ota;
+#endif
 static app_t s_app;
 static volatile bool s_btn_irq;
 
@@ -220,6 +238,8 @@ static bool board_pa9_low(void)
 
 int main(void)
 {
+    /* 워치독 30 s 를 맨 먼저 — 원격 갱신으로 받은 새 판이 켜는 도중 어디서 멈추든 재시작되어, 아래 '켠 횟수' 에 잡히게 */
+    wdg_start();
     SystemCoreClockUpdate();
     HAL_Init();
     /* USB-C '죽은 배터리' 풀다운 끄기 — PB13(TEMP_DQ) · PB14(ABP2_EOC)는 UCPD1_CC1 · CC2 겸용(FT_c)이라
@@ -229,20 +249,37 @@ int main(void)
     HAL_PWREx_DisableUCPDDeadBattery();
     mpu_init();                /* 캐시를 켜기 전에: 공장 보정값 · EDATA 는 캐시 안 함 */
     HAL_ICACHE_Enable();
+    /* 원격 갱신 뒤 시험 중이면 켠 횟수를 세고, 확정 없이 OTA_TRIAL_BOOTS 번을 넘겼으면 여기서 옛 판으로 되돌림(리셋, 안 돌아옴).
+     * 표식이 없으면(평소) 백업 칸 하나를 읽고 끝 */
+    const ota_boot_t ota_boot = ota_stm32_boot();
     const wdg_boot_t boot = wdg_boot_cause();   /* 왜 켜졌나 (워치독 · 오류면 다음 보고에 표시) */
-    wdg_start();                                /* 30 s — 켜는 동안도 멈추면 재시작 */
 
     gpio_init();
     if (log_init() != HAL_OK) {
         Error_Handler();
     }
-    printf("\n== gasmeter %s · %s ==\n", FW_VERSION, BOARD_NAME);
+    printf("\n== gasmeter %s · %s ==\n", FW_NAME, BOARD_NAME);
+#ifdef OTA_ENABLE
+    printf("판 번호 %s · 원격 갱신 켬 (보드 %u) · 은행 %s\n", s_fw_tag + 8, (unsigned)OTA_BOARD_ID, nv_edata_swapped() ? "바뀜" : "그대로");
+#else
+    printf("판 번호 %s%s\n", s_fw_tag + 8, nv_edata_swapped() ? " · 은행 바뀜" : "");
+#endif
+    if (ota_boot.kind == OTA_BOOT_TRIAL) {
+        printf("갱신: 새 판 %08lX 시험 중 — 켠 횟수 %u (%u 번까지)%s\n", (unsigned long)ota_boot.ver, (unsigned)ota_boot.boots,
+               (unsigned)OTA_TRIAL_BOOTS, ota_boot.stuck ? " · 되돌리려 했으나 못 함 — 이 판으로 계속" : "");
+    } else if (ota_boot.kind == OTA_BOOT_ROLLED) {
+        printf("갱신: 판 %08lX 을 되돌리고 옛 판으로 켜짐\n", (unsigned long)ota_boot.ver);
+    }
     printf("SYSCLK %lu Hz\n", (unsigned long)HAL_RCC_GetSysClockFreq());
     printf("켠 까닭: %s", wdg_cause_name(boot.cause));
     if (boot.cause == WDG_CAUSE_FAULT) {
         printf(" (코드 %u · 주소 0x%08lx · CFSR 0x%08lx)", boot.code, (unsigned long)boot.info, (unsigned long)boot.cfsr);
     }
     printf(wdg_abnormal(&boot) ? " · 이어서 %lu번째\n" : "\n", (unsigned long)boot.streak);
+#if defined(OTA_ENABLE) && defined(OTA_SELFTEST)
+    /* 벤치: -DOTA_SELFTEST=1 · 2 — 원격 갱신 보드 쪽 가정을 확인해 로그로 (ota_stm32.h). 센서 · 외부 플래시보다 먼저라 Nucleo 에서도 여기까진 옴 */
+    ota_stm32_selftest(&ota_boot, FW_VERSION);
+#endif
     /* 판 확인 (설계서 판 구분 4번): 잘못 구웠어도 하던 일은 계속 — 어느 쪽이든 없는 센서는 '응답 없음'으로 끝나 판은 안 상함.
      * 로그 먼저, 그다음 빨강 4번. 켠 뒤로도 app 이 10 s 마다 빨강 4번을 계속 보임(app_set_board_bad) */
     bool board_ok;
@@ -315,7 +352,8 @@ int main(void)
     /* 누적 · 설정 · 키: MCU 내장 고내구 데이터 플래시(EDATA, 은행 1 섹터 124–127). 처음 켤 땐 옵션 바이트로 EDATA 를 켬.
      * 안 되면 외부 플래시 위 4 MB 로 대신함 (로그로 알림) */
     uint32_t set_base = NV_EDATA_SETTINGS_BASE, ctr_base = NV_EDATA_COUNTER_BASE;
-    if (nv_edata_init() == NV_EDATA_READY) {
+    const bool edata = nv_edata_init() == NV_EDATA_READY;
+    if (edata) {
         nv_edata_ops(&s_nv_ops);
         printf("저장: 내장 EDATA\n");
     } else {
@@ -326,6 +364,21 @@ int main(void)
     }
     if (nvlog_mount(&s_nv_set, &s_nv_ops, set_base) != NVLOG_OK || nvlog_mount(&s_nv_ctr, &s_nv_ops, ctr_base) != NVLOG_OK) {
         Error_Handler();
+    }
+    if (edata) {
+        /* 원격 갱신으로 은행이 바뀌었으면 설정 · 누적은 저쪽 은행에 남아 있음 → 더 새것이면 우리 쪽으로 옮김 (되돌렸을 때도 같음).
+         * 저쪽 EDATA 가 꺼져 있으면(은행을 바꾼 적 없는 보드) 아무것도 안 함 */
+        const int is = nv_edata_import(&s_nv_set, set_base);
+        const int ic = nv_edata_import(&s_nv_ctr, ctr_base);
+        if (is != 0 || ic != 0) {
+            static const char *const R[3] = {"실패", "그대로", "가져옴"};
+            printf("저장: 다른 은행 기록 — 설정 %s · 누적 %s\n", R[is + 1], R[ic + 1]);
+        }
+        if ((is < 0 || ic < 0) && ota_boot.kind == OTA_BOOT_TRIAL) {
+            Error_Handler();        /* 시험 중인 새 판이 설정 · 누적을 못 이어받음 → 확정하지 않음 (재시작이 이어져 옛 판으로 되돌아감) */
+        }
+    } else if (ota_boot.kind == OTA_BOOT_TRIAL) {
+        Error_Handler();            /* 시험 중인 새 판이 내장 저장 자리를 못 엶 → 위와 같음 (외부 플래시엔 옛 설정뿐) */
     }
     printf("링: 다음 순번 %lu\n", (unsigned long)s_ring.next_seq);
     /* 교정값: 늘 외부 플래시 (persist.h PERSIST_CAL_BASE). 플래시가 깨어 있는 지금 엶 —
@@ -381,6 +434,18 @@ int main(void)
     lte_board_init(&g_lte_uart);
     lte_init(&s_lte, &g_lte_uart.io);
     app_set_lte(&s_app, &s_lte);
+#ifdef OTA_ENABLE
+    /* 원격 갱신 (-DOTA_ENABLE=ON 빌드만): 설정 명령 07 로 시작, LTE 보고 연결로 받음 */
+    ota_stm32_ops(&s_ota_ops, &s_ota);
+    ota_init(&s_ota, &s_ota_ops, (uint8_t)OTA_BOARD_ID, FW_VERSION);
+    app_set_ota(&s_app, &s_ota);
+#endif
+    /* 시험 중 · 되돌림을 서버에 한 번 알림 (LoRa · LTE). 확정은 아래 주 루프에서 */
+    if (ota_boot.kind == OTA_BOOT_TRIAL) {
+        app_ota_note(&s_app, APP_OTA_ST_TRIAL, FW_VERSION);
+    } else if (ota_boot.kind == OTA_BOOT_ROLLED) {
+        app_ota_note(&s_app, APP_OTA_ST_ROLLED, ota_boot.ver);
+    }
 #if defined(LTE_POST_HOST) && defined(LTE_POST_PATH)
     /* 벤치: -DLTE_POST_HOST=… -DLTE_POST_PATH=/lte/<토큰> 으로 빌드하면 빠른 보고를 LTE 로도 보냄 (LoRa 와 맞대 보기).
      * LTE 모듈을 켜 둔 채라 배터리를 많이 씀 — 끝나면 두 값을 비워 다시 빌드. 길은 -DLIVE_PATHS=1(LoRa) · 2(LTE) · 3(둘 다, 기본) */
@@ -388,6 +453,9 @@ int main(void)
 #if defined(LTE_MINUTE)
     /* -DLTE_MINUTE=ON: 빠른 보고 없이도 LTE 보고 연결을 열어 두고 1분 보고를 LoRa · LTE 두 길로 (12/1 장시간 시험) */
     app_set_lte_keep(&s_app, true);
+#elif !(defined(LIVE_REPORT_S) && (LIVE_REPORT_S > 0))
+    /* 평소 빌드 (12/1 유섭님): 한 시간마다 LTE 를 켜 안 받은 1분 보고를 묶어 보내고 끔 (app.h APP_LTE_HOUR_S) */
+    app_set_lte_hourly(&s_app, true);
 #endif
 #if defined(LIVE_PATHS)
     app_set_live_paths(&s_app, (uint8_t)(LIVE_PATHS));
@@ -402,11 +470,25 @@ int main(void)
     /* 6) 깨고 · 재고 · 저장하고 · 보내고 · 자기 — 깰 때마다(1 · 10 s) 워치독을 밀어 줌 */
     uint32_t slept_ms = 0;          /* 제때 깬 잠의 합 — 시계(RTC)는 망 시각으로 맞출 때 뛰므로 안 씀 */
     bool healthy = false;
+    bool trial = ota_boot.kind == OTA_BOOT_TRIAL;   /* 원격 갱신으로 받은 새 판을 지켜보는 중 */
+    bool trial_sent = false;
     while (1) {
         wdg_kick();
         if (!healthy && slept_ms >= 600000u) {
             wdg_healthy();          /* 10분 정상 → 이어진 이상 재시작 횟수 지움 */
             healthy = true;
+        }
+        if (trial) {
+            /* 새 판 확정: 켠 뒤 10분(OTA_CONFIRM_S) 돌았고 보고가 한 번이라도 나감 (LoRa 1분 보고 송신 끝 또는 LTE 서버의 200 대답).
+             * 그 전에 재시작이 이어지면 ota_stm32_boot 가 옛 판으로 되돌림 */
+            if (s_app.sent > 0u || s_lte.link_ok > 0u) {
+                trial_sent = true;
+            }
+            if (trial_sent && s_app.up_s >= OTA_CONFIRM_S) {
+                trial = false;
+                ota_stm32_confirm();
+                app_ota_note(&s_app, APP_OTA_ST_CONFIRMED, FW_VERSION);
+            }
         }
         const uint32_t ms = app_step(&s_app);
         if (s_btn_irq) {
@@ -456,6 +538,16 @@ static void mpu_init(void)
     rg.LimitAddress = 0x0901FFFFu;
     rg.AccessPermission = MPU_REGION_ALL_RW;
     HAL_MPU_ConfigRegion(&rg);
+
+#ifdef OTA_ENABLE
+    /* 2: 받을 은행 (0x0800_0000 + 은행 크기 ~ 끝) — 원격 갱신이 쓰고 바로 다시 읽으므로 캐시 안 함. 쓰기 = 그 주소에 적는 것이라 RW.
+     * 은행 크기는 위 0번 구역(플래시 크기 칸)을 읽어 구함 — 캐시(ICACHE)를 켜기 전이라 그냥 읽힘 */
+    rg.Number = MPU_REGION_NUMBER2;
+    rg.BaseAddress = FLASH_BASE + FLASH_BANK_SIZE;
+    rg.LimitAddress = FLASH_BASE + 2u * FLASH_BANK_SIZE - 1u;
+    rg.AccessPermission = MPU_REGION_ALL_RW;
+    HAL_MPU_ConfigRegion(&rg);
+#endif
 
     HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);       /* 나머지 주소는 기본 지도 그대로 */
 }

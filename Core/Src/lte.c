@@ -68,9 +68,22 @@ static void link_note(lte_t *l)
     } else if (strncmp(s, "+QIURC: \"pdpdeact\"", 18) == 0) {
         l->pdp_lost = true;
     } else {
+        char *h = strstr(l->line, "HTTP/1.");
+        if ((s[0] == 'F' || s[0] == 'C' || s[0] == 'A') && s[1] == ',' && l->on_line != NULL) {
+            /* 서버가 본문에 실어 준 줄 (원격 갱신 줄 · 명령 · 받은 순번 알림 12/1). 본문 끝 줄에 줄바꿈이 없으면 다음 대답의 상태 줄이 그 줄 끝에
+             * 붙어 옴 → 상태 줄은 떼고 넘김 (떼지 않으면 줄이 길이 틀림으로 버려지고, 아래에서 상태도 못 세어 30 s 뒤 다시 엶 — 12/1 검수) */
+            const char keep = h != NULL ? *h : '\0';
+            if (h != NULL) {
+                *h = '\0';
+            }
+            l->on_line(l->on_line_ctx, s);
+            if (h != NULL) {
+                *h = keep;
+            }
+        }
         /* 서버 대답 상태 줄 "HTTP/1.1 200 OK". 대답 두 개가 한 번에 오면 둘째 상태 줄이 첫째 본문 끝에 줄바꿈 없이 붙어
          * 한 줄 안에 들어옴 (11/30 검수 중 발견) → 줄 머리만 보지 말고 줄 안을 다 찾음 */
-        for (const char *p = strstr(s, "HTTP/1."); p != NULL; p = strstr(p + 7, "HTTP/1.")) {
+        for (const char *p = h; p != NULL; p = strstr(p + 7, "HTTP/1.")) {
             if (strlen(p) < 12u || p[8] != ' ') {
                 continue;
             }
@@ -228,6 +241,12 @@ bool lte_link_up(const lte_t *l)
     return l->link_on && l->state == LTE_S_LINK;
 }
 
+void lte_set_line_cb(lte_t *l, void (*fn)(void *ctx, const char *line), void *ctx)
+{
+    l->on_line = fn;
+    l->on_line_ctx = ctx;
+}
+
 bool lte_link_put(lte_t *l, const char *line, size_t n)
 {
     if (!l->link_on || !lte_busy(l) || l->abort || n == 0u || n + 1u > LTE_LINK_BUF) {
@@ -251,6 +270,11 @@ bool lte_link_put(lte_t *l, const char *line, size_t n)
     l->tx_len += n;
     l->tx[l->tx_len++] = '\n';
     return true;
+}
+
+size_t lte_link_room(const lte_t *l)
+{
+    return (l->link_on && lte_busy(l) && !l->abort) ? LTE_LINK_BUF - l->tx_len : 0u;
 }
 
 void lte_stop(lte_t *l)

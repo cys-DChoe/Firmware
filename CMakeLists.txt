@@ -44,6 +44,12 @@ set(HAL_SOURCES
   ${HAL}/Src/stm32h5xx_hal_uart.c
   ${HAL}/Src/stm32h5xx_hal_uart_ex.c
 )
+# 원격 갱신(OTA_ENABLE)일 때만 더 들어가는 HAL: 서명 검사용 PKA + 그것이 쓰는 RNG
+set(HAL_OTA_SOURCES
+  ${HAL}/Src/stm32h5xx_hal_pka.c
+  ${HAL}/Src/stm32h5xx_hal_rng.c
+  ${HAL}/Src/stm32h5xx_hal_rng_ex.c
+)
 
 # ---------- 보드 펌웨어: 판마다 따로 (boards/<판>/board.h · pins.h) ----------
 # 공통 코드(Core/)는 하나, 판마다 다른 것(핀 · 있는 센서)만 boards/ 폴더에 둠.
@@ -78,6 +84,9 @@ set(GASMETER_SOURCES
   Core/Src/batt.c
   Core/Src/wdg_stm32.c
   Core/Src/lte.c
+  Core/Src/ota.c
+  Core/Src/sha256.c
+  Core/Src/ota_stm32.c
   Core/Src/lte_uart_stm32.c
   Core/Src/batt_stm32.c
   Core/Src/log.c
@@ -99,11 +108,46 @@ set(LIVE_PATHS 3 CACHE STRING "빠른 보고를 보내는 길: 1 = LoRa · 2 = L
 set(BATT_CAL_ACTUAL_MV 0 CACHE STRING "셀 보정: 멀티미터로 잰 셀 전압 mV (0 = 안 함, 벤치용 — 끝나면 0 으로)")
 set(LDSCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/boards/STM32H563ZGTX_FLASH.ld)   # 두 판 같은 MCU · 같은 링커 스크립트
 
-function(add_gasmeter BOARD)
+# ---------- 원격 갱신 (OTA) ----------
+# 평소 빌드는 꺼 둠 (한 번 받는 데 LTE 데이터 약 0.4 MB) — 시험할 때만 -DOTA_ENABLE=ON.
+# 꺼도 '켤 때 확인 · 확정 · 되돌리기' 와 저장 자리 가져오기는 들어감 (ota_stm32.h · nv_edata.h — 은행을 안 바꾼 보드에선 하는 일 없음).
+option(OTA_ENABLE "원격 갱신: LTE 로 새 판을 받아 은행을 바꿈 (시험할 때만 켬)" OFF)
+set(OTA_SELFTEST 0 CACHE STRING "원격 갱신 보드 쪽 자체 점검 (벤치용, OTA_ENABLE 필요 — ota_stm32.h): 1 = 켤 때 가정 확인 로그 · 2 = + 이 판을 저쪽 은행에 베껴 은행 바꾸기 시험 · 끝나면 0")
+# 판 번호 FW_VERSION (32비트): 비워 두면 cmake 를 돌린(configure) 때의 UTC Unix 초 — 코드만 고치고 다시 빌드하면 번호가 그대로이므로,
+# 올릴 판을 만들 때는 cmake 를 다시 돌리거나 -DFW_VERSION=0x… 로 정해 줄 것. 한 번 정해 주면 캐시에 남음 (되돌리기: -DFW_VERSION=).
+# 판 안에는 글자 "GMFWVER:XXXXXXXX"(16진 대문자 8자)로도 들어감 — 묶는 도구(tools/ota_pack.py)가 .bin 에서 찾음.
+set(FW_VERSION "" CACHE STRING "판 번호 32비트 (비우면 configure 때의 UTC Unix 초, 예: 0x6B0E5000)")
+if(FW_VERSION STREQUAL "")
+  string(TIMESTAMP FW_VERSION_NUM "%s" UTC)
+else()
+  set(FW_VERSION_NUM "${FW_VERSION}")
+endif()
+math(EXPR FW_VERSION_HEX "(${FW_VERSION_NUM}) & 0xFFFFFFFF" OUTPUT_FORMAT HEXADECIMAL)   # 0x6b0e5000
+string(SUBSTRING "${FW_VERSION_HEX}" 2 -1 FW_VERSION_HEX)
+string(TOUPPER "${FW_VERSION_HEX}" FW_VERSION_HEX)
+string(LENGTH "${FW_VERSION_HEX}" FW_VERSION_LEN)
+while(FW_VERSION_LEN LESS 8)
+  set(FW_VERSION_HEX "0${FW_VERSION_HEX}")
+  string(LENGTH "${FW_VERSION_HEX}" FW_VERSION_LEN)
+endwhile()
+message(STATUS "FW_VERSION = 0x${FW_VERSION_HEX} · OTA_ENABLE = ${OTA_ENABLE}")
+# 번호는 main.c 에만 넘김 — 번호가 바뀌어도 그 파일만 다시 컴파일됨
+set_property(SOURCE Core/Src/main.c APPEND PROPERTY COMPILE_DEFINITIONS
+  FW_VERSION=0x${FW_VERSION_HEX}u "FW_VERSION_TAG=\"GMFWVER:${FW_VERSION_HEX}\"")
+
+# BOARD = boards/ 아래 폴더 이름, BOARD_ID = 원격 갱신 파일의 보드 번호 (2 = PCB3_2 · 3 = PCB3_3, ota.h 꼬리 설명)
+function(add_gasmeter BOARD BOARD_ID)
   set(T gasmeter_${BOARD}.elf)
   set(B gasmeter_${BOARD})
   add_executable(${T} ${GASMETER_SOURCES})
-  target_compile_definitions(${T} PRIVATE STM32H563xx USE_HAL_DRIVER)
+  target_compile_definitions(${T} PRIVATE STM32H563xx USE_HAL_DRIVER OTA_BOARD_ID=${BOARD_ID})
+  if(OTA_ENABLE)
+    target_compile_definitions(${T} PRIVATE OTA_ENABLE)
+    target_sources(${T} PRIVATE ${HAL_OTA_SOURCES})
+    if(OTA_SELFTEST GREATER 0)
+      target_compile_definitions(${T} PRIVATE OTA_SELFTEST=${OTA_SELFTEST})
+    endif()
+  endif()
   if(LTE_TEST_AT_BOOT)
     target_compile_definitions(${T} PRIVATE LTE_TEST_AT_BOOT)
   endif()
@@ -152,8 +196,8 @@ function(add_gasmeter BOARD)
   )
 endfunction()
 
-add_gasmeter(pcb3_2)
-add_gasmeter(pcb3_3)
+add_gasmeter(pcb3_2 2)
+add_gasmeter(pcb3_3 3)
 
 # ---------- Nucleo-H563ZI 브레드보드 LoRa 벤치 (bench/nucleo_lora/main.c) ----------
 # 보드 펌웨어와 따로 만듦: cmake --build build.nosync --target bench_lora.elf
