@@ -18,6 +18,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "batt.h"
 #include "meter.h"
 #include "nvlog.h"
 #include "persist.h"
@@ -194,6 +195,29 @@
 #define APP_BATT_ON_MV       3450u
 #define APP_BATT_OFF_COUNT   2u
 #define APP_OFF_TX_GRACE_S   120u    /* 쉬기 직전 마지막 보고를 보낼 시간 */
+/* 배터리 없음 의심 (12/2 유섭님, PCB3_2 실측): J_BAT 에 배터리가 없고 J_PV(태양 · 5 V)만 있으면 충전 칩(BQ24074)이
+ * BATT 선을 혼자 올렸다 내렸다 함(배터리가 있나 찾는 동작 + 짐이 걸릴 때 꺼짐) → 셀 4.13–4.17 V "가득"으로 읽히다가 한 분 만에 뚝 떨어짐.
+ *   12/2 기록(1분마다 잰 셀 mV): 4170 · 4130 · 4140 · 3270 · 4170 · 3080 · 2500 · 2500 · 3980 · 3380 · 4170 → 이웃한 분의 차 580–1480 mV,
+ *   오전 한 번 더: 2680 · 4170 · 2500 · 4160. MCU 로 오는 충전 칩 상태 핀이 이 판에 없어 전압만으로 봄 (판정 셈은 batt.h batt_gone_step).
+ *   JUMP_MV  뜀 = 이웃한 두 1분 측정의 차가 이 값 이상. 배터리가 있을 때는 11/30–12/2 기록 약 2,700분(LoRa 송신 · LTE 묶음 ·
+ *            LTE 를 켜 둔 방전 시험 포함)에서 차가 거의 다 50 mV 안, 가장 큰 것이 190 mV → 그 2.5배쯤 위 · 없을 때 본 가장 작은 뜀(580) 아래.
+ *   WINDOW · JUMPS  의심 = 최근 WINDOW 분 안에 뜀이 JUMPS 번. 한 번 뛰고 잔잔한 것(충전기를 꽂음 · 전원 장치 전압을 한 번에 바꿈 —
+ *            12/2 2600 → 3590 한 번)은 의심 안 함. 위 기록이면 처음 낮게 읽힌 다음 분에 섬 (켠 뒤 2–3분).
+ *   LTE 모듈이 켜진 · 꺼진 상태가 다른 두 측정은 안 견줌 — 셀이 낮을 때 LTE 가 켜지며 3.3 V 근처까지 꺼졌다 끄면 돌아오는 폭이
+ *            뜀 두 번(내려감 · 올라옴)으로 세지지 않게. LoRa 송신은 수십 mV 라 문턱 아래.
+ *   QUIET_MV · CLEAR_N  풀림 = 차가 QUIET_MV 이하인 분이 CLEAR_N 번 이어짐 (배터리를 꽂으면 보통 20 mV 안 → 약 10분 뒤 풀림).
+ *            없을 때도 높은 쪽(4.13–4.17)만 몇 분 이어 읽힐 수 있어(위 기록 처음 3분) 5분이 아니라 10분.
+ *   REPEAT_S 의심 중엔 이 간격으로 이벤트 기록(포트 9 종류 5)을 다시 냄 — 서버가 '마지막으로 본 때'를 알고, 하나를 놓쳐도 다음 것으로 앎.
+ * 알리는 길: 1분 보고 34 B · 상태 비트 16개가 다 차 있어 이벤트 기록(포트 9, report.h)의 새 종류 5(의심) · 6(돌아옴)으로 —
+ *   링에 남고 LoRa · LTE 두 길 · 다시 보내기까지 조리 · 누설 기록과 같은 길로 나감.
+ * 셀 전압 비트(BATT_WARN · QUALITY · OFF)와 보내기 쉼(APP_BATT_OFF_MV)은 그대로 — 의심 중에도 낮게 읽히면 전처럼 쉼.
+ * [가정 — 다른 판 · 다른 태양판에서는 뜀 폭이 다를 수 있음. 보드에서 다시 봄] */
+#define APP_BATT_GONE_JUMP_MV   500u
+#define APP_BATT_GONE_WINDOW    5u
+#define APP_BATT_GONE_JUMPS     2u
+#define APP_BATT_GONE_QUIET_MV  100u
+#define APP_BATT_GONE_CLEAR_N   10u
+#define APP_BATT_GONE_REPEAT_S  600u
 /* LED 상태 표시 (설계서 8번, 11/17): 10 s 마다 짧게 한 번 깜빡 — 늘 켜 두지 않음
  *   평균: LED 2.8 mA × 30 ms / 10 s ≈ 8 µA + 그동안 MCU 가 깨어 있는 몫 → 십수 µA [계산, 보드에서 잼]
  *   초록 1번 = 정상 (센서 읽힘 · LoRa 가입됨 · 마지막 송신 됨)
@@ -250,6 +274,13 @@ typedef struct {
     bool batt_off_pending;      /* 이번 1분 기록이 마지막 — 저장 뒤 쉼 */
     bool batt_off;              /* 셀이 낮아 쉬는 중 — 재기 · 기록은 하고 보내기만 안 함 (12/1) */
     uint32_t off_since;
+    /* 배터리 없음 의심 (12/2, APP_BATT_GONE_*) */
+    batt_gone_t gone;           /* 판정 (1분 보고 때 잰 셀을 넣음) */
+    bool gone_on;               /* 의심 중 — 이벤트 기록(종류 5)을 낸 상태 */
+    uint32_t gone_unix;         /* 의심이 선 때 (RTC — 시계를 맞추면 같이 옮김) */
+    uint32_t gone_up_s;         /* 의심이 선 때 (up_s — 길이는 이걸로 잼) */
+    uint32_t gone_reps;         /* 이 의심으로 낸 종류 5 기록 수 — REPEAT_S 마다 하나 (분 경계가 몇 초 어긋나도 안 밀리게 횟수로 셈) */
+    uint32_t gone_sets, gone_clears;   /* 의심이 선 · 풀린 횟수 (로그 · 시험용) */
     bool read_ok;               /* 마지막 센서 읽기가 쓸 만했나 */
     bool baro_held;             /* 마지막 읽기에서 기압을 못 재 마지막 값으로 씀 */
     bool no_baro;               /* 판에 기압계 자리가 없음(PCB3_2) → 기압 못 잼을 LED 센서 문제로 안 침. 보고 비트는 그대로 */

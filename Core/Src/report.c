@@ -166,7 +166,7 @@ size_t report_event_encode(const report_event_t *e, uint8_t out[REPORT_EVENT_LEN
 
 bool report_event_decode(const uint8_t *in, size_t len, report_event_t *e)
 {
-    if (len != REPORT_EVENT_LEN || in[0] != REPORT_EVENT_VERSION || in[1] < REPORT_EV_COOK || in[1] > REPORT_EV_LEAK) {
+    if (len != REPORT_EVENT_LEN || in[0] != REPORT_EVENT_VERSION || in[1] < REPORT_EV_COOK || in[1] > REPORT_EV_MAX) {
         return false;
     }
     e->kind = in[1];

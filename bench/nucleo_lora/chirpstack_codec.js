@@ -14,7 +14,7 @@ var REPORT_PORTS = [1, 8, 9];
 var COUNTS_PORT = 3;
 var CAL_PORT = 4;
 var EVENT_PORT = 9;
-var EVENT_KINDS = { 1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설" };
+var EVENT_KINDS = { 1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설", 5: "배터리 없음 의심", 6: "배터리 돌아옴" };   // 5 · 6 은 12/2 (report.h)
 var CAL_NAMES = ["c_re_a", "c_re_b", "c_re_min", "throat_mm", "inlet_mm", "visc_upas", "visc_s_k", "molar_gmol"];
 
 function u16(b, i) { return (b[i] << 8) | b[i + 1]; }
@@ -105,7 +105,8 @@ function decodeEvent(b) {
     dur_s: dur,
     end_unix: start + dur,
     std_l: std === 0xFFFFFFFF ? null : std / 10,   // 표준상태 L (Nm³ × 1000)
-    act_l: act === 0xFFFFFFFF ? null : act / 10     // 실제 L
+    act_l: act === 0xFFFFFFFF ? null : act / 10,    // 실제 L
+    batt_missing: b[1] === 5 ? true : (b[1] === 6 ? false : null)   // 배터리 없음 의심(5) · 돌아옴(6) — 다른 종류는 null (12/2)
   } };
 }
 

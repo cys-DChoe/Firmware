@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """이벤트 기록(포트 9, 12/1) 수신기 쪽 시험 — lora_rx.py 의 events-날짜.csv · latest.json events 칸 · 두 길 합치기.
+12/2: 배터리 없음 의심 (종류 5 · 6) → 기기 칸 batt_missing · batt_missing_ms · batt_gone.
 
     python3 bench/server/test_events.py          # 그냥 돌리면 됨 (pytest 없이, assert 만)
 
@@ -157,6 +158,118 @@ def test_keep_last_100():
     assert len(latest_events()) == 100 and len(csv_rows()) == 114
 
 
+# ── 배터리 없음 의심 (12/2, 포트 9 종류 5 = 의심 중 · 6 = 돌아옴) ──
+NONE = 0xFFFFFFFF
+BSTART = START + 100000            # 의심이 선 때 (계량기 시각) — 앞 시험의 기록들보다 뒤
+T1 = T0 + 1000 * S                 # 맥이 받은 시각
+
+
+def latest_dev():
+    with open(lora_rx.LATEST, encoding="utf-8") as f:
+        return json.load(f)["devices"][EUI]
+
+
+def batt_rows():
+    return [x for x in latest_events() if x["kind"] in (5, 6)]
+
+
+def report_v3(seq, unix_s, batt_mv=3700):
+    """1분 보고 v3 34 B (값은 아무거나 — 순번 · 시각 · 셀만 씀)"""
+    return (struct.pack(">BHIIHhhhHBH", 3, seq, unix_s, 0, 0, 600, 0, 250, 51325, (batt_mv - 2500) // 10, 0)
+            + struct.pack(">hhhI", -32768, -32768, -32768, 0)).hex()
+
+
+def test_batt_missing():
+    """종류 5 가 오면 기기 칸 batt_missing = True · 마지막으로 본 때. 되풀이는 같은 줄을 고침. 종류 6 이 오면 False"""
+    d = lora_rx.report_decode.decode_event(bytes.fromhex(ev(5, 2000, BSTART, 0, NONE, NONE)))
+    assert d["kind_name"] == "배터리 없음 의심" and d["batt_missing"] is True and d["std_l"] is None and d["act_l"] is None, d
+    assert lora_rx.report_decode.decode_event(bytes.fromhex(ev(6, 2001, BSTART, 60, NONE, NONE)))["batt_missing"] is False
+    assert lora_rx.report_decode.decode_event(bytes.fromhex(ev(1, 1, START, 60, 1, 1)))["batt_missing"] is None
+    assert "batt_missing" not in latest_dev()            # 아직 이 기록을 받은 적 없음 → 칸이 없음
+    n_csv = len(csv_rows())
+    # ① 의심이 섬 (LoRa)
+    hx0 = ev(5, 2000, BSTART, 0, NONE, NONE)
+    what = lora(T1, 9, hx0)
+    assert what and "배터리 없음 의심" in what and "#2000" in what, what
+    dev = latest_dev()
+    assert dev["batt_missing"] is True and dev["batt_missing_ms"] == T1, (dev.get("batt_missing"), dev.get("batt_missing_ms"))
+    bg = dev["batt_gone"]
+    assert (bg["since_unix"], bg["seen_unix"], bg["dur_s"], bg["n"], bg["via"]) == (BSTART, BSTART, 0, 1, "lora"), bg
+    rows = batt_rows()
+    assert len(rows) == 1 and rows[0]["kind_name"] == "배터리 없음 의심" and rows[0]["batt_missing"] is True and rows[0]["dur_s"] == 0, rows
+    # 같은 기록이 LTE 로 또 옴 → 도착 시각만 보탬 · 상태 · 마지막으로 본 때 그대로
+    lte(T1 + 5 * S, f"{EUI},9,{hx0}")
+    dev = latest_dev()
+    assert len(batt_rows()) == 1 and batt_rows()[0]["lte_ms"] == T1 + 5 * S and dev["batt_missing_ms"] == T1 and dev["batt_gone"]["n"] == 1
+    assert len(csv_rows()) == n_csv + 1
+    # ② 10분 뒤 되풀이 (LTE 로 먼저): 같은 줄의 길이 · 끝 · 순번만 고침 — 줄이 안 늘어남
+    hx1 = ev(5, 2001, BSTART, 600, NONE, NONE)
+    n, _ = lte(T1 + 600 * S, f"{EUI},1,{report_v3(500, BSTART + 600)}", f"{EUI},9,{hx1}")
+    assert n == 2
+    dev = latest_dev()
+    rows = batt_rows()
+    assert len(rows) == 1 and (rows[0]["event_seq"], rows[0]["dur_s"], rows[0]["end_unix"]) == (2001, 600, BSTART + 600), rows
+    assert rows[0]["rx_ms"] == T1 and rows[0]["seen_ms"] == T1 + 600 * S and rows[0]["repeats"] == 1, rows
+    assert dev["batt_missing"] is True and dev["batt_missing_ms"] == T1 + 600 * S, dev["batt_missing_ms"]
+    assert (dev["batt_gone"]["n"], dev["batt_gone"]["dur_s"], dev["batt_gone"]["via"], dev["batt_gone"]["since_unix"]) == (2, 600, "lte", BSTART)
+    lora(T1 + 601 * S, 9, hx1)                           # 그 되풀이가 LoRa 로도 → 그대로
+    lora(T1 + 602 * S, 9, hx0)                           # 늦게 다시 온 앞 것(길이 0) → 버림
+    dev = latest_dev()
+    assert len(batt_rows()) == 1 and batt_rows()[0]["dur_s"] == 600 and dev["batt_missing_ms"] == T1 + 600 * S and dev["batt_gone"]["n"] == 2
+    assert len(csv_rows()) == n_csv + 2
+    assert dev["last"]["seq"] == 500 and dev["last"]["batt_mv"] == 3700     # 같은 본문의 1분 보고도 그대로 받음
+    # ③ 배터리 돌아옴 (종류 6)
+    hx6 = ev(6, 2003, BSTART, 1500, NONE, NONE)
+    what = lora(T1 + 1500 * S, 9, hx6)
+    assert what and "배터리 돌아옴" in what, what
+    dev = latest_dev()
+    assert dev["batt_missing"] is False and dev["batt_missing_ms"] == T1 + 600 * S, dev        # 마지막으로 '의심'을 본 때는 그대로
+    bg = dev["batt_gone"]
+    assert (bg["cleared_by"], bg["cleared_ms"], bg["cleared_unix"], bg["dur_s"]) == ("event", T1 + 1500 * S, BSTART + 1500, 1500), bg
+    rows = batt_rows()
+    assert [r["kind_name"] for r in rows] == ["배터리 없음 의심", "배터리 돌아옴"] and rows[1]["batt_missing"] is False, rows
+    # 늦게 온 되풀이(계량기 시각으론 돌아옴보다 앞, 20분째 것): 줄의 길이는 고치되 상태는 풀린 그대로
+    lte(T1 + 1600 * S, f"{EUI},9,{ev(5, 2002, BSTART, 1200, NONE, NONE)}")
+    dev = latest_dev()
+    assert dev["batt_missing"] is False and dev["batt_missing_ms"] == T1 + 600 * S and batt_rows()[0]["dur_s"] == 1200, dev["batt_gone"]
+    # 모르는 종류(9)는 전처럼 '모름' 으로 받고 배터리 상태는 안 건드림 · 추적 사건에 섬 · 풀림이 한 번씩
+    lora(T1 + 1700 * S, 9, ev(9, 2004, BSTART + 1700, 1, 1, 1))
+    dev = latest_dev()
+    assert dev["events"][-1]["kind_name"] == "모름" and dev["batt_missing"] is False
+    kinds = [e["kind"] for e in dev["track"]["events"]]
+    assert kinds.count("batt_missing") == 1 and kinds.count("batt_back") == 1, kinds
+
+
+def test_batt_missing_stale():
+    """'돌아옴' 기록을 놓침: 의심 기록 없이 새 1분 보고가 180개 이어지면 풀린 것으로 봄. 다시 켜도 상태는 latest.json 에서 이어 감"""
+    start2 = BSTART + 7200
+    t = T1 + 7200 * S
+    lora(t, 9, ev(5, 2010, start2, 0, NONE, NONE))
+    dev = latest_dev()
+    assert dev["batt_missing"] is True and dev["batt_missing_ms"] == t and dev["batt_gone"]["n"] == 1 and "cleared_by" not in dev["batt_gone"]
+    assert len(batt_rows()) == 3                         # 새 의심(시작이 다름)은 새 줄
+    lora_rx._devices.clear()
+    lora_rx._load()                                      # 수신기를 다시 켬
+    for i in range(lora_rx.BATT_STALE_REPORTS - 1):
+        lora(t + (i + 1) * 60 * S, 1, report_v3(600 + i, start2 + (i + 1) * 60))
+    dev = latest_dev()
+    assert dev["batt_missing"] is True and dev["batt_gone"]["quiet_n"] == lora_rx.BATT_STALE_REPORTS - 1, dev["batt_gone"]
+    # 같은 보고가 다른 길로 또 와도(새 보고 아님) 안 셈
+    lte(t + 179 * 60 * S + S, f"{EUI},1,{report_v3(600 + 178, start2 + 179 * 60)}")
+    assert latest_dev()["batt_missing"] is True
+    lora(t + 180 * 60 * S, 1, report_v3(600 + 179, start2 + 180 * 60))
+    dev = latest_dev()
+    assert dev["batt_missing"] is False and dev["batt_gone"]["cleared_by"] == "stale" and dev["batt_missing_ms"] == t, dev["batt_gone"]
+    # 그 뒤 의심 기록이 다시 오면(아직 의심 중이었음) 다시 True · 보고 셈은 0 부터
+    lora(t + 181 * 60 * S, 9, ev(5, 2011, start2, 181 * 60, NONE, NONE))
+    dev = latest_dev()
+    assert dev["batt_missing"] is True and dev["batt_missing_ms"] == t + 181 * 60 * S and dev["batt_gone"]["quiet_n"] == 0
+    assert "cleared_by" not in dev["batt_gone"] and len(batt_rows()) == 3
+    # RTC 가 안 맞는 계량기(전원이 완전히 나갔다 들어와 2000년부터 돎)의 돌아옴 기록도 온 차례대로 받음
+    lora(t + 190 * 60 * S, 9, ev(6, 2012, 946684800 + 300, 900, NONE, NONE))
+    assert latest_dev()["batt_missing"] is False and latest_dev()["batt_gone"]["cleared_by"] == "event"
+
+
 def main():
     steps = []
     try:
@@ -164,7 +277,9 @@ def main():
                           ("LTE 먼저 · 부피 넘침 · 1분 보고와 한 본문", test_lte_first_and_overflow),
                           ("순번 같고 시작 다름 → 다른 기록", test_same_seq_other_start),
                           ("틀린 형식 버림 · 다른 줄은 받음", test_bad_format),
-                          ("최근 100개 · 다시 켜도 이어 감", test_keep_last_100)):
+                          ("최근 100개 · 다시 켜도 이어 감", test_keep_last_100),
+                          ("배터리 없음 의심: 종류 5 → True · 되풀이는 한 줄 · 종류 6 → False", test_batt_missing),
+                          ("배터리 없음 의심: 돌아옴을 놓치면 1분 보고 180개 뒤 풀림 · 다시 켜도 이어 감", test_batt_missing_stale)):
             fn()
             steps.append(label)
             print("통과:", label, flush=True)

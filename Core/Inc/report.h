@@ -112,14 +112,21 @@ bool report_counts_decode(const uint8_t *in, size_t len, report_counts_t *c);
 /* 이벤트 기록 (LoRa 포트 9, 12/1 유섭님) — 끝난 이벤트 하나에 20 B, 큰 쪽 먼저. 링에 넣고 못 보낸 것은 7일 안에서 다시 보냄
  *   바이트  크기  내용
  *    0     1    형식 1
- *    1     1    종류: 1 조리 · 2 고갈 · 3 방출 · 4 계량기 뒤 누설
+ *    1     1    종류: 1 조리 · 2 고갈 · 3 방출 · 4 계량기 뒤 누설 · 5 배터리 없음 의심 · 6 배터리 돌아옴 (5 · 6 은 12/2)
  *    2     2    이벤트 순번 (1분 보고 순번과 따로, 저장돼 다시 켜도 이어짐)
  *    4     4    시작 Unix 초
  *    8     4    길이 초 (끝 = 시작 + 길이)
  *   12     4    표준 부피 0.1 L (Nm³ × 10000)
  *   16     4    실제 부피 0.1 L (m³ × 10000)
  * 부피가 넘치거나 모르면(NAN) 0xFFFFFFFF — 풀면 NAN. 시작 · 끝을 어떻게 정하는지는 meter.h meter_ev_t.
- * LTE 로는 "<DevEUI>,9,<40 hex>" 한 줄. 1분 보고 '받음 알림(ack)' 대상 아님 — 송신 끝이면 보냄으로 침 */
+ * LTE 로는 "<DevEUI>,9,<40 hex>" 한 줄. 1분 보고 '받음 알림(ack)' 대상 아님 — 송신 끝이면 보냄으로 침
+ *
+ * 배터리 없음 의심 (종류 5 · 6, 12/2 유섭님 — 판정은 app.h APP_BATT_GONE_*): 1분 보고(34 B) · 상태 비트 16개는 그대로 두고 여기에 실음.
+ *   옛 수신기는 모르는 종류를 '모름' 으로 받아 둠 (tools/report_decode.py · ChirpStack 코덱 둘 다 거부 안 함).
+ *   5 = 의심 중: 의심이 선 때 하나, 그 뒤 풀릴 때까지 APP_BATT_GONE_REPEAT_S 마다 하나 — 시작 = 의심이 선 때, 길이 = 그때부터 지금까지
+ *       (같은 의심이면 시작이 같고 길이만 늘어남 → 서버는 시작이 같은 5 를 한 줄로 보고 마지막으로 본 때를 고침).
+ *   6 = 풀림(배터리 돌아옴): 한 번 — 시작 = 그 의심이 선 때, 길이 = 의심이 이어진 시간.
+ *   부피 두 칸은 둘 다 0xFFFFFFFF (뜻 없음) */
 #define REPORT_EVENT_LEN       20u
 #define REPORT_EVENT_VERSION   1u
 #define REPORT_EVENT_PORT      9u
@@ -127,6 +134,9 @@ bool report_counts_decode(const uint8_t *in, size_t len, report_counts_t *c);
 #define REPORT_EV_DEPLETION    2u
 #define REPORT_EV_VENT         3u
 #define REPORT_EV_LEAK         4u
+#define REPORT_EV_BATT_GONE    5u   /* 배터리 없음 의심 (12/2) */
+#define REPORT_EV_BATT_BACK    6u   /* 배터리 돌아옴 — 의심 풀림 (12/2) */
+#define REPORT_EV_MAX          REPORT_EV_BATT_BACK
 #define REPORT_EV_NONE32       0xFFFFFFFFu
 
 typedef struct {
@@ -139,7 +149,7 @@ typedef struct {
 } report_event_t;
 
 size_t report_event_encode(const report_event_t *e, uint8_t out[REPORT_EVENT_LEN]);
-/* 길이 20 · 형식 1 · 종류 1–4 일 때만 true */
+/* 길이 20 · 형식 1 · 종류 1–6 일 때만 true */
 bool report_event_decode(const uint8_t *in, size_t len, report_event_t *e);
 
 /* 셀 전압 → 배터리 비트 (오르내림 폭 50 mV: 내려갈 땐 문턱 − 50, 다시 올라갈 땐 문턱 + 50) */

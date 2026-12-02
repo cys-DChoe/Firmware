@@ -437,7 +437,12 @@ int main(void)
 #ifdef LORA_DIAG
     lora_diag();
 #endif
+#ifdef LTE_ONLY
+    /* 시험 빌드 (12/2, -DCMAKE_C_FLAGS=-DLTE_ONLY · LTE_MINUTE · LIVE_PATHS=2): LoRa 를 시작하지 않음 — 1분 보고는 LTE 로만 */
+    printf("LoRa: 안 씀 (LTE_ONLY)\n");
+#else
     printf("LoRa: %d\n", (int)app_lora_start(&s_app));
+#endif
 
     /* LTE (1차: 켜고 · 망 확인 · 끄기만). 평소엔 꺼 둠 — LoRa 명령 02 로 한 번 시험.
      * 벤치에서 서버 없이 볼 때는 -DLTE_TEST_AT_BOOT=ON 으로 빌드하면 켤 때 한 번 함 (셀 3.30 V 이상일 때) */

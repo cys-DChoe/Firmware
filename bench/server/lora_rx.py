@@ -14,6 +14,8 @@ ChirpStack 쪽 설정: Applications → gasmeter → Integrations → HTTP
     lora/live-YYYY-MM-DD.csv      빠른 보고(포트 5, 벤치 빌드) 중 LoRa 로 온 것
     lora/live-lte-YYYY-MM-DD.csv  빠른 보고 중 LTE 로 온 것
     lora/events-YYYY-MM-DD.csv    이벤트 기록(포트 9, 12/1) — 두 길로 와도 처음 온 한 번만 (via 칸 = 처음 온 길)
+  배터리 없음 의심 (12/2, 포트 9 종류 5 · 6): latest.json 기기 칸에 batt_missing(True · False) · batt_missing_ms(마지막으로 '의심' 기록을
+    받은 시각) · batt_gone(자세한 것) — 아래 _batt_state 설명
 
 원격 갱신 (12/1, 형식은 ota_srv.py · 저장소 Core/Inc/ota.h): 이 파일 옆 ota 폴더 (BENCH_OTA_DIR 로 바꿀 수 있음)
     ota/<이름>.ota        tools/ota_pack.py 가 만든 갱신 파일
@@ -194,6 +196,72 @@ def _csv_event(ev, eui, name):
                     ev["std_l"], ev["act_l"], ev["via"], ev["hex"]])
 
 
+# 배터리 없음 의심 (12/2 유섭님 — 펌웨어 Core/Inc/app.h APP_BATT_GONE_*, 형식 report.h · tools/report_decode.py):
+# 계량기가 이벤트 기록(포트 9) 종류 5 = 의심 중(의심이 선 때 + 풀릴 때까지 10분마다, 시작은 그대로 · 길이만 늘어남),
+# 종류 6 = 풀림(배터리 돌아옴, 한 번)으로 알림. LoRa · LTE 어느 길로 와도 같음 (조리 · 누설 기록과 같은 길).
+#   events 목록: 같은 의심(시작이 같은 종류 5)은 한 줄 — 되풀이가 오면 그 줄의 길이 · 끝 · 순번만 고침 (10분마다 줄이 늘어
+#     조리 기록을 밀어내지 않게). 종류 6 은 따로 한 줄. CSV 에는 받은 기록마다 한 줄 (같은 기록이 다른 길로 또 온 것은 빼고).
+#   '돌아옴' 기록을 놓쳤을 때: 의심 기록 없이 새 1분 보고가 BATT_STALE_REPORTS 개 이어지면 풀린 것으로 봄
+#     (의심 중이면 보고 10개마다 하나씩 오므로 180개 = 18번을 다 놓칠 일은 없음. 보고가 안 오는 동안은 상태를 안 바꿈).
+BATT_STALE_REPORTS = 180
+
+
+def _batt_state(dev, dec, via, now_ms):
+    """처음 받은 종류 5 · 6 기록 하나로 기기의 배터리 없음 의심 상태를 고침. 상태가 바뀌었으면 True. 잠금(_lock) 안에서 부름.
+    latest.json 기기 칸:
+      batt_missing     True = 의심 중 · False = 풀림 (이 기록을 한 번도 안 받은 기기 — 옛 펌웨어 · 늘 배터리가 있던 기기 — 는 칸이 없음)
+      batt_missing_ms  마지막으로 '의심'(종류 5) 기록을 받은 시각 (맥 ms, 없으면 None)
+      batt_gone        since_unix 의심이 선 때 · seen_unix 계량기가 마지막으로 '의심 중'이라 한 때 · dur_s 이어진 초 · n 받은 종류 5 수
+                       · seen_ms · via(마지막 것이 온 길) · quiet_n(그 뒤 의심 기록 없이 온 새 1분 보고 수)
+                       · cleared_ms · cleared_unix · cleared_by("event" = 돌아옴 기록 · "stale" = 의심 기록이 오래 안 옴) · last_unix
+    늦게 온 옛 기록(계량기 시각이 지금 상태보다 앞)으로는 상태를 안 바꿈 — 두 시각이 다 맞춘 RTC 일 때만 견줌
+    (배터리 없이 전원이 완전히 나갔다 들어오면 RTC 가 2000년부터 돎 → 그때는 온 차례대로)."""
+    bg = dev.get("batt_gone")
+    if not isinstance(bg, dict):
+        bg = dev["batt_gone"] = {}
+    t = dec["end_unix"]
+    last = bg.get("last_unix")
+    if isinstance(last, int) and min(last, t) >= ACK_RTC_MIN and t < last:
+        return False
+    was = dev.get("batt_missing")
+    bg.update(last_unix=t, quiet_n=0)
+    if dec["kind"] == report_decode.EV_BATT_GONE:
+        if was is not True or bg.get("since_unix") != dec["start_unix"]:
+            bg["n"] = 0                                  # 새 의심
+            for k in ("cleared_ms", "cleared_unix", "cleared_by"):
+                bg.pop(k, None)
+        bg.update(since_unix=dec["start_unix"], seen_unix=t, dur_s=dec["dur_s"], seen_ms=now_ms, via=via, n=int(bg.get("n") or 0) + 1)
+        dev["batt_missing"] = True
+        dev["batt_missing_ms"] = now_ms
+        if was is not True and isinstance(dev.get("track"), dict):
+            _track_event(dev["track"], now_ms, "batt_missing", "배터리 없음 의심 — 셀 전압이 분마다 크게 뜀 (J_BAT 확인)")
+    else:
+        bg.update(cleared_ms=now_ms, cleared_unix=t, cleared_by="event", dur_s=dec["dur_s"])
+        bg.setdefault("since_unix", dec["start_unix"])
+        dev["batt_missing"] = False
+        dev.setdefault("batt_missing_ms", None)
+        if was is not False and isinstance(dev.get("track"), dict):
+            _track_event(dev["track"], now_ms, "batt_back", f"배터리 돌아옴 — 의심 {round(dec['dur_s'] / 60)}분")
+    return was is not dev["batt_missing"]
+
+
+def _batt_quiet(dev, now_ms):
+    """새 1분 보고가 하나 올 때마다: 의심 중인데 의심 기록 없이 BATT_STALE_REPORTS 개째면 풀린 것으로 봄 ('돌아옴' 기록을 놓침)"""
+    if dev.get("batt_missing") is not True:
+        return
+    bg = dev.get("batt_gone")
+    if not isinstance(bg, dict):
+        bg = dev["batt_gone"] = {}
+    bg["quiet_n"] = int(bg.get("quiet_n") or 0) + 1
+    if bg["quiet_n"] >= BATT_STALE_REPORTS:
+        dev["batt_missing"] = False
+        bg.update(cleared_ms=now_ms, cleared_by="stale")
+        bg.pop("cleared_unix", None)
+        _ota_log(f"배터리 없음 의심: {dev.get('name')} 의심 기록이 1분 보고 {BATT_STALE_REPORTS}개 동안 안 옴 — 풀린 것으로 봄")
+        if isinstance(dev.get("track"), dict):
+            _track_event(dev["track"], now_ms, "batt_back", "배터리 없음 의심 풀림 — 의심 기록이 오래 안 옴 ('돌아옴' 기록은 못 받음)")
+
+
 def _event_up(dev, eui, name, raw, via, now_ms):
     """포트 9 올림 하나. 화면 로그 글 또는 None (같은 기록이 또 옴). 잠금(_lock) 안에서 부름.
     형식이 틀려도 예외를 안 냄 — LTE 로 같이 온 다른 줄(1분 보고)은 그대로 받게. 버린 글은 돌려주고,
@@ -212,11 +280,30 @@ def _event_up(dev, eui, name, raw, via, now_ms):
         if old.get("event_seq") == dec["event_seq"] and old.get("start_unix") == dec["start_unix"]:
             old[via + "_ms"] = old.get(via + "_ms") or now_ms   # 다른 길로 또 옴 (또는 다시 보냄) — 처음 도착 시각만 둠
             return None
+    batt = dec["kind"] in (report_decode.EV_BATT_GONE, report_decode.EV_BATT_BACK)   # 배터리 없음 의심 · 돌아옴 (12/2)
+    if dec["kind"] == report_decode.EV_BATT_GONE:
+        for old in evs:
+            if old.get("kind") == dec["kind"] and old.get("start_unix") == dec["start_unix"]:
+                # 같은 의심의 되풀이(10분마다): 새 줄을 안 만들고 그 줄의 길이 · 끝 · 순번만 고침. 늦게 온 앞 것(길이가 안 늘어남)은 버림
+                if dec["dur_s"] <= (old.get("dur_s") or 0):
+                    return None
+                old.update(dec, hex=raw.hex(), seen_ms=now_ms, repeats=int(old.get("repeats") or 0) + 1)
+                old[via + "_ms"] = old.get(via + "_ms") or now_ms
+                evs.sort(key=lambda e: (e.get("start_unix") or 0, e.get("event_seq") or 0))
+                _csv_event(dict(old, rx_ms=now_ms, via=via), eui, name)
+                _batt_state(dev, dec, via, now_ms)
+                return None                # 10분마다라 화면 로그는 안 찍음 (None 이어도 부른 쪽이 latest.json 은 씀)
     ev = dict(dec, rx_ms=now_ms, via=via, hex=raw.hex(), **{via + "_ms": now_ms})
     evs.append(ev)
     evs.sort(key=lambda e: (e.get("start_unix") or 0, e.get("event_seq") or 0))
     del evs[:-EVENTS_MAX]
     _csv_event(ev, eui, name)
+    if batt:
+        _batt_state(dev, dec, via, now_ms)
+        what = f"{name} 이벤트 #{dec['event_seq']} {dec['kind_name']} · {dec['dur_s']} s ({'LTE' if via == 'lte' else 'LoRa'})"
+        if via == "lte":
+            print(time.strftime("%H:%M:%S"), what, flush=True)   # LTE 쪽은 돌려준 글을 안 찍음 — 드문 일이라 여기서 한 줄
+        return what
     vol = "넘침" if dec["std_l"] is None else f"{dec['std_l']:.1f} NL"
     return f"{name} 이벤트 #{dec['event_seq']} {dec['kind_name']} · {dec['dur_s']} s · {vol} ({'LTE' if via == 'lte' else 'LoRa'})"
 
@@ -910,6 +997,7 @@ def handle_event(event, body, now_ms=None, via="lora", replies=None):
             row.update(report_decode.decode(raw))
             if newest:
                 dev["last"] = row          # 늦게 처음 온 옛 보고(밀린 것)는 recent · CSV 에만 — last 는 뒤로 안 감 (c-2)
+                _batt_quiet(dev, now_ms)   # 배터리 없음 의심: '돌아옴' 기록을 놓쳤을 때 풀기 (12/2)
             dev["recent"].append(row)
             del dev["recent"][:-RECENT_MAX]
             _csv(row, eui, name, via)

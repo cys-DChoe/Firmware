@@ -76,7 +76,10 @@ var rep = [2, 0, 1, 106, 250, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 1
  ["0104FFFF692D4F8000015180FFFFFFFFFFFFFFFF", { kind: 4, kind_name: "계량기 뒤 누설", event_seq: 65535, dur_s: 86400, std_l: null, act_l: null }],
  ["0102000000000000000000000000000000000000", { kind: 2, kind_name: "고갈", event_seq: 0, start_unix: 0, dur_s: 0, end_unix: 0, std_l: 0, act_l: 0 }],
  ["01038000FFFFFFF00000000F00000001FFFFFFFE", { kind: 3, kind_name: "방출", event_seq: 32768, start_unix: 0xFFFFFFF0, dur_s: 15, end_unix: 0xFFFFFFFF, std_l: 0.1, act_l: 429496729.4 }],
- ["0109000100000001000000010000000100000001", { kind: 9, kind_name: "모름" }]
+ ["0109000100000001000000010000000100000001", { kind: 9, kind_name: "모름", batt_missing: null }],
+ // 배터리 없음 의심 · 돌아옴 (12/2)
+ ["0105012C692D4F8000000258FFFFFFFFFFFFFFFF", { kind: 5, kind_name: "배터리 없음 의심", event_seq: 300, start_unix: 0x692D4F80, dur_s: 600, end_unix: 0x692D4F80 + 600, std_l: null, act_l: null, batt_missing: true }],
+ ["0106012D692D4F80000010A4FFFFFFFFFFFFFFFF", { kind: 6, kind_name: "배터리 돌아옴", event_seq: 301, start_unix: 0x692D4F80, dur_s: 4260, end_unix: 0x692D4F80 + 4260, std_l: null, act_l: null, batt_missing: false }]
 ].forEach(function (v) {
   var b = hexBytes(v[0]);
   var r = decodeUplink({ fPort: 9, bytes: b });

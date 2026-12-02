@@ -233,8 +233,20 @@ int main(int argc, char **argv)
         bad[0] = 1;
         bad[1] = 0;
         const bool k0 = !report_event_decode(bad, 20, &d);
-        bad[1] = 5;
-        ok("형식 2 · 종류 0 · 5 거부", v_bad && k0 && !report_event_decode(bad, 20, &d));
+        bad[1] = REPORT_EV_MAX + 1u;
+        ok("형식 2 · 종류 0 · 7 거부", v_bad && k0 && !report_event_decode(bad, 20, &d));
+        /* 배터리 없음 의심 (12/2): 종류 5 = 의심 중 · 6 = 돌아옴, 부피 칸은 뜻 없음(FFFFFFFF) */
+        const report_event_t g = {REPORT_EV_BATT_GONE, 0x0102, 1794819600u, 600u, NAN, NAN};
+        const uint8_t gw[20] = {1, 5, 0x01, 0x02, 0x6A, 0xFA, 0xC6, 0x10, 0, 0, 0x02, 0x58,
+                                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        report_event_encode(&g, eb);
+        ok("배터리 없음 의심(종류 5): 바이트 배치 · 풀면 같은 값 · 부피 NAN", memcmp(eb, gw, 20) == 0 && report_event_decode(eb, 20, &d) &&
+                                                                              d.kind == REPORT_EV_BATT_GONE && d.seq == 0x0102 &&
+                                                                              d.start_s == 1794819600u && d.dur_s == 600u &&
+                                                                              isnan(d.nm3) && isnan(d.m3));
+        eb[1] = REPORT_EV_BATT_BACK;
+        ok("배터리 돌아옴(종류 6)도 풂 · 종류 번호는 5 · 6 (서버와 약속)", report_event_decode(eb, 20, &d) && d.kind == 6u &&
+                                                                          REPORT_EV_BATT_GONE == 5u && REPORT_EV_MAX == 6u);
         uint16_t sq;
         ok("1분 보고로 보지 않음 (순번 엿보기 · 다시 보냄 비트 안 됨)", !report_peek_seq(want, 20, &sq) &&
                                                                       !report_set_resent(bad, 20));
@@ -267,6 +279,19 @@ int main(int argc, char **argv)
                 }
                 fprintf(vf, "|%u|%u|%u|%u|%u\n", cv[k].seq, cv[k].cooking, cv[k].depletions, cv[k].vent_minutes,
                         cv[k].leaks);
+            }
+            /* 이벤트 기록 — 배터리 없음 의심 · 돌아옴 (12/2): 16진|종류|순번|시작|길이|표준 원값|실제 원값 */
+            const report_event_t ev[2] = {{REPORT_EV_BATT_GONE, 300u, 1794819600u, 1200u, NAN, NAN},
+                                          {REPORT_EV_BATT_BACK, 301u, 1794819600u, 4260u, NAN, NAN}};
+            for (int k = 0; k < 2; k++) {
+                uint8_t evb[REPORT_EVENT_LEN];
+                report_event_encode(&ev[k], evb);
+                fprintf(vf, "E:");
+                for (size_t i = 0; i < REPORT_EVENT_LEN; i++) {
+                    fprintf(vf, "%02x", evb[i]);
+                }
+                fprintf(vf, "|%u|%u|%lu|%lu|%lu|%lu\n", (unsigned)ev[k].kind, (unsigned)ev[k].seq, (unsigned long)ev[k].start_s,
+                        (unsigned long)ev[k].dur_s, (unsigned long)REPORT_EV_NONE32, (unsigned long)REPORT_EV_NONE32);
             }
             fclose(vf);
         }

@@ -575,11 +575,16 @@ static int ev_srv(void *ctx, const char *req, char *out, int cap)
     return 0;
 }
 
+static void (*cap_pre)(void);                /* run_cap 이 걸음마다 먼저 부름 (없으면 NULL) — 12/2 배터리 없음 의심 시험 */
+
 /* run_ack 처럼 돌리되 모듈에 간 송신을 잡아 둠. fail 이면 송신마다 실패 소식 */
 static void run_cap(uint32_t secs, bool fail)
 {
     const uint32_t end = B.now + secs;
     while (B.now < end) {
+        if (cap_pre != NULL) {
+            cap_pre();
+        }
         F.nlog = 0;
         const uint32_t made = A.evt_made;
         const uint32_t ms = app_step(&A);
@@ -862,6 +867,165 @@ static void test_events(void)
     }
 }
 
+/* ---------- 배터리 없음 의심 (12/2, app.h APP_BATT_GONE_*) ---------- */
+static void sag_with_lte(void) { B.batt = lte_busy(&LT) ? 3350 : 4050; }   /* LTE 가 켜져 있는 동안 700 mV 꺼지는 약한 셀 */
+
+/* LoRa 로 나간 포트 9 기록 가운데 종류 kind 인 것의 수. 마지막 것을 *last 에 */
+static int ev_kind_n(uint8_t kind, report_event_t *last)
+{
+    int n = 0;
+    for (int i = 0; i < ev_n && i < EV_CAP; i++) {
+        report_event_t e;
+        if (ev_of_hex(ev_hex[i], &e) && e.kind == kind) {
+            n++;
+            if (last != NULL) {
+                *last = e;
+            }
+        }
+    }
+    return n;
+}
+
+static void test_batt_gone(void)
+{
+    printf("배터리 없음 의심 (12/2): 건강한 배터리 — LoRa 송신 · LTE 켜짐에 꺼져도 기록 없음\n");
+    chip_new();
+    fresh();
+    memset(&B, 0, sizeof(B));
+    fake_lte_new(&FL, &B.now);
+    lte_io_t lio;
+    fake_lte_io(&FL, &lio);
+    lte_init(&LT, &lio);
+    B.now = 1794819600u + 5u;
+    B.time_ok = true;
+    B.sensors_ok = true;
+    B.batt = 3800;
+    idle_gas();
+    boot();
+    app_set_keys(&A, DEV_EUI, APP_EUI, APP_KEY);
+    ev_join();
+    ev_n = p1_n = lte9_n = 0;
+    run_cap(4 * 60, false);
+    {
+        /* 매분 송신에 걸려 250 mV 씩 오르내림 (실제 기록은 20 mV 안 — 넉넉히 잡음) */
+        for (int i = 0; i < 20; i++) {
+            B.batt = (i % 2) ? 3550 : 3800;
+            run_cap(60, false);
+        }
+        ok("20분 동안 250 mV 오르내림 → 의심 없음 · 포트 9 기록 없음", !A.gone_on && A.gone_sets == 0u && ev_n == 0 && A.evt_made == 0u);
+        /* LTE 를 켜 둔 3분 동안 3.35 V 까지 700 mV 꺼졌다가 끄면 돌아옴 — 켜짐 · 꺼짐이 바뀐 사이는 안 견줌 */
+        FL.body_cb = ev_srv;
+        FL.body_ctx = NULL;
+        ok("(LTE 보낼 곳 넣기)", app_set_lte_link(&A, "h.example.com", "/lte/tok"));
+        cap_pre = sag_with_lte;
+        run_cap(2 * 60, false);
+        const uint32_t m0 = A.minute_lte_sent;
+        app_set_lte_keep(&A, true);
+        run_cap(4 * 60, false);
+        const bool was_up = lte_link_up(&LT) && A.minute_lte_sent > m0;
+        app_set_lte_keep(&A, false);
+        run_cap(4 * 60, false);
+        cap_pre = NULL;
+        report_t r;
+        ok("LTE 세션(700 mV 꺼짐 · 3–4분) 한 번 → 의심 없음", was_up && !lte_busy(&LT) && !A.gone_on && A.gone_sets == 0u && ev_n == 0 &&
+                                                              A.evt_made == 0u && lte9_n == 0);
+        ok("1분 보고는 그대로 34 B · 셀 4050 mV", last_report(&r) && r.batt_mv == 4050u && REPORT_LEN == 34u);
+    }
+
+    printf("배터리 없이 켬 (12/2 14:45–14:56 실제 기록) → 5번째 1분 측정에서 의심 · 포트 9 종류 5\n");
+    uint32_t t_set = 0;
+    uint16_t seq0 = 0;
+    {
+        static const uint16_t MV[] = {4170, 4130, 4140, 3270, 4170, 3080, 2500, 2500, 3980, 3380, 4170};
+        boot();                                     /* 배터리를 빼고 J_PV 만으로 다시 켜짐 — 판정은 처음부터 */
+        ev_join();
+        ok("(LTE 보낼 곳 다시 넣기)", app_set_lte_link(&A, "h.example.com", "/lte/tok"));
+        B.batt = MV[0];
+        run_cap(60, false);                         /* 켠 분은 1분 보고가 없음 — 다음 분 경계부터 한 번에 하나씩 잼 */
+        ev_n = 0;
+        seq0 = A.counter.evt_seq;
+        int at = -1;
+        bool off_seen = false;
+        for (int i = 0; i < 11; i++) {
+            B.batt = MV[i];
+            const uint32_t r0 = A.reports;
+            run_cap(60, false);
+            if (A.reports != r0 + 1u) {
+                at = -100;                          /* 한 번에 1분 보고 하나씩이어야 아래 셈이 맞음 */
+            }
+            if (A.gone_on && at == -1) {
+                at = i;
+                t_set = A.gone_unix;
+            }
+            off_seen = off_seen || A.batt_off;
+        }
+        printf("       (%d 번째 측정에서 의심 · 의심이 선 때 %lu)\n", at + 1, (unsigned long)t_set);
+        ok("5번째 측정(켠 뒤 5–6분)에서 의심 · 한 번만 섬", at == 4 && A.gone_on && A.gone_sets == 1u && A.gone_clears == 0u);
+        report_event_t e;
+        ok("LoRa 포트 9 로 종류 5 하나 · 시작 = 의심이 선 때 · 길이 0 · 부피 칸 없음(NAN)",
+           ev_kind_n(REPORT_EV_BATT_GONE, &e) == 1 && e.seq == seq0 && e.start_s == t_set && e.dur_s == 0u && isnan(e.nm3) && isnan(e.m3));
+        ring_rec_t rec;
+        report_event_t er;
+        ok("링에 포트 9 · 20 B · '보냄'", ring_ev(seq0, &rec, &er) && rec.len == 20u && rec.sent && er.kind == REPORT_EV_BATT_GONE);
+        ok("셀이 낮게 읽힌 분엔 전처럼 보내기 쉼(BATT_OFF)도 걸렸다가 풀림 — 그대로 둠", off_seen && !A.batt_off);
+        ok("로그로 알림", A.evt_made == 1u);
+    }
+
+    printf("의심이 이어지면 10분마다 다시 (시작 그대로 · 길이만 늘어남) — LTE 보고 연결로도 같은 줄\n");
+    {
+        lte9_n = 0;
+        app_set_lte_keep(&A, true);
+        for (int i = 0; i < 22; i++) {
+            B.batt = (i % 2) ? 4170 : 3400;         /* 3.25 V 위라 보내기는 안 쉼 */
+            run_cap(60, false);
+        }
+        report_event_t e;
+        const int n5 = ev_kind_n(REPORT_EV_BATT_GONE, &e);
+        printf("       (LoRa 종류 5: %d개 · 마지막 길이 %lu s · LTE 줄 %d)\n", n5, (unsigned long)e.dur_s, lte9_n);
+        ok("LoRa 로 종류 5 가 3개 (처음 + 10분 · 20분)", n5 == 3 && A.gone_on && A.gone_sets == 1u);
+        ok("마지막 것: 시작 그대로 · 길이 20분 (±30 s) · 순번 이어짐", e.start_s == t_set && e.dur_s >= 1170u && e.dur_s <= 1230u &&
+                                                                       e.seq == (uint16_t)(seq0 + 2u));
+        report_event_t el;
+        ok("LTE 로도 한 줄씩 (연결이 열린 뒤 만든 것) · LoRa 와 같은 바이트", lte_link_up(&LT) && lte9_n >= 1 && ev_of_hex(lte9_last, &el) &&
+                                                                              el.kind == REPORT_EV_BATT_GONE && el.start_s == t_set &&
+                                                                              el.seq == e.seq && el.dur_s == e.dur_s);
+    }
+
+    printf("배터리를 다시 꽂음 → 잔잔한 분 10번 뒤 저절로 풀림 · 종류 6 한 번\n");
+    {
+        const int l0 = lte9_n;
+        B.batt = 3700;
+        int n = 0;
+        while (A.gone_on && n < 20) {
+            run_cap(60, false);
+            n++;
+        }
+        const uint32_t t_clear = B.now;
+        run_cap(60, false);
+        report_event_t e;
+        printf("       (꽂은 뒤 %d 분에 풀림)\n", n);
+        ok("11분 안에 풀림 (꽂은 분은 뜀이라 안 셈)", !A.gone_on && n >= 10 && n <= 11 && A.gone_clears == 1u);
+        ok("LoRa 포트 9 종류 6 하나 · 시작 = 의심이 선 때 · 끝 = 풀린 때", ev_kind_n(REPORT_EV_BATT_BACK, &e) == 1 && e.start_s == t_set &&
+                                                                           e.start_s + e.dur_s <= t_clear && e.start_s + e.dur_s + 70u > t_clear &&
+                                                                           e.seq == (uint16_t)(A.counter.evt_seq - 1u));
+        report_event_t el;
+        /* 풀리기 전 10분 사이에 종류 5 가 한 번 더 나갈 수 있음 — 마지막 줄이 종류 6 */
+        ok("LTE 로도 종류 6 한 줄 (마지막 줄)", lte9_n > l0 && lte9_n <= l0 + 2 && ev_of_hex(lte9_last, &el) &&
+                                               el.kind == REPORT_EV_BATT_BACK && el.seq == e.seq && el.dur_s == e.dur_s);
+        const int n5 = ev_kind_n(REPORT_EV_BATT_GONE, NULL);
+        const uint32_t made = A.evt_made;
+        run_cap(25 * 60, false);
+        ok("그 뒤 25분 잔잔 → 더 안 냄 (다시 내기도 멈춤)", A.evt_made == made && ev_kind_n(REPORT_EV_BATT_GONE, NULL) == n5 &&
+                                                            ev_kind_n(REPORT_EV_BATT_BACK, NULL) == 1 && !A.gone_on);
+        app_set_lte_keep(&A, false);
+        run_cap(90, false);
+        FL.body_cb = NULL;
+        const uint16_t es = A.counter.evt_seq;
+        boot();
+        ok("다시 켜도 이벤트 순번 이어짐 (링 끝이 종류 6 이어도) · 의심은 처음부터", A.counter.evt_seq == es && !A.gone_on && !A.gone.gone);
+        ev_join();
+    }
+}
 
 /* ---------- 받은 순번 알림 · 7일 다시 보내기 · LTE 한 시간 묶음 (12/1) ---------- */
 #define SQ_MAX 8192
@@ -3684,6 +3848,7 @@ int main(int argc, char **argv)
 
 
     test_events();
+    test_batt_gone();
     test_ack_fix();
     test_ota_c();
 

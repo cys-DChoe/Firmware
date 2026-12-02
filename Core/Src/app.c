@@ -13,6 +13,7 @@ static void ota_work(app_t *a);
 static bool ota_put_lte(app_t *a, const uint8_t *b, size_t n);
 static void ota_lora_end(app_t *a, bool ok);
 static void evt_drain(app_t *a, uint32_t now);
+static void gone_work(app_t *a, uint32_t now);
 
 static void say(app_t *a, const char *m)
 {
@@ -1141,6 +1142,12 @@ static void build_report(app_t *a, const meter_minute_t *mm, uint32_t now, repor
     a->sdp_sum = a->probe_sum = a->box_sum = 0.0;
     a->sdp_n = a->probe_n = a->box_n = 0u;
     const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
+    {
+        /* 배터리 없음 의심 (12/2): 이 1분 측정을 판정에 넣음 — 기록은 do_minute 의 gone_work 가 냄 */
+        static const batt_gone_cfg_t GONE = {APP_BATT_GONE_JUMP_MV, APP_BATT_GONE_QUIET_MV, APP_BATT_GONE_WINDOW,
+                                             APP_BATT_GONE_JUMPS, APP_BATT_GONE_CLEAR_N};
+        (void)batt_gone_step(&a->gone, &GONE, mv, a->lte != NULL && lte_busy(a->lte));
+    }
     if (mv != 0u) {
         a->batt_flags = report_battery_flags(mv, a->batt_flags);
         f |= a->batt_flags;
@@ -1175,6 +1182,7 @@ static void do_minute(app_t *a, uint32_t now)
     evt_drain(a, now);                  /* 방출 · 누설은 분 경계에서 끝남 — 순번을 이 분 누적 저장에 같이 넣음 */
     report_t r;
     build_report(a, &mm, now, &r);
+    gone_work(a, now);                  /* 배터리 없음 의심 (12/2) — 이벤트 순번을 이 분 누적 저장에 같이 넣음 */
     {
         /* 보드에서 값을 바로 보게 1분마다 한 줄 (보드 오면 2 · 4 · 7단계) */
         char m[384];                    /* 보통 250 B, 값이 다 커도 320 B 안 (11/24 SDP810 · DS18B20 · 영점, 12/1 실제 부피 · 함체 온도) */
@@ -1295,51 +1303,98 @@ static bool send_ram(app_t *a)
 
 /* ── 이벤트 기록 (포트 9, app.h APP_EVT_PORT · 12/1 유섭님) ── */
 
-/* 계산 모듈에서 끝난 이벤트를 꺼내 묶고 → LTE 한 줄(열려 있으면) → 링에 넣고 보낼 줄에 */
+/* 이벤트 기록 하나를 묶고 → LTE 한 줄(열려 있으면) → 링에 넣고 보낼 줄에. 순번은 여기서 매김 (e->seq 를 채움) */
+static void evt_put(app_t *a, report_event_t *e)
+{
+    static const char *const KIND[] = {"?", "조리", "고갈", "방출", "누설", "배터리 없음 의심", "배터리 돌아옴"};
+    e->seq = a->counter.evt_seq++;
+    uint8_t b[REPORT_EVENT_LEN];
+    report_event_encode(e, b);
+    a->evt_made++;
+    char msg[128];
+    int n = snprintf(msg, sizeof(msg), "이벤트 #%u %s: 시작 %lu · %lu s", (unsigned)e->seq,
+                     KIND[e->kind <= REPORT_EV_MAX ? e->kind : 0u], (unsigned long)e->start_s, (unsigned long)e->dur_s);
+    if (n > 0 && (size_t)n < sizeof(msg) && !(isnan(e->nm3) && isnan(e->m3))) {
+        snprintf(msg + n, sizeof(msg) - (size_t)n, " · %.4f Nm3 · %.4f m3", e->nm3, e->m3);   /* 배터리 기록(5 · 6)엔 부피 없음 */
+    }
+    say(a, msg);
+    if (a->lte != NULL && lte_link_up(a->lte)) {
+        /* LTE 쪽은 줄마다 받았다는 표시가 없어 '보냄' 표시 · 다시 보내기는 LoRa 기준 (서버가 순번으로 합침) */
+        char line[16 + 3 + 2 * REPORT_EVENT_LEN + 1];
+        hex(a->settings.dev_eui, 8, line);
+        line[16] = ',';
+        line[17] = (char)('0' + APP_EVT_PORT);
+        line[18] = ',';
+        hex(b, REPORT_EVENT_LEN, line + 19);
+        if (lte_link_put(a->lte, line, 19u + 2u * REPORT_EVENT_LEN)) {
+            a->evt_lte_sent++;
+        }
+    }
+    flash_on(a, true);
+    uint32_t seq;
+    if (ring_append_rec(a->ring, APP_EVT_PORT, b, REPORT_EVENT_LEN, &seq) == RING_OK) {
+        if (a->evt_fresh_n >= APP_EVT_FRESH) {
+            /* 줄이 차면 가장 오래된 것을 뺌 — 링에 '안 보냄'으로 남아 다시 보내기로 감 */
+            memmove(&a->evt_fresh[0], &a->evt_fresh[1], (APP_EVT_FRESH - 1u) * sizeof(a->evt_fresh[0]));
+            a->evt_fresh_n--;
+        }
+        a->evt_fresh[a->evt_fresh_n++] = seq;
+    } else {
+        say(a, "이벤트 기록 저장 실패");
+    }
+    flash_on(a, false);
+}
+
+/* 계산 모듈에서 끝난 이벤트를 꺼내 이벤트 기록으로 */
 static void evt_drain(app_t *a, uint32_t now)
 {
-    static const char *const KIND[] = {"?", "조리", "고갈", "방출", "누설"};
     meter_ev_t m;
     while (meter_event_pop(&a->meter, &m)) {
         report_event_t e;
         e.kind = m.kind;
-        e.seq = a->counter.evt_seq++;
         e.start_s = evt_unix(a, now, m.start_clk);
         e.dur_s = (uint32_t)lround(m.dur_s);
         e.nm3 = m.nm3;
         e.m3 = m.m3;
-        uint8_t b[REPORT_EVENT_LEN];
-        report_event_encode(&e, b);
-        a->evt_made++;
-        char msg[128];
-        snprintf(msg, sizeof(msg), "이벤트 #%u %s: 시작 %lu · %lu s · %.4f Nm3 · %.4f m3", (unsigned)e.seq,
-                 KIND[m.kind <= 4u ? m.kind : 0u], (unsigned long)e.start_s, (unsigned long)e.dur_s, e.nm3, e.m3);
-        say(a, msg);
-        if (a->lte != NULL && lte_link_up(a->lte)) {
-            /* LTE 쪽은 줄마다 받았다는 표시가 없어 '보냄' 표시 · 다시 보내기는 LoRa 기준 (서버가 순번으로 합침) */
-            char line[16 + 3 + 2 * REPORT_EVENT_LEN + 1];
-            hex(a->settings.dev_eui, 8, line);
-            line[16] = ',';
-            line[17] = (char)('0' + APP_EVT_PORT);
-            line[18] = ',';
-            hex(b, REPORT_EVENT_LEN, line + 19);
-            if (lte_link_put(a->lte, line, 19u + 2u * REPORT_EVENT_LEN)) {
-                a->evt_lte_sent++;
-            }
-        }
-        flash_on(a, true);
-        uint32_t seq;
-        if (ring_append_rec(a->ring, APP_EVT_PORT, b, REPORT_EVENT_LEN, &seq) == RING_OK) {
-            if (a->evt_fresh_n >= APP_EVT_FRESH) {
-                /* 줄이 차면 가장 오래된 것을 뺌 — 링에 '안 보냄'으로 남아 다시 보내기로 감 */
-                memmove(&a->evt_fresh[0], &a->evt_fresh[1], (APP_EVT_FRESH - 1u) * sizeof(a->evt_fresh[0]));
-                a->evt_fresh_n--;
-            }
-            a->evt_fresh[a->evt_fresh_n++] = seq;
-        } else {
-            say(a, "이벤트 기록 저장 실패");
-        }
-        flash_on(a, false);
+        evt_put(a, &e);
+    }
+}
+
+/* ── 배터리 없음 의심 (app.h APP_BATT_GONE_*, 12/2 유섭님) ── */
+
+/* 종류 5(의심 중) · 6(돌아옴) 이벤트 기록 하나: 시작 = 의심이 선 때, 길이 = 그때부터 지금까지. 부피 칸은 뜻 없음(0xFFFFFFFF) */
+static void gone_event(app_t *a, uint8_t kind)
+{
+    report_event_t e;
+    e.kind = kind;
+    e.start_s = a->gone_unix;
+    e.dur_s = a->up_s - a->gone_up_s;
+    e.nm3 = NAN;
+    e.m3 = NAN;
+    evt_put(a, &e);
+}
+
+/* 1분마다 (build_report 가 잰 셀을 판정에 넣은 뒤): 의심이 서면 기록 하나 · 이어지면 REPEAT_S 마다 하나 · 풀리면 '돌아옴' 하나 */
+static void gone_work(app_t *a, uint32_t now)
+{
+    /* 의심이 선 뒤 REPEAT_S 가 몇 번 지났나 (+30 s: 1분마다 보므로 분 경계가 몇 초 이르거나 늦어도 같은 분에 냄) */
+    const uint32_t due = a->gone_on ? (a->up_s - a->gone_up_s + 30u) / APP_BATT_GONE_REPEAT_S : 0u;
+    if (a->gone.gone && !a->gone_on) {
+        a->gone_on = true;
+        a->gone_unix = now;
+        a->gone_up_s = a->up_s;
+        a->gone_reps = 1u;
+        a->gone_sets++;
+        say(a, "전원: 배터리 없음 의심 — 1분 사이 셀 전압이 크게 뜀 (J_BAT 확인)");
+        gone_event(a, REPORT_EV_BATT_GONE);
+    } else if (a->gone.gone && due >= a->gone_reps) {
+        a->gone_reps = due + 1u;
+        gone_event(a, REPORT_EV_BATT_GONE);         /* 아직 의심 중 — 서버가 마지막으로 본 때를 고침 */
+    } else if (!a->gone.gone && a->gone_on) {
+        a->gone_on = false;
+        a->gone_clears++;
+        say(a, "전원: 배터리 돌아옴 — 셀 전압이 다시 잔잔함");
+        gone_event(a, REPORT_EV_BATT_BACK);
     }
 }
 
@@ -1468,6 +1523,9 @@ static void time_sync(app_t *a, uint32_t now)
         a->next_led_s += d;
         a->next_evt_s += d;                 /* 이벤트 다시 보내기도 (12/1 검수 c 작은 것) */
         a->off_since += d;
+        if (a->gone_on) {
+            a->gone_unix += d;              /* 배터리 없음 의심 시작도 (길이는 up_s 로 재서 그대로, 12/2) */
+        }
         a->cnt_last_s += d;
         a->next_cnt_try_s += d;
         if (a->live_next_s != 0u) {
@@ -2066,7 +2124,11 @@ static void led_tick(app_t *a, uint32_t now)
         return;
     }
     a->next_led_s = now + APP_LED_PERIOD_S;
+#ifdef LTE_ONLY
+    const bool lora_bad = false;            /* 시험 빌드: LoRa 를 안 씀 (12/2) */
+#else
     const bool lora_bad = !a->settings.keys_set || a->rak == NULL || !a->lora_ready || !a->rak->joined || a->tx_failed;
+#endif
     a->led_state = a->board_bad                    ? APP_LED_BOARD
                    : a->store_failed               ? APP_LED_STORE
                    : (!a->read_ok || (a->baro_held && !a->no_baro)) ? APP_LED_SENSOR

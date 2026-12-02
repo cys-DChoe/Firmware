@@ -14,7 +14,7 @@ tests/host/run.sh 가 C 가 묶은 값을 이걸로 풀어 맞는지 확인함.
     python3 tools/report_decode.py --cal 01...     # 포트 4 교정값 보고 풀기 (11/24)
     python3 tools/report_decode.py --live 01...    # 포트 5 빠른 보고 풀기 (11/30, 벤치 빌드)
     python3 tools/report_decode.py --lte 01...     # 포트 2 LTE 시험 결과 풀기
-    python3 tools/report_decode.py --event 01...   # 포트 9 이벤트 기록 풀기 (12/1)
+    python3 tools/report_decode.py --event 01...   # 포트 9 이벤트 기록 풀기 (12/1 · 12/2 배터리 없음 의심 종류 5 · 6)
     python3 tools/report_decode.py --event-selftest  # 이벤트 기록 손으로 만든 벡터 대조 (12/1)
 """
 import struct
@@ -177,14 +177,22 @@ def decode_cal(buf: bytes) -> dict:
 EVENT_PORT = 9          # 이벤트 기록 (12/1 유섭님) — 포트 8 은 Nucleo 벤치 기본 포트라 피함
 EVENT_FMT = ">BBHIIII"  # 형식 · 종류 · 이벤트 순번 · 시작 Unix 초 · 길이 초 · 표준 부피 0.1 L · 실제 부피 0.1 L
 EVENT_LEN = struct.calcsize(EVENT_FMT)     # 20 B
-EVENT_KINDS = {1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설"}
+EVENT_KINDS = {1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설", 5: "배터리 없음 의심", 6: "배터리 돌아옴"}
+# 배터리 없음 의심 (12/2 유섭님 — 펌웨어 Core/Inc/app.h APP_BATT_GONE_* · report.h): J_BAT 에 배터리가 없고 태양 · 5 V 만 있을 때
+# 충전 칩이 BATT 선을 혼자 흔들어 셀이 4.17 V 로 읽히다 뚝 떨어지는 것을 계량기가 1분 측정의 뜀으로 알아챔.
+#   종류 5 = 의심 중: 의심이 선 때 하나 + 풀릴 때까지 10분마다 하나 (시작 = 의심이 선 때 그대로, 길이 = 그때부터 지금까지)
+#   종류 6 = 풀림(배터리 돌아옴): 한 번 (시작 = 그 의심이 선 때, 길이 = 의심이 이어진 시간)
+# 부피 두 칸은 0xFFFFFFFF (뜻 없음 → None). 1분 보고(포트 1) 34 B · 상태 비트는 안 바뀜.
+EV_BATT_GONE = 5
+EV_BATT_BACK = 6
 EVENT_OVER = 0xFFFFFFFF  # 부피가 넘침
 
 
 def decode_event(buf: bytes) -> dict:
     """포트 9 이벤트 기록 (20 B, 형식 1): 이벤트가 끝날 때 하나. 끝 = 시작 + 길이.
     부피는 0.1 L 단위 (표준 = Nm³ × 10000, 실제 = m³ × 10000), 넘치면 0xFFFFFFFF → None.
-    모르는 종류는 거부하지 않고 '모름' 으로 (펌웨어가 종류를 늘려도 기록은 남게)."""
+    모르는 종류는 거부하지 않고 '모름' 으로 (펌웨어가 종류를 늘려도 기록은 남게).
+    batt_missing: 종류 5(배터리 없음 의심) 면 True · 6(배터리 돌아옴) 이면 False · 다른 종류는 None (12/2)."""
     if len(buf) != EVENT_LEN:
         raise ValueError(f"길이가 {len(buf)} 바이트임 ({EVENT_LEN} 여야 함)")
     ver, kind, eseq, start, dur, std, act = struct.unpack(EVENT_FMT, buf)
@@ -193,7 +201,8 @@ def decode_event(buf: bytes) -> dict:
     return {"kind": kind, "kind_name": EVENT_KINDS.get(kind, "모름"), "event_seq": eseq,
             "start_unix": start, "dur_s": dur, "end_unix": start + dur,
             "std_l": None if std == EVENT_OVER else std / 10.0,     # 표준상태 L (Nm³ × 1000)
-            "act_l": None if act == EVENT_OVER else act / 10.0}     # 실제 L
+            "act_l": None if act == EVENT_OVER else act / 10.0,     # 실제 L
+            "batt_missing": {EV_BATT_GONE: True, EV_BATT_BACK: False}.get(kind)}
 
 
 # 표 (COMMON.md 이벤트 기록) 를 보고 손으로 만든 16진 — decode_event 와 따로 씀
@@ -201,7 +210,15 @@ EVENT_VECTORS = [
     # 조리 · 순번 258 · 시작 0x692D4F80 · 300 s · 표준 3000 (300.0 L) · 실제 3100 (310.0 L)
     ("0101" "0102" "692D4F80" "0000012C" "00000BB8" "00000C1C",
      {"kind": 1, "kind_name": "조리", "event_seq": 258, "start_unix": 0x692D4F80, "dur_s": 300,
-      "end_unix": 0x692D4F80 + 300, "std_l": 300.0, "act_l": 310.0}),
+      "end_unix": 0x692D4F80 + 300, "std_l": 300.0, "act_l": 310.0, "batt_missing": None}),
+    # 배터리 없음 의심 (12/2) · 순번 300 · 의심이 선 지 600 s · 부피 칸 없음
+    ("0105" "012C" "692D4F80" "00000258" "FFFFFFFF" "FFFFFFFF",
+     {"kind": 5, "kind_name": "배터리 없음 의심", "event_seq": 300, "start_unix": 0x692D4F80, "dur_s": 600,
+      "end_unix": 0x692D4F80 + 600, "std_l": None, "act_l": None, "batt_missing": True}),
+    # 배터리 돌아옴 (12/2) · 순번 301 · 같은 시작 · 71분 이어졌음
+    ("0106" "012D" "692D4F80" "000010A4" "FFFFFFFF" "FFFFFFFF",
+     {"kind": 6, "kind_name": "배터리 돌아옴", "event_seq": 301, "start_unix": 0x692D4F80, "dur_s": 4260,
+      "end_unix": 0x692D4F80 + 4260, "std_l": None, "act_l": None, "batt_missing": False}),
     # 누설 · 순번 FFFF (마지막) · 하루 · 둘 다 넘침
     ("0104" "FFFF" "692D4F80" "00015180" "FFFFFFFF" "FFFFFFFF",
      {"kind": 4, "kind_name": "계량기 뒤 누설", "event_seq": 65535, "dur_s": 86400, "std_l": None, "act_l": None}),
@@ -213,7 +230,7 @@ EVENT_VECTORS = [
      {"kind": 3, "kind_name": "방출", "event_seq": 32768, "start_unix": 0xFFFFFFF0, "dur_s": 15,
       "end_unix": 0xFFFFFFFF, "std_l": 0.1, "act_l": 429496729.4}),
     # 모르는 종류 9 — 받되 '모름'
-    ("0109" "0001" "00000001" "00000001" "00000001" "00000001", {"kind": 9, "kind_name": "모름"}),
+    ("0109" "0001" "00000001" "00000001" "00000001" "00000001", {"kind": 9, "kind_name": "모름", "batt_missing": None}),
 ]
 EVENT_BAD = [
     "0101" "0102" "692D4F80" "0000012C" "00000BB8" "000C1C",        # 19 B

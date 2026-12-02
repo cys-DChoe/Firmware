@@ -17,3 +17,33 @@ uint16_t batt_cell_mv(uint16_t raw, uint32_t vdda_mv, int16_t cal_offset_mv)
     }
     return mv > 65535 ? 65535u : (uint16_t)mv;
 }
+
+bool batt_gone_step(batt_gone_t *g, const batt_gone_cfg_t *c, uint16_t mv, bool load)
+{
+    if (mv == 0u) {
+        return g->gone;
+    }
+    /* LTE 가 켜지거나 꺼진 사이의 차는 안 견줌 — 셀이 낮을 때 LTE 짐으로 꺼졌다 돌아오는 폭을 뜀으로 세지 않게 */
+    const bool cmp = g->prev_mv != 0u && g->prev_load == load;
+    const uint16_t d = !cmp ? 0u : (uint16_t)(mv > g->prev_mv ? mv - g->prev_mv : g->prev_mv - mv);
+    g->prev_mv = mv;
+    g->prev_load = load;
+    g->hist = (uint8_t)((g->hist << 1) | ((cmp && d >= c->jump_mv) ? 1u : 0u));   /* 안 견준 분도 한 칸 — 창은 분 수 */
+    if (cmp) {
+        g->quiet_n = d > c->quiet_mv ? 0u : (uint8_t)(g->quiet_n < 255u ? g->quiet_n + 1u : 255u);
+    }
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < c->window && i < 8u; i++) {
+        n = (uint8_t)(n + ((g->hist >> i) & 1u));
+    }
+    if (!g->gone) {
+        if (n >= c->jumps) {
+            g->gone = true;
+            g->quiet_n = 0;
+        }
+    } else if (g->quiet_n >= c->clear_n) {
+        g->gone = false;
+        g->hist = 0;                        /* 풀린 뒤엔 새로 셈 */
+    }
+    return g->gone;
+}
