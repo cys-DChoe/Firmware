@@ -8,7 +8,7 @@
  *   켜는 동안은 셀이 3.6 V 이상일 때만 (부르는 쪽이 확인)
  *
  * 한 번에 오래 막지 않도록 단계로 나눔: lte_start() 뒤 lte_step() 을 1 s 마다 부르면 됨.
- * 명령 하나는 최대 1 s 기다리고, 긴 기다림(켜짐 · 가입 · 꺼짐)은 부르는 쪽이 주는 초로 잼(Stop 중 HAL 틱 멈춤).
+ * 명령 하나는 최대 1 s 기다리고(한 걸음에 명령 여러 개 — 최악 LTE_S_MODE 의 AT · ATE0 · CMEE + 읽기 · 쓰기 · 읽기 약 5.5 s, 워치독 30 s 안), 긴 기다림(켜짐 · 가입 · 꺼짐)은 부르는 쪽이 주는 초로 잼(Stop 중 HAL 틱 멈춤).
  * 그 초는 "켜진 뒤 흐른 초"처럼 뛰지 않는 것이어야 함 — RTC 시각을 그대로 주면 망 시각으로 시계를 맞출 때
  * 기다림이 한꺼번에 끝나, 꺼지는 중인 모듈에 PWRKEY 를 눌러 다시 켤 수 있음 (11/17 검수).
  * 그동안 측정 · LoRa 는 그대로 돎. */
@@ -24,6 +24,7 @@
 #define LTE_IO_S            5u      /* VDDIO2 준비를 기다림 */
 #define LTE_AT_S            15u     /* "AT" 대답을 기다림 */
 #define LTE_SIM_S           10u
+#define LTE_MODE_S          10u     /* 망 검색을 LTE 만으로 맞추기 — 안 되면 1 s 마다 다시, 이만큼까지 (12/3) */
 #define LTE_REG_S           180u    /* 망 등록을 기다림 [가정 — 현장에서 다시 정함] */
 #define LTE_OFF_S           35u     /* 꺼짐을 기다림 (데이터시트 30 s 쯤) */
 #define LTE_CMD_MS          1000u
@@ -71,6 +72,7 @@ typedef enum {
     LTE_R_LEFT_ON,          /* 시키지 않았는데 켜져 있어서 끔 (MCU 만 다시 켜진 뒤 · 지난번에 못 끔) */
     LTE_R_LOW_BATT,         /* 셀이 낮아 시험 안 함 (부르는 쪽이 채움 — 서버가 '안 함'과 '못 함'을 구분하게) */
     LTE_R_DROPPED,          /* 하는 도중에 모듈이 꺼짐 (STATUS 낮아짐 — 전원 · 셀 문제 의심) */
+    LTE_R_NO_LTE_ONLY,      /* 망 검색을 LTE 만으로 못 맞춤 — 2G 송신을 막으려고 붙지 않고 끔 (12/3) */
 } lte_code_t;
 
 typedef enum {
@@ -105,9 +107,11 @@ typedef struct {
     char ip[16];            /* 받은 IP (로그용) */
     uint16_t rej;           /* 망이 붙기를 거절한 사유 (+CEREG reject_cause, 0 = 없음 · 모름) */
     bool apn_reset;         /* 이번에 1번 연결 설정의 APN 을 비움 */
+    bool mode_set;          /* 이번에 망 검색을 LTE 만으로 바꿔 씀 (전엔 자동 · 2G 포함이었음) */
+    bool mode_ok;           /* 이번에 망 검색이 LTE 만인 것을 확인함 */
     uint16_t link_err;      /* 보고 연결: 오류 번호 (lte_data_t 설명) */
     uint8_t link_reopens;   /* 보고 연결: 다시 연 횟수 */
-    uint8_t reg;            /* 등록 상태: 1 = 집 망, 5 = 로밍, 2 = 찾는 중, 3 = 거절, 0 = 안 찾음 (+CEREG, 안 되면 +CREG 2G) */
+    uint8_t reg;            /* 등록 상태: 1 = 집 망, 5 = 로밍, 2 = 찾는 중, 3 = 거절, 0 = 안 찾음 (+CEREG — LTE 만, 2G +CREG 는 안 봄 12/3) */
     uint8_t csq;            /* +CSQ rssi 0–31 (99 = 모름) — dBm = −113 + 2 × csq */
     char oper[20];          /* +COPS 이름 */
     uint16_t secs;          /* 켜서 끌 때까지 */
@@ -126,7 +130,7 @@ typedef struct {
 
 typedef enum {
     LTE_S_IDLE = 0,
-    LTE_S_PRESS, LTE_S_WAIT_STATUS, LTE_S_IO, LTE_S_AT, LTE_S_SIM, LTE_S_REG, LTE_S_INFO,
+    LTE_S_PRESS, LTE_S_WAIT_STATUS, LTE_S_IO, LTE_S_AT, LTE_S_MODE, LTE_S_SIM, LTE_S_REG, LTE_S_INFO,
     LTE_S_QPOWD, LTE_S_WAIT_OFF, LTE_S_KEY_OFF, LTE_S_RESET,
     LTE_S_APN, LTE_S_ACT_WAIT, LTE_S_PING_WAIT, LTE_S_DEACT_WAIT,
     LTE_S_TLS_CFG, LTE_S_TLS_WAIT, LTE_S_LINK,
@@ -148,6 +152,7 @@ typedef struct {
     bool link_evt;                  /* 연결이 막 열림 — res 에 결과 (부르는 쪽이 읽고 지움) */
     bool rx_pending, closed, pdp_lost, was_up;
     bool act_reused;                /* 데이터 연결이 이미 열려 있어 그대로 씀 (MCU 만 다시 켜짐) — TLS 소켓도 남아 있을 수 있어 한 번 닫고 엶 */
+    uint8_t mode_tries;             /* LTE_S_MODE 에서 해 본 횟수 (로그 · 시험용) */
     uint8_t open_fails, http_bad_run;
     uint16_t awaiting;              /* 보냈는데 아직 대답을 못 받은 POST 수 */
     uint16_t link_last_http;
@@ -198,3 +203,4 @@ const char *lte_data_name(lte_data_t d);
 
 /* 아래는 맥 시험용으로 드러내 둠 */
 int lte_cmd(lte_t *l, const char *cmd, const char *want, char *val, size_t val_len, uint32_t timeout_ms);
+int lte_scan_mode_of(const char *v);   /* "+QCFG: " 뒤 글 → nwscanmode 값 (못 읽으면 −1) */

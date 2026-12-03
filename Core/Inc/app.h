@@ -86,6 +86,11 @@
 #define APP_PATH_LORA        0x01u
 #define APP_PATH_LTE         0x02u
 #define APP_LTE_LINK_RETRY_S 300u
+/* 망 검색을 LTE 만으로 못 맞춰(LTE 결과 10) 끈 뒤 다시 켜기까지 (12/3 검수 b-1): 켤 때마다 모듈은 저장된 값(자동 = 2G 포함)으로
+ * 스스로 망을 찾기 시작하므로 실패가 이어지면 2G 틈을 되풀이해 줌 → 30분부터 두 배씩, 하루까지. 맞추면 처음으로.
+ * 그동안 보고 연결 · 한 시간 묶음 모두 안 켬 (명령 02 LTE 시험은 사람이 시킨 것이라 받음). LED 는 빨강 1번(통신) */
+#define APP_LTE_MODE_WAIT_S     1800u
+#define APP_LTE_MODE_WAIT_MAX_S 86400u
 /* 원격 갱신 (12/1, 빌드 옵션 OTA_ENABLE 일 때만 켜짐 — 한 번 받는 데 LTE 데이터 약 0.4 MB)
  *   설정 명령 07 판4 길이3 보드1 (큰 쪽 먼저): 이 판을 LTE 로 받아라. LoRa 내려받기(포트 10) 또는 LTE 대답 본문의 "C,<hex>,<CRC-16 4 hex>" 줄로 옴
  *   (LTE 명령 줄은 07 만 받음). 판 번호 = 빌드 시각, 지금 판보다 새 판만 받음.
@@ -357,6 +362,8 @@ typedef struct {
     uint32_t cnt_reports;       /* 보내진 횟수 보고 수 (로그 · 시험용) */
     lte_result_t lte_last;
     uint32_t lte_refused;       /* 셀이 낮아 안 한 횟수 */
+    uint8_t lte_mode_fails;     /* 망 검색을 LTE 만으로 못 맞춘 횟수 — 이어진 것만 (맞추면 0) */
+    uint32_t lte_mode_next_s;   /* 그 뒤 이때(up_s)까지 LTE 를 안 켬 */
     uint32_t next_lte_guard;    /* up_s 기준 */
     uint32_t lte_left_on;       /* 켜진 채 발견해서 끈 횟수 */
     bool fresh_pending;         /* 방금 만든 보고를 아직 안 보냄 */

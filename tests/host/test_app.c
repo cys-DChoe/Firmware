@@ -43,6 +43,7 @@ typedef struct {
     int probe_logs;             /* "DS18B20:" 로 시작하는 로그 수 */
     char probe_log[160];
     char minute_log[420];
+    int mode_set_logs, mode_fail_logs;   /* "LTE: 망 검색을 LTE 만으로 바꿔 씀" · "… 못 맞춤" 로그 수 (12/3) */
 } board_t;
 
 static board_t B;
@@ -81,6 +82,12 @@ static void b_log(void *ctx, const char *m)
     if (strncmp(m, "1분 #", strlen("1분 #")) == 0) {
         b->minute_logs++;
         snprintf(b->minute_log, sizeof(b->minute_log), "%s", m);
+    }
+    if (strstr(m, "LTE 만으로 바꿔 씀") != NULL) {
+        b->mode_set_logs++;
+    }
+    if (strstr(m, "LTE 만으로 못 맞춤") != NULL) {
+        b->mode_fail_logs++;
     }
     if (strncmp(m, "DS18B20:", strlen("DS18B20:")) == 0) {
         b->probe_logs++;
@@ -1413,6 +1420,52 @@ static void test_ack_fix(void)
 }
 
 /* ---------- LoRa 세션 잃음 · 시각 맞춤 꼬임 (12/3 검수 3 · 4번) ---------- */
+/* 12/3 검수 b: 망 검색을 LTE 만으로 못 맞춤 → 간격을 늘려 다시 · LED · 로그 · 맞추면 처음으로 */
+static void test_lte_mode_fail(void)
+{
+    printf("LTE 만 설정 실패: 다시 켜는 간격을 30분부터 두 배씩 · LED 빨강 1번 · 맞추면 처음으로 (12/3 검수 b-1 · 2 · 4)\n");
+    {
+        sq_boot();
+        B.mode_set_logs = B.mode_fail_logs = 0;
+        FL.scan_reject = true;                  /* nwscanmode 쓰기를 모듈이 거절 */
+        ok("LTE 보낼 곳", app_set_lte_link(&A, "h.example.com", "/lte/tok"));
+        app_set_lte_keep(&A, true);             /* 보고 연결을 늘 열어 두는 판 (LTE_MINUTE) — 전엔 5분마다 다시 켰음 */
+        const uint32_t st0 = A.lte_link_starts;
+        const int p20 = SQ.port2;
+        sq_run(3 * 3600);
+        printf("       (3시간: 켬 %lu번 · 실패 이어짐 %u · 로그 %d · 포트 2 %d)\n", (unsigned long)(A.lte_link_starts - st0),
+               (unsigned)A.lte_mode_fails, B.mode_fail_logs, SQ.port2 - p20);
+        ok("3시간에 3번만 켬 (0 · 30 · 90분 — 5분마다면 36번)", A.lte_link_starts - st0 == 3u && A.lte_mode_fails == 3u);
+        ok("실패마다 로그 한 줄 · 결과 코드 10 을 LoRa 포트 2 로 올림", B.mode_fail_logs == 3 && SQ.port2 - p20 == 3 &&
+           A.lte_last.code == LTE_R_NO_LTE_ONLY);
+        ok("LED: 가입 · 송신은 정상이어도 빨강 1번 (통신)", A.led_state == APP_LED_LORA);
+        ok("그동안 TLS 를 한 번도 안 엶 · 모듈 꺼짐", !FL.tls_open && !FL.on && FL.cereg_cmds == 0);
+        /* 모듈이 받아들이게 되면(다음 시도는 90 + 120 = 210분) → 맞추고 연결 · 처음으로 */
+        FL.scan_reject = false;
+        for (int g = 0; g < 4 * 3600 && !lte_link_up(&LT); g++) {
+            sq_tick();
+        }
+        sq_run(20);
+        ok("다음 시도에 LTE 만으로 바꿔 쓰고 연결 열림", lte_link_up(&LT) && FL.scan_mode == 3u);
+        ok("실패 셈 처음으로 · LED 초록", A.lte_mode_fails == 0u && A.led_state == APP_LED_OK);
+        ok("'바꿔 씀' 로그가 연결이 열릴 때 바로 한 번 (열어 두는 판에서도 보임)", B.mode_set_logs == 1);
+        app_set_lte_keep(&A, false);
+        sq_run(120);
+    }
+    printf("LTE 만 설정 실패: 한 시간 묶음도 기다리는 동안 건너뜀\n");
+    {
+        sq_boot();
+        s2_hourly();
+        FL.scan_reject = true;
+        sq_run(6 * 3600);
+        printf("       (6시간: 묶음 %lu · 건너뜀 %lu · 실패 이어짐 %u)\n", (unsigned long)A.hb_sessions, (unsigned long)A.hb_skips,
+               (unsigned)A.lte_mode_fails);
+        ok("기다리는 동안은 묶음을 안 켬 (6시간에 6번 아님)", A.hb_skips >= 1u && A.hb_sessions < 6u && A.lte_mode_fails >= 2u);
+        ok("모듈 꺼짐 · TLS 안 엶", !FL.on && !FL.tls_open);
+        s2_off();
+    }
+}
+
 static void test_rejoin_timesync(void)
 {
     printf("LoRa: 망이 48시간 답 안 하면 다시 가입 (12/3 검수 3번)\n");
@@ -4000,6 +4053,7 @@ int main(int argc, char **argv)
     test_ack_fix();
     test_ota_c();
     test_rejoin_timesync();
+    test_lte_mode_fail();
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
     if (g_vec != NULL) {

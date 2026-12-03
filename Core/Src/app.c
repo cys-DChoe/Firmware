@@ -918,6 +918,33 @@ bool app_lte_test(app_t *a)
     return true;
 }
 
+/* 망 검색 LTE 만 맞추기 결과를 셈 · 로그 (보고 연결이 열릴 때와 LTE 가 끝날 때 — 연결을 계속 열어 두는 판도 첫 켬에 보이게, 12/3 검수 b-4) */
+static void lte_mode_note(app_t *a)
+{
+    if (a->lte_last.mode_set) {
+        say(a, "LTE: 망 검색을 LTE 만으로 바꿔 씀 (2G 막음)");
+        a->lte->res.mode_set = false;           /* 열림 · 끝 두 번 찍히지 않게 (이번 결과 lte_last 에는 남겨 포트 2 에 실음) */
+    }
+    if (a->lte_last.mode_ok) {
+        a->lte_mode_fails = 0u;
+        a->lte_mode_next_s = a->up_s;
+    } else if (a->lte_last.code == LTE_R_NO_LTE_ONLY) {
+        if (a->lte_mode_fails < 255u) {
+            a->lte_mode_fails++;
+        }
+        const uint8_t k = a->lte_mode_fails > 7u ? 6u : (uint8_t)(a->lte_mode_fails - 1u);
+        uint32_t wait = APP_LTE_MODE_WAIT_S << k;
+        if (wait > APP_LTE_MODE_WAIT_MAX_S) {
+            wait = APP_LTE_MODE_WAIT_MAX_S;
+        }
+        a->lte_mode_next_s = a->up_s + wait;
+        char m[96];
+        snprintf(m, sizeof(m), "LTE: 망 검색을 LTE 만으로 못 맞춤 (%u번째) — %lu분 뒤 다시", (unsigned)a->lte_mode_fails,
+                 (unsigned long)(wait / 60u));
+        say(a, m);
+    }
+}
+
 /* LTE 시험을 한 칸 진행. 끝났으면 결과를 남기고 LoRa 로 올릴 차례로.
  * 시간은 up_s(안 뛰는 초)로 — RTC 시각을 쓰면 시계 맞출 때 기다림이 한꺼번에 끝남 */
 static void lte_work(app_t *a, bool report)
@@ -934,7 +961,8 @@ static void lte_work(app_t *a, bool report)
                            ((a->live_s != 0u && (a->live_paths & APP_PATH_LTE) != 0u) || a->lte_keep || ota_busy(a) ||
                             (a->ota != NULL && a->ota_hold && a->ota_lte_pending && now - a->ota_st_s < APP_OTA_STATUS_HOLD_S) ||
                             a->hb_on);
-    if (link_want && !lte_busy(a->lte) && !a->lte->done && (int32_t)(now - a->lte_link_next_s) >= 0) {
+    if (link_want && !lte_busy(a->lte) && !a->lte->done && (int32_t)(now - a->lte_link_next_s) >= 0 &&
+        (int32_t)(now - a->lte_mode_next_s) >= 0) {
         a->lte_link_next_s = now + APP_LTE_LINK_RETRY_S;    /* 못 열고 꺼지면 이때 다시 */
         const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
         if (mv < APP_LTE_MIN_MV) {
@@ -968,6 +996,7 @@ static void lte_work(app_t *a, bool report)
         snprintf(m, sizeof(m), "LTE: 보고 연결 열림 · 신호 %u · %s · %u s · IP %s", (unsigned)a->lte_last.csq, a->lte_last.oper,
                  (unsigned)a->lte_last.secs, a->lte_last.ip[0] ? a->lte_last.ip : "-");
         say(a, m);
+        lte_mode_note(a);
     }
     if (a->lte->done) {
         a->lte->done = false;
@@ -985,6 +1014,7 @@ static void lte_work(app_t *a, bool report)
             snprintf(m, sizeof(m), "LTE: 망 거절 사유 %u%s", (unsigned)a->lte_last.rej, a->lte_last.apn_reset ? " · 1번 연결 APN 비움" : "");
             say(a, m);
         }
+        lte_mode_note(a);
         if (a->lte->link_on) {
             snprintf(m, sizeof(m), "LTE 연결 끝: %s · 오류 %u · POST %lu · 200 %lu · 그 밖 %lu · 다시 %lu · 버림 %lu",
                      lte_data_name(a->lte_last.data), (unsigned)a->lte_last.link_err, (unsigned long)a->lte->link_posts,
@@ -1799,6 +1829,11 @@ static void hourly_work(app_t *a)
         }
         a->hb_next_s = now + APP_LTE_HOUR_S;
         const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
+        if ((int32_t)(now - a->lte_mode_next_s) < 0) {
+            a->hb_skips++;
+            say(a, "LTE 묶음: LTE 만 설정 실패 뒤 기다리는 중 — 이번 시간 건너뜀");
+            return;
+        }
         if (a->batt_off || mv < APP_LTE_MIN_MV) {
             a->hb_skips++;
             say(a, a->batt_off ? "LTE 묶음: 쉬는 중 — 이번 시간 건너뜀" : "LTE 묶음: 셀이 3.30 V 아래 — 이번 시간 건너뜀");
@@ -2159,9 +2194,10 @@ static void led_tick(app_t *a, uint32_t now)
     }
     a->next_led_s = now + APP_LED_PERIOD_S;
 #ifdef LTE_ONLY
-    const bool lora_bad = false;            /* 시험 빌드: LoRa 를 안 씀 (12/2) */
+    const bool lora_bad = a->lte_mode_fails > 0u;   /* 시험 빌드: LoRa 를 안 씀 (12/2) — LTE 만 설정 실패는 보임 (12/3 검수 b-2) */
 #else
-    const bool lora_bad = !a->settings.keys_set || a->rak == NULL || !a->lora_ready || !a->rak->joined || a->tx_failed;
+    const bool lora_bad = !a->settings.keys_set || a->rak == NULL || !a->lora_ready || !a->rak->joined || a->tx_failed ||
+                          a->lte_mode_fails > 0u;    /* LTE 만 설정을 못 맞춰 LTE 를 쉬는 중 (12/3) */
 #endif
     a->led_state = a->board_bad                    ? APP_LED_BOARD
                    : a->store_failed               ? APP_LED_STORE

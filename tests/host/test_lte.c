@@ -97,9 +97,9 @@ int main(void)
     printf("       (걸린 시간 %u s)\n", (unsigned)L.res.secs);
     uint8_t b[LTE_RESULT_LEN];
     ok("데이터 시험은 켜야만 (기본 꺼짐) → 데이터 '안 함' · ping 명령 없음", L.res.data == LTE_D_NONE && F.qping_cmds == 0);
-    ok("LoRa 로 올릴 11 바이트(형식 2): 02 00 01 01 12 secs 00 00 00 00", lte_result_encode(&L.res, b) == 11u && b[0] == 2 && b[1] == 0 &&
+    ok("LoRa 로 올릴 11 바이트(형식 2): 02 00 01 01 12 secs 00 00 00 02 (비트 1 = 처음 켬이라 LTE 만으로 바꿈)", lte_result_encode(&L.res, b) == 11u && b[0] == 2 && b[1] == 0 &&
                                                        b[2] == 1 && b[3] == 1 && b[4] == 18 && ((b[5] << 8) | b[6]) == L.res.secs &&
-                                                       b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0);
+                                                       b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 2);
 
     printf("로밍(5) 도 등록으로 봄\n");
     fresh();
@@ -202,13 +202,73 @@ int main(void)
     now += 10;
     ok("10 s 뒤에도 꺼져 있음", !lte_is_on(&L));
 
-    printf("LTE 는 없고 2G 만 되는 곳 (+CREG)\n");
+    printf("LTE 만 씀 (12/3): 망 검색이 자동(2G 포함)이면 LTE 만으로 바꿔 씀\n");
+    fresh();
+    lte_start(&L, now);
+    run(600);
+    ok("nwscanmode 3 으로 한 번 씀 · 표시 · 등록 · 끔", F.scan_mode == 3u && F.scan_sets == 1 && L.res.mode_set &&
+       L.res.code == LTE_R_OK && L.res.reg == 1u && !F.on);
+    lte_start(&L, now);
+    run(600);
+    ok("다음번엔 이미 3 이라 다시 안 씀 (모듈 저장 아낌)", F.scan_sets == 1 && !L.res.mode_set && L.res.code == LTE_R_OK);
+
+    printf("LTE 는 없고 2G 만 되는 곳 (+CREG 등록됨)\n");
     fresh();
     F.reg_after = 100000;
     F.creg_stat = 1;
     lte_start(&L, now);
     run(600);
-    ok("2G 등록도 등록됨으로 봄", L.res.code == LTE_R_OK && L.res.reg == 1u && !F.on);
+    ok("2G 등록은 등록됨으로 안 봄 → 망 등록 안 됨 · +CREG 안 물음 · 끔", L.res.code == LTE_R_NO_NET && L.res.reg != 1u &&
+       F.creg_cmds == 0 && F.cereg_cmds > 0 && !F.on);
+
+    printf("nwscanmode 쓰기가 ERROR (LTE 만으로 못 맞춤)\n");
+    fresh();
+    F.scan_reject = true;
+    lte_start(&L, now);
+    run(600);
+    ok("망에 붙지 않고 끔 · 결과 'LTE 만 설정 못 함'", L.res.code == LTE_R_NO_LTE_ONLY && F.cereg_cmds == 0 && !F.on &&
+       L.res.off == LTE_OFF_QPOWD && strcmp(lte_code_name(L.res.code), "LTE 만 설정 못 함") == 0);
+
+    printf("켠 직후 nwscanmode 가 ERROR 2번 → 1 s 뒤 다시 물어 맞춤 (12/3 검수 b-3)\n");
+    fresh();
+    F.scan_err_n = 2;
+    lte_start(&L, now);
+    run(600);
+    ok("다시 물어 LTE 만으로 맞춤 · 등록 · 끔", F.scan_mode == 3u && L.mode_tries >= 2u && L.res.mode_ok && L.res.code == LTE_R_OK && !F.on);
+
+    printf("nwscanmode 에 대답이 아예 없음\n");
+    fresh();
+    F.scan_silent = true;
+    lte_start(&L, now);
+    run(600);
+    ok("10 s 동안 다시 묻다가 'LTE 만 설정 못 함' · 등록 안 물음 · 끔", L.res.code == LTE_R_NO_LTE_ONLY && L.mode_tries >= 3u &&
+       F.cereg_cmds == 0 && !F.on && !L.res.mode_ok);
+
+    printf("쓰기는 OK 인데 다시 읽으면 그대로 0\n");
+    fresh();
+    F.scan_write_noop = true;
+    lte_start(&L, now);
+    run(600);
+    ok("확인이 안 되면 'LTE 만 설정 못 함' · 끔", L.res.code == LTE_R_NO_LTE_ONLY && F.scan_mode == 0u && F.cereg_cmds == 0 && !F.on);
+
+    printf("보고 연결 길(lte_link_start)에서도 같은 검사\n");
+    fresh();
+    F.scan_reject = true;
+    ok("보고 연결 시작", lte_link_cfg(&L, "h.example.com", "/lte/tok") && lte_link_start(&L, now));
+    run(600);
+    ok("'LTE 만 설정 못 함' · TLS 안 엶 · 끔", L.res.code == LTE_R_NO_LTE_ONLY && !F.tls_open && F.cereg_cmds == 0 && !F.on && L.done);
+
+    printf("nwscanmode 값 읽기 (12/3 검수 b 작은 것 5)\n");
+    ok("\"nwscanmode\",3 → 3 · ,30 → 30 (3 으로 안 봄) · ,1 → 1 · 엉뚱한 글 → −1",
+       lte_scan_mode_of("\"nwscanmode\",3") == 3 && lte_scan_mode_of("\"nwscanmode\",30") == 30 &&
+       lte_scan_mode_of("\"nwscanmode\",1") == 1 && lte_scan_mode_of("\"band\",3") == -1 && lte_scan_mode_of("\"nwscanmode\",") == -1);
+
+    printf("GSM 만(1)으로 저장돼 있던 모듈\n");
+    fresh();
+    F.scan_mode = 1;
+    lte_start(&L, now);
+    run(600);
+    ok("LTE 만으로 바꾸고 등록", F.scan_mode == 3u && L.res.mode_set && L.res.code == LTE_R_OK);
 
     printf("망 찾는 도중에 모듈이 스스로 꺼짐\n");
     fresh();
@@ -262,7 +322,7 @@ int main(void)
     lte_start(&L, now); run(900);
     ok("등록 안 됨 · 거절 사유 15 (+CEREG=3 켬)", F.cereg3 && L.res.code == LTE_R_NO_NET && L.res.rej == 15u);
     lte_result_encode(&L.res, b);
-    ok("11 바이트: 데이터 0 · 사유 00 0F · APN 비움 0", b[7] == 0 && b[8] == 0 && b[9] == 15 && b[10] == 0);
+    ok("11 바이트: 데이터 0 · 사유 00 0F · APN 비움 0 (비트 0) · LTE 만으로 바꿈 (비트 1)", b[7] == 0 && b[8] == 0 && b[9] == 15 && b[10] == 2);
     printf("APN 이 막혀 있고 비우기도 거절 → 등록 못 함 · 표시로 보임\n");
     fresh(); F.apn_blocks = true; F.apn_reject = true; strcpy(F.apn, "data.mono"); F.reject_cause = 19;
     lte_start(&L, now); run(900);

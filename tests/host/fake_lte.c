@@ -11,6 +11,7 @@ void fake_lte_new(fake_lte_t *f, uint32_t *now)
     f->reg_after = 20;
     f->reg_stat = 1;
     f->qpowd_delay = 3;
+    f->scan_pending = 0xFF;
     f->act_delay = 3;
     f->tls_delay = 2;
     f->http_status = 200;
@@ -167,9 +168,10 @@ static void handle(fake_lte_t *f, const char *c)
         f->cereg3 = true;
         say(f, "\r\nOK\r\n");
     } else if (strcmp(c, "AT+CEREG?") == 0) {
+        f->cereg_cmds++;
         const uint32_t t0 = f->cfun_t > f->boot_t ? f->cfun_t : f->boot_t;
         const bool blocked = f->apn_blocks && strcmp(f->apn, "data.mono") == 0;
-        const unsigned st = (!blocked && T(f) - t0 >= f->reg_after) ? f->reg_stat : 2u;
+        const unsigned st = (!blocked && f->scan_mode != 1u && T(f) - t0 >= f->reg_after) ? f->reg_stat : 2u;   /* GSM 만이면 LTE 등록 안 됨 */
         if (f->cereg3 && st != 1u && st != 5u && f->reject_cause != 0u) {
             snprintf(b, sizeof(b), "\r\n+CEREG: 3,%u,\"2E1C\",\"0B3A9F01\",7,0,%u\r\n\r\nOK\r\n", st, (unsigned)f->reject_cause);
         } else if (f->cereg3) {
@@ -199,7 +201,33 @@ static void handle(fake_lte_t *f, const char *c)
             f->cfun_t = T(f);
         }
         say(f, "\r\nOK\r\n");
+    } else if (strncmp(c, "AT+QCFG=\"nwscanmode\"", 20) == 0 && (f->scan_silent || f->scan_err_n > 0)) {
+        if (!f->scan_silent) {
+            f->scan_err_n--;
+            say(f, "\r\nERROR\r\n");
+        }
+    } else if (strcmp(c, "AT+QCFG=\"nwscanmode\"") == 0) {
+        snprintf(b, sizeof(b), "\r\n+QCFG: \"nwscanmode\",%u\r\n\r\nOK\r\n", (unsigned)f->scan_mode);
+        say(f, b);
+    } else if (strncmp(c, "AT+QCFG=\"nwscanmode\",", 21) == 0) {
+        f->scan_sets++;
+        const int m = atoi(c + 21);
+        const char *e = strchr(c + 21, ',');
+        const int effect = e != NULL ? atoi(e + 1) : 1;     /* 매뉴얼 4.4.1: 생략하면 바로 (가정) */
+        if (f->scan_reject || (m != 0 && m != 1 && m != 3)) {
+            say(f, "\r\nERROR\r\n");
+        } else {
+            if (!f->scan_write_noop) {
+                if (effect == 1) {
+                    f->scan_mode = (uint8_t)m;
+                } else {
+                    f->scan_pending = (uint8_t)m;       /* 다시 켜야 적용 */
+                }
+            }
+            say(f, "\r\nOK\r\n");
+        }
     } else if (strcmp(c, "AT+CREG?") == 0) {
+        f->creg_cmds++;
         snprintf(b, sizeof(b), "\r\n+CREG: 0,%u\r\n\r\nOK\r\n", (unsigned)f->creg_stat);
         say(f, b);
     } else if (strcmp(c, "AT+CSQ") == 0) {
@@ -383,6 +411,7 @@ static void key(void *ctx, bool press)
     if (!f->on && !f->dead && held >= 2u) {
         f->on = true;
         f->boot_t = T(f);
+        if (f->scan_pending != 0xFF) { f->scan_mode = f->scan_pending; f->scan_pending = 0xFF; }
         f->off_at = 0;
     } else if (f->on && held >= 3u && !f->key_off_ignored && !f->key_ignored_until_reset) {
         f->off_at = T(f) + 5u;
@@ -401,6 +430,7 @@ static void rst(void *ctx, bool assert)
         if (!f->dead) {                 /* 리셋 = 다시 켜짐 */
             f->on = true;
             f->boot_t = T(f);
+        if (f->scan_pending != 0xFF) { f->scan_mode = f->scan_pending; f->scan_pending = 0xFF; }
             f->off_at = 0;
             f->io = false;
             f->key_ignored_until_reset = false;

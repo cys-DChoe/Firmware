@@ -176,6 +176,43 @@ int lte_cmd(lte_t *l, const char *cmd, const char *want, char *val, size_t val_l
     }
 }
 
+/* 망 검색을 LTE 만으로 (12/3): 2G(GSM) 송신은 순간 전류가 커서(GSM850 최대 출력 1.88 A, 봉우리 최대 2.5 A — EG915U Hardware
+ * Design V1.4) 셀 · 전선 저항이 크면 모듈 전원 강하 기준(400 mV)을 어길 수 있음. LTE 만이면 송신 최대 약 0.82 A.
+ * EC200U&EG915U AT 명령 매뉴얼 V1.0 4.4.1: AT+QCFG="nwscanmode",<0 자동 · 1 GSM 만 · 3 LTE 만>,<effect 1 = 바로>,
+ * 설정은 모듈이 스스로 저장 — 이미 3 이면 다시 쓰지 않음. */
+
+/* "+QCFG: " 뒤 글 → scan_mode (못 읽으면 −1). 예: "\"nwscanmode\",3" */
+int lte_scan_mode_of(const char *v)
+{
+    static const char key[] = "\"nwscanmode\",";
+    const char *p = strstr(v, key);
+    if (p == NULL) {
+        return -1;
+    }
+    p += sizeof(key) - 1u;
+    if (*p < '0' || *p > '9') {
+        return -1;
+    }
+    int m = 0;
+    while (*p >= '0' && *p <= '9' && m < 100) {
+        m = m * 10 + (*p++ - '0');
+    }
+    return m;
+}
+
+/* 한 번 해 봄: 3 이면 true. 아니면 3 으로 쓰고 다시 읽어 봄 (12/3 검수 b-3: 실패해도 LTE_S_MODE 가 LTE_MODE_S 동안 다시 부름) */
+static bool lte_only(lte_t *l, char *v, size_t n)
+{
+    if (lte_cmd(l, "AT+QCFG=\"nwscanmode\"", "+QCFG:", v, n, LTE_CMD_MS) == 0 && lte_scan_mode_of(v) == 3) {
+        return true;
+    }
+    if (lte_cmd(l, "AT+QCFG=\"nwscanmode\",3,1", NULL, NULL, 0, LTE_CMD_MS) != 0) {
+        return false;
+    }
+    l->res.mode_set = true;
+    return lte_cmd(l, "AT+QCFG=\"nwscanmode\"", "+QCFG:", v, n, LTE_CMD_MS) == 0 && lte_scan_mode_of(v) == 3;
+}
+
 /* ---------- 단계 ---------- */
 
 static void begin(lte_t *l, uint32_t now)
@@ -324,7 +361,7 @@ static void finish(lte_t *l, uint32_t now)
 /* 망에 이미 말이 통하는 단계에서 멈추라면 AT 로 끔 */
 static bool talking(lte_state_t s)
 {
-    return s == LTE_S_AT || s == LTE_S_SIM || s == LTE_S_REG || s == LTE_S_INFO ||
+    return s == LTE_S_AT || s == LTE_S_MODE || s == LTE_S_SIM || s == LTE_S_REG || s == LTE_S_INFO ||
            s == LTE_S_APN || s == LTE_S_ACT_WAIT || s == LTE_S_PING_WAIT || s == LTE_S_DEACT_WAIT ||
            s == LTE_S_TLS_CFG || s == LTE_S_TLS_WAIT || s == LTE_S_LINK;
 }
@@ -546,10 +583,26 @@ bool lte_step(lte_t *l, uint32_t now)
         if (lte_cmd(l, "AT", NULL, NULL, 0, 500u) == 0) {
             (void)lte_cmd(l, "ATE0", NULL, NULL, 0, LTE_CMD_MS);
             (void)lte_cmd(l, "AT+CMEE=1", NULL, NULL, 0, LTE_CMD_MS);
-            go(l, LTE_S_SIM, now);
+            go(l, LTE_S_MODE, now);
+            l->mode_tries = 0u;
         } else if (since(l, now) >= LTE_AT_S) {
             fail(l, LTE_R_NO_AT);
             key_off(l, now);
+        }
+        break;
+
+    case LTE_S_MODE:
+        /* 켠 직후라 대답이 늦거나 ERROR 일 수 있음 → 걸음마다(1 s) 다시, LTE_MODE_S 까지 (12/3 검수 b-3) */
+        l->mode_tries++;
+        if (l->abort) {
+            fail(l, LTE_R_ABORTED);
+            go(l, LTE_S_QPOWD, now);
+        } else if (lte_only(l, v, sizeof(v))) {
+            l->res.mode_ok = true;
+            go(l, LTE_S_SIM, now);
+        } else if (since(l, now) >= LTE_MODE_S) {
+            fail(l, LTE_R_NO_LTE_ONLY);         /* 2G 를 못 막았으면 더 진행하지 않고 끔 (모듈은 그 전에 스스로 망을 찾기 시작했을 수 있음) */
+            go(l, LTE_S_QPOWD, now);
         }
         break;
 
@@ -590,15 +643,7 @@ bool lte_step(lte_t *l, uint32_t now)
                 l->res.rej = (uint16_t)atoi(f);   /* 마지막 거절 사유를 남김 (등록되면 그대로 두어 지난 거절을 봄) */
             }
         }
-        if (l->res.reg != 1u && l->res.reg != 5u &&
-            lte_cmd(l, "AT+CREG?", "+CREG:", v, sizeof(v), LTE_CMD_MS) == 0) {
-            /* EU 판은 2G(GSM)도 됨 — LTE 가 없는 곳에서는 +CREG 로 등록됨이 옴 */
-            const char *comma = strchr(v, ',');
-            const uint8_t st = comma != NULL ? (uint8_t)atoi(comma + 1) : 0u;
-            if (st == 1u || st == 5u) {
-                l->res.reg = st;
-            }
-        }
+        /* 2G(+CREG) 등록은 받지 않음 — LTE 만 씀 (12/3, lte_only) */
         if (l->res.reg == 1u || l->res.reg == 5u) {
             go(l, LTE_S_INFO, now);
         } else if (since(l, now) >= LTE_REG_S) {
@@ -856,10 +901,10 @@ size_t lte_result_encode(const lte_result_t *r, uint8_t out[LTE_RESULT_LEN])
     out[5] = (uint8_t)(r->secs >> 8);
     out[6] = (uint8_t)r->secs;
     out[7] = (uint8_t)r->data;
-    if (r->data == LTE_D_NONE) {                /* 데이터 안 함: 망 거절 사유 2 · APN 비움 표시 */
+    if (r->data == LTE_D_NONE) {                /* 데이터 안 함: 망 거절 사유 2 · 표시(비트 0 APN 비움 · 비트 1 LTE 만으로 바꿈) */
         out[8] = (uint8_t)(r->rej >> 8);
         out[9] = (uint8_t)r->rej;
-        out[10] = r->apn_reset ? 1u : 0u;
+        out[10] = (uint8_t)((r->apn_reset ? 1u : 0u) | (r->mode_set ? 2u : 0u));   /* 비트 1 = 망 검색을 LTE 만으로 바꿔 씀 (12/3) */
         return LTE_RESULT_LEN;
     }
     if (r->data >= LTE_D_LINK_UP) {             /* 보고 연결: 오류 번호 2 · 다시 연 횟수 */
@@ -906,6 +951,7 @@ const char *lte_code_name(lte_code_t c)
     case LTE_R_LEFT_ON:  return "켜져 있어서 끔";
     case LTE_R_LOW_BATT: return "셀 낮아 안 함";
     case LTE_R_DROPPED:  return "도중에 꺼짐";
+    case LTE_R_NO_LTE_ONLY: return "LTE 만 설정 못 함";
     default:             return "모름";
     }
 }

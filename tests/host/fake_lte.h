@@ -17,6 +17,13 @@ typedef struct {
     uint8_t reg_stat;              /* 등록되면 이 값 (1 · 5) */
     uint32_t qpowd_delay;          /* AT+QPOWD 뒤 꺼질 때까지 초 (보통 3, 망 상태에 따라 길어짐) */
     uint8_t creg_stat;             /* 2G 등록 상태 (+CREG) — 0 = 안 됨 */
+    uint8_t scan_mode;             /* AT+QCFG="nwscanmode" 저장값 (0 자동 · 1 GSM 만 · 3 LTE 만) — 모듈이 스스로 저장, 다시 켜도 남음 */
+    bool scan_reject;              /* nwscanmode 쓰기를 ERROR 로 (모르는 펌웨어 흉내) */
+    int scan_err_n;                /* 처음 이만큼의 nwscanmode 명령(읽기 · 쓰기)은 ERROR — 켠 직후 바쁨 흉내 (12/3 검수 b-3) */
+    bool scan_silent;              /* nwscanmode 명령에 아무 대답 없음 */
+    bool scan_write_noop;          /* 쓰기는 OK 인데 값이 안 바뀜 */
+    uint8_t scan_pending;          /* effect 0 으로 쓴 값 — 다시 켜야 적용 (0xFF = 없음) */
+    int scan_sets, creg_cmds, cereg_cmds;
     bool qpowd_ignored, key_off_ignored, key_ignored_until_reset;
     /* 데이터 시험 (11/30) */
     bool apn_reject, act_fail, no_qping, ping_lost;   /* APN 설정 거절 · 연결 실패 · QPING 없음 · 대답 없음 */

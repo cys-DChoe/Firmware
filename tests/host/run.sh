@@ -86,6 +86,9 @@ l4 = d.decode_lte(bytes([2, 0, 1, 5, 15, 0x00, 0x2D, 7, 0, 0, 0]))
 assert l4["link"] and l4["data_ok"] and l4["data_name"] == "보고 연결 열림", l4
 l5 = d.decode_lte(bytes([2, 5, 1, 2, 12, 0x00, 0xC0, 0, 0x00, 0x0F, 1]))   # test_lte.c 망 등록 실패 · 사유 15 · APN 비움
 assert l5["rej"] == 15 and l5["apn_reset"] and l5["ping_ms"] is None and not l5["data_ok"], l5
+assert l5["mode_set"] is False, l5
+l6 = d.decode_lte(bytes([2, 10, 1, 0, 99, 0x00, 0x0C, 0, 0, 0, 3]))   # 12/3: LTE 만 설정 못 함(10) · 표시 비트 0 · 1
+assert l6["code_name"] == "LTE 만 설정 못 함" and not l6["ok"] and l6["apn_reset"] and l6["mode_set"], l6
 lbad += [k for k, w in {"reg_name": "로밍", "dbm": -83, "data_name": "ping 받음", "data_ok": True, "ping_sent": 4, "ping_rcvd": 4, "ping_ms": 50}.items() if l2[k] != w]
 print("  LTE 결과 파이썬 풀기:", "통과" if not lbad else f"다름 {lbad}")
 sys.exit(1 if bad or lbad else 0)
