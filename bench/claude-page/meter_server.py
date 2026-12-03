@@ -4,6 +4,7 @@
     → <기록 폴더>/lora/latest.json → 이 서버의 get_meter → 페이지.
 
 이 서버는 파일만 읽음 (보드 · 시리얼 · MQTT 는 안 씀). 수신기가 안 돌면 '수신기 멈춤'으로 알려 줌.
+쓰는 것은 하나 (12/3): set_batt_thr 가 <기록 폴더>/lora/cmd/<DevEUI>.json 에 바꿀 셀 문턱을 적음 → 수신기가 LTE 대답에 실어 보냄.
 
 환경변수: METER_LOG_DIR (기본 ~/bench/server/logs — 수신기의 BENCH_LOG_DIR 과 같은 곳)
 Claude 데스크톱 앱 claude_desktop_config.json 의 mcpServers 에 'gasmeter-lora' 로 등록. 고치면 앱을 완전히 껐다 켜야 함.
@@ -27,8 +28,13 @@ RECENT_KEYS = ("rx_ms", "fcnt", "seq", "unix_s", "total_nm3", "flow_nm3h", "pg_p
 LIVE_KEYS = ("rx_ms", "fcnt", "live_seq", "dp_pa", "pg_pa", "flow_nm3h", "total_nm3", "total_m3", "t_c", "state", "flowing",
              "zero_unset", "read_miss", "n", "rssi", "snr", "via", "lora_ms", "lte_ms")
 EVENT_KEYS = ("rx_ms", "kind", "kind_name", "event_seq", "start_unix", "end_unix", "dur_s", "std_l", "act_l", "via",
-              "lora_ms", "lte_ms")   # 이벤트 기록 (포트 9, 12/1)
+              "lora_ms", "lte_ms", "thr")   # 이벤트 기록 (포트 9, 12/1 · 종류 7 셀 문턱의 thr 는 12/3)
 EVENTS_MAX = 100
+
+CMD_DIR = os.path.join(LOG_DIR, "lora", "cmd")
+# 셀 문턱 (12/3) — 펌웨어 app.h APP_CFG_BATT · 수신기 lora_rx.py thr_valid 와 같은 값
+THR_DEF = (3250, 3450, 3300)
+THR_LO, THR_HI, THR_ON_HI, THR_GAP = 2900, 3600, 4100, 100
 
 mcp = FastMCP("gasmeter-lora")
 _cache = {"mtime": None, "data": None}
@@ -85,6 +91,10 @@ def get_meter(since_ms: int = 0) -> dict:
             "rx_total": v.get("rx_total"),
             "track": v.get("track"),
             "events": _slim(v.get("events"), EVENT_KEYS, 0, EVENTS_MAX),
+            "batt_thr": v.get("batt_thr"),             # 계량기가 마지막으로 알린 셀 문턱 (종류 7) — 없으면 기본값으로 봄
+            "batt_thr_want": v.get("batt_thr_want"),   # 수신기가 보내는 중 (sent_n · sent_ms)
+            "batt_thr_done": v.get("batt_thr_done"),   # 마지막으로 들어간 것 (done_ms)
+            "batt_thr_file": _thr_file(eui),           # 페이지가 적어 둔 바꿀 값 (수신기가 아직 안 본 것 포함)
         }
     return {
         "now_ms": int(now * 1000),
@@ -92,6 +102,59 @@ def get_meter(since_ms: int = 0) -> dict:
         "receiver": {"ok": mtime is not None, "age_s": None if mtime is None else round(now - mtime, 1)},
         "devices": devs,
     }
+
+
+def _thr_file(eui):
+    try:
+        with open(os.path.join(CMD_DIR, eui.lower() + ".json"), encoding="utf-8") as f:
+            w = json.load(f)
+        return w if isinstance(w, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _thr_check(off, on, lte):
+    for x in (off, on, lte):
+        if not isinstance(x, int) or isinstance(x, bool) or x < 0:
+            return "값은 0 이상 정수 mV"
+    if off and not THR_LO <= off <= THR_HI:
+        return f"멈춤은 {THR_LO}–{THR_HI} mV"
+    if on and not THR_LO + THR_GAP <= on <= THR_ON_HI:
+        return f"다시 보냄은 {THR_LO + THR_GAP}–{THR_ON_HI} mV"
+    if lte and not THR_LO <= lte <= THR_HI:
+        return f"LTE 최소는 {THR_LO}–{THR_HI} mV"
+    eff = [x or d for x, d in zip((off, on, lte), THR_DEF)]
+    if eff[1] < eff[0] + THR_GAP:
+        return f"다시 보냄({eff[1]})은 멈춤({eff[0]}) + {THR_GAP} mV 이상"
+    return None
+
+
+@mcp.tool()
+def set_batt_thr(dev_eui: str, off_mv: int = 0, on_mv: int = 0, lte_mv: int = 0, cancel: bool = False) -> dict:
+    """계량기 셀 문턱을 바꿈 (12/3). off_mv = 보내기 멈춤 · on_mv = 다시 보냄 · lte_mv = LTE 켜기 최소, mV · 0 = 펌웨어 기본값
+    (3250 · 3450 · 3300). 범위: 멈춤 · LTE 2900–3600, 다시 3000–4100, 다시 ≥ 멈춤 + 100.
+    적어 두면 수신기가 그 계량기의 다음 LTE 보고 대답에 명령 09 를 실음(2분마다, 들어갈 때까지). 계량기가 셀이 낮아 쉬는 중이면
+    LTE 를 안 켜서 못 받음. cancel=True 면 아직 안 들어간 것을 지움. 돌려줌: {ok, error?, file?}"""
+    eui = (dev_eui or "").strip().lower()
+    if len(eui) != 16 or any(c not in "0123456789abcdef" for c in eui):
+        return {"ok": False, "error": "DevEUI 는 16진 16글자"}
+    path = os.path.join(CMD_DIR, eui + ".json")
+    if cancel:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return {"ok": True, "file": None}
+    err = _thr_check(off_mv, on_mv, lte_mv)
+    if err:
+        return {"ok": False, "error": err}
+    w = {"off_mv": off_mv, "on_mv": on_mv, "lte_mv": lte_mv, "set_ms": int(time.time() * 1000)}
+    os.makedirs(CMD_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(w, f)
+    os.replace(tmp, path)
+    return {"ok": True, "file": w}
 
 
 if __name__ == "__main__":

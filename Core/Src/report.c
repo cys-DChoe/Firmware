@@ -1,5 +1,6 @@
 /* 1분 보고 묶기 — 형식은 report.h 표 */
 #include <math.h>
+#include <string.h>
 #include "report.h"
 
 /* 눈금 (report.h 표와 같아야 함) */
@@ -158,6 +159,14 @@ size_t report_event_encode(const report_event_t *e, uint8_t out[REPORT_EVENT_LEN
     out[1] = e->kind;
     put16(&out[2], e->seq);
     put32(&out[4], e->start_s);
+    if (e->kind == REPORT_EV_BATT_THR) {
+        put16(&out[8], e->thr_mv[0]);
+        put16(&out[10], e->thr_mv[1]);
+        put16(&out[12], e->thr_mv[2]);
+        out[14] = e->thr_set;
+        memset(&out[15], 0xFF, 5);
+        return REPORT_EVENT_LEN;
+    }
     put32(&out[8], e->dur_s);
     put32(&out[12], ev_vol(e->nm3));
     put32(&out[16], ev_vol(e->m3));
@@ -172,9 +181,21 @@ bool report_event_decode(const uint8_t *in, size_t len, report_event_t *e)
     e->kind = in[1];
     e->seq = get16(&in[2]);
     e->start_s = get32(&in[4]);
+    if (e->kind == REPORT_EV_BATT_THR) {
+        e->dur_s = 0u;
+        e->nm3 = NAN;
+        e->m3 = NAN;
+        e->thr_mv[0] = get16(&in[8]);
+        e->thr_mv[1] = get16(&in[10]);
+        e->thr_mv[2] = get16(&in[12]);
+        e->thr_set = in[14];
+        return true;
+    }
     e->dur_s = get32(&in[8]);
     e->nm3 = ev_unvol(get32(&in[12]));
     e->m3 = ev_unvol(get32(&in[16]));
+    e->thr_mv[0] = e->thr_mv[1] = e->thr_mv[2] = 0u;
+    e->thr_set = 0u;
     return true;
 }
 

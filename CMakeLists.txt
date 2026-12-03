@@ -105,6 +105,7 @@ set(LTE_POST_HOST "" CACHE STRING "빠른 보고를 LTE 로도 보낼 서버 이
 set(LTE_POST_PATH "" CACHE STRING "그 서버의 경로 (예: /lte/<수신기 토큰> — 토큰은 저장소에 올리지 말 것)")
 option(LTE_MINUTE "1분 보고를 LTE 로도: 빠른 보고 없이도 LTE 보고 연결을 늘 열어 둠 (LTE_POST_HOST 필요, 셀을 많이 씀)" OFF)
 set(LIVE_PATHS 3 CACHE STRING "빠른 보고를 보내는 길: 1 = LoRa · 2 = LTE · 3 = 둘 다 (LTE_POST_HOST 가 있을 때만 뜻이 있음)")
+set(BATT_THR_INIT "" CACHE STRING "셀 문턱 처음 값 '멈춤,다시,LTE' mV (예: 3000,3200,3000) — 저장된 문턱이 없을 때만 넣음, 그 뒤는 명령 09 · 페이지로 (12/3)")
 set(BATT_CAL_ACTUAL_MV 0 CACHE STRING "셀 보정: 멀티미터로 잰 셀 전압 mV (0 = 안 함, 벤치용 — 끝나면 0 으로)")
 set(LDSCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/boards/STM32H563ZGTX_FLASH.ld)   # 두 판 같은 MCU · 같은 링커 스크립트
 
@@ -159,6 +160,9 @@ function(add_gasmeter BOARD BOARD_ID)
   endif()
   if(LIVE_REPORT_S GREATER 0)
     target_compile_definitions(${T} PRIVATE LIVE_REPORT_S=${LIVE_REPORT_S})
+  endif()
+  if(BATT_THR_INIT MATCHES "^[0-9]+,[0-9]+,[0-9]+$")
+    target_compile_definitions(${T} PRIVATE BATT_THR_INIT=${BATT_THR_INIT})
   endif()
   if(BATT_CAL_ACTUAL_MV GREATER 0)
     target_compile_definitions(${T} PRIVATE BATT_CAL_ACTUAL_MV=${BATT_CAL_ACTUAL_MV})

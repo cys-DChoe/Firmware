@@ -202,18 +202,30 @@ int main(void)
         ok("새 판으로 저장하면 이어짐", counter_load(&lo, &o) == NVLOG_OK && same_ctr(&o, &x));
     }
 
-    printf("교정값 칸 (11/24) — 34 B · 형식 1 · 외부 플래시 자리\n");
+    printf("교정값 칸 (11/24) — 40 B(12/3 셀 문턱 +6 B) · 형식 1 · 외부 플래시 자리\n");
     {
         ok("교정값 자리가 계수 자리 뒤 (겹치지 않음)", PERSIST_CAL_BASE >= PERSIST_COUNTER_BASE + 2u * W25Q_SECTOR);
         cal_t w = {0};
         w.has = 0x09u;
         w.v[CAL_C_RE_A] = 0.95f;
         w.v[CAL_THROAT_MM] = 4.1f;
+        w.thr_mv[0] = 3000u;
+        w.thr_mv[2] = 3100u;
         uint8_t b[PERSIST_CAL_LEN];
-        ok("34 B", cal_pack(&w, b) == 34u && b[0] == 1u && b[1] == 0x09u);
+        ok("40 B", cal_pack(&w, b) == 40u && b[0] == 1u && b[1] == 0x09u && b[34] == 0xB8u && b[35] == 0x0Bu);
         cal_t r;
         cal_unpack(b, &r);
-        ok("풀면 같은 값", r.has == 0x09u && r.v[CAL_C_RE_A] == 0.95f && r.v[CAL_THROAT_MM] == 4.1f);
+        ok("풀면 같은 값 (셀 문턱 포함)", r.has == 0x09u && r.v[CAL_C_RE_A] == 0.95f && r.v[CAL_THROAT_MM] == 4.1f &&
+                                         r.thr_mv[0] == 3000u && r.thr_mv[1] == 0u && r.thr_mv[2] == 3100u);
+        {
+            /* 옛 34 B 기록 (12/3 전 펌웨어가 저장) — 셀 문턱은 0 = 기본값 */
+            nvlog_t lold;
+            uint8_t old34[34];
+            memcpy(old34, b, 34);
+            ok("옛 34 B 기록을 읽으면 셀 문턱 0 (기본값) · 교정값 그대로",
+               nvlog_mount(&lold, &OPS, PERSIST_CAL_BASE) == NVLOG_OK && nvlog_save(&lold, old34, 34) == NVLOG_OK &&
+                   cal_load(&lold, &r) == NVLOG_OK && r.has == 0x09u && r.thr_mv[0] == 0u && r.thr_mv[2] == 0u);
+        }
         b[0] = 2u;
         cal_unpack(b, &r);
         ok("모르는 형식이면 넣은 칸 없음(기본값)", r.has == 0u);
@@ -221,7 +233,8 @@ int main(void)
         ok("저장 · 다시 읽기", nvlog_mount(&lcal, &OPS, PERSIST_CAL_BASE) == NVLOG_OK && cal_save(&lcal, &w) == NVLOG_OK);
         nvlog_t lcal2;
         nvlog_mount(&lcal2, &OPS, PERSIST_CAL_BASE);
-        ok("다시 켜서 읽은 값 = 저장한 값", cal_load(&lcal2, &r) == NVLOG_OK && r.has == 0x09u && r.v[CAL_THROAT_MM] == 4.1f);
+        ok("다시 켜서 읽은 값 = 저장한 값", cal_load(&lcal2, &r) == NVLOG_OK && r.has == 0x09u && r.v[CAL_THROAT_MM] == 4.1f &&
+                                                  r.thr_mv[0] == 3000u && r.thr_mv[2] == 3100u);
     }
 
     printf("계수 1분마다 저장 — 섹터 넘김 (섹터당 64칸)\n");

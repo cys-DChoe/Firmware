@@ -810,9 +810,9 @@ static void test_events(void)
     {
         ev_n = 0;
         const uint32_t t = B.now;
-        report_event_t old = {REPORT_EV_COOK, 100u, t - 8u * 86400u, 600u, 0.1, 0.12};
-        report_event_t d2 = {REPORT_EV_COOK, 101u, t - 2u * 86400u, 600u, 0.1, 0.12};
-        report_event_t d1 = {REPORT_EV_VENT, 102u, t - 1u * 86400u, 600u, 0.0, 0.0};
+        report_event_t old = {REPORT_EV_COOK, 100u, t - 8u * 86400u, 600u, 0.1, 0.12, {0, 0, 0}, 0};
+        report_event_t d2 = {REPORT_EV_COOK, 101u, t - 2u * 86400u, 600u, 0.1, 0.12, {0, 0, 0}, 0};
+        report_event_t d1 = {REPORT_EV_VENT, 102u, t - 1u * 86400u, 600u, 0.0, 0.0, {0, 0, 0}, 0};
         uint8_t b[REPORT_EVENT_LEN];
         uint32_t rs;
         wake();
@@ -837,7 +837,7 @@ static void test_events(void)
     printf("링엔 썼는데 누적 저장 전에 끊김 → 켤 때 링의 이벤트 순번 다음부터\n");
     {
         const uint16_t es = A.counter.evt_seq;
-        report_event_t x = {REPORT_EV_COOK, es, B.now - 100u, 60u, 0.01, 0.01};
+        report_event_t x = {REPORT_EV_COOK, es, B.now - 100u, 60u, 0.01, 0.01, {0, 0, 0}, 0};
         uint8_t b[REPORT_EVENT_LEN];
         uint32_t rs;
         report_event_encode(&x, b);
@@ -2683,6 +2683,79 @@ int main(int argc, char **argv)
         ok("다시 켜도 기본값", A.cal.has == 0u && A.meter.cfg.throat_d_m == 4.0e-3);
     }
 
+    printf("셀 문턱 (설정 09, 12/3 유섭님 — 모니터 페이지에서 바꿈)\n");
+    {
+        B.batt = 3700;
+        run_ack(3 * 60);
+        ok("처음엔 기본값 3250 · 3450 · 3300", app_batt_off_mv(&A) == 3250u && app_batt_on_mv(&A) == 3450u && app_lte_min_mv(&A) == 3300u &&
+                                               A.cal.thr_mv[0] == 0u && A.cal.thr_mv[1] == 0u && A.cal.thr_mv[2] == 0u);
+        const uint32_t s0 = NCAL.next_seq;
+        const uint8_t lo[7] = {APP_CFG_BATT, 0x0A, 0xF0, 0x0C, 0x80, 0x0B, 0xB8};       /* 멈춤 2800 */
+        const uint8_t gap[7] = {APP_CFG_BATT, 0x0B, 0xB8, 0x0B, 0xEA, 0x0B, 0xB8};      /* 3000 · 3050 */
+        const uint8_t mix[7] = {APP_CFG_BATT, 0x0D, 0x48, 0x00, 0x00, 0x00, 0x00};      /* 멈춤 3400 · 다시 기본 3450 */
+        const uint8_t lte_hi[7] = {APP_CFG_BATT, 0x0B, 0xB8, 0x0C, 0x80, 0x0E, 0x74};   /* LTE 3700 */
+        const uint8_t len3[3] = {APP_CFG_BATT, 0x0B, 0xB8};
+        ok("범위 밖(멈춤 2.8 V · LTE 3.7 V) · 다시가 멈춤 + 0.1 V 아래(3.0 · 3.05 / 3.4 · 기본 3.45) · 길이 틀림 → 무시 · 저장 안 함",
+           !app_downlink(&A, APP_CFG_PORT, lo, 7) && !app_downlink(&A, APP_CFG_PORT, gap, 7) && !app_downlink(&A, APP_CFG_PORT, mix, 7) &&
+               !app_downlink(&A, APP_CFG_PORT, lte_hi, 7) && !app_downlink(&A, APP_CFG_PORT, len3, 3) && NCAL.next_seq == s0 &&
+               app_batt_off_mv(&A) == 3250u);
+        const uint8_t set[7] = {APP_CFG_BATT, 0x0B, 0xB8, 0x0C, 0x80, 0x0B, 0xB8};      /* 3000 · 3200 · 3000 */
+        const uint32_t ev0 = A.evt_made;
+        A.thr_report_pending = false;
+        ok("09 3000 · 3200 · 3000 → 바로 적용 · 저장 한 번", app_downlink(&A, APP_CFG_PORT, set, 7) && NCAL.next_seq == s0 + 1u &&
+                                                            app_batt_off_mv(&A) == 3000u && app_batt_on_mv(&A) == 3200u &&
+                                                            app_lte_min_mv(&A) == 3000u && A.thr_report_pending);
+        run_ack(70);
+        bool rec_ok = false;
+        if (A.evt_fresh_n > 0u) {
+            ring_rec_t rec;
+            wake();
+            static const uint8_t want[12] = {0x0B, 0xB8, 0x0C, 0x80, 0x0B, 0xB8, 0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+            rec_ok = ring_read(A.ring, A.evt_fresh[A.evt_fresh_n - 1u], &rec) == RING_OK && rec.port == APP_EVT_PORT &&
+                     rec.len == REPORT_EVENT_LEN && rec.report[1] == REPORT_EV_BATT_THR && memcmp(&rec.report[8], want, 12) == 0;
+        }
+        ok("다음 1분에 이벤트 기록 종류 7 하나가 링에 (멈춤 0BB8 · 다시 0C80 · LTE 0BB8 · 넣은 칸 07)",
+           A.evt_made == ev0 + 1u && !A.thr_report_pending && rec_ok);
+        A.thr_report_pending = false;
+        ok("같은 값 → 저장 안 함 · 알림은 다시", app_downlink(&A, APP_CFG_PORT, set, 7) && NCAL.next_seq == s0 + 1u && A.thr_report_pending);
+        A.thr_report_pending = false;
+        const uint8_t ask[1] = {APP_CFG_BATT};
+        ok("09 만 → 알림만", app_downlink(&A, APP_CFG_PORT, ask, 1) && A.thr_report_pending && NCAL.next_seq == s0 + 1u);
+        run_ack(70);
+        boot();
+        ok("다시 켜도 3000 · 3200 · 3000 · 켤 때 알릴 차례", app_batt_off_mv(&A) == 3000u && app_batt_on_mv(&A) == 3200u &&
+                                                             app_lte_min_mv(&A) == 3000u && A.thr_report_pending);
+        B.batt = 3700;
+        const uint32_t ev1 = A.evt_made;
+        run_ack(70);
+        ok("  다음 1분에 알림 하나", A.evt_made == ev1 + 1u && !A.thr_report_pending);
+        const uint8_t reset[2] = {APP_CFG_CAL, 0x00};
+        ok("교정값 05 00 은 셀 문턱을 안 건드림", app_downlink(&A, APP_CFG_PORT, reset, 2) && app_batt_off_mv(&A) == 3000u);
+        B.batt = 3100;
+        run_ack(3 * 60);
+        ok("셀 3.10 V: 옛 문턱(3.25)이면 쉬었겠지만 새 문턱 3.0 에선 계속 보냄", !A.batt_off);
+        B.batt = 2950;
+        run_ack(3 * 60);
+        ok("셀 2.95 V 두 번 → 쉼", A.batt_off);
+        B.batt = 3150;
+        run_ack(3 * 60);
+        ok("3.15 V 는 다시 문턱 3.2 아래 → 계속 쉼", A.batt_off);
+        B.batt = 3250;
+        run_ack(2 * 60);
+        ok("3.25 V → 다시 보냄", !A.batt_off);
+        ok("빌드 옵션 처음 값은 저장된 문턱이 있으면 안 넣음", !app_batt_thr_init(&A, 3100, 3300, 3100) && app_batt_off_mv(&A) == 3000u);
+        const uint8_t def[7] = {APP_CFG_BATT, 0, 0, 0, 0, 0, 0};
+        ok("09 0 0 0 → 모두 기본값", app_downlink(&A, APP_CFG_PORT, def, 7) && app_batt_off_mv(&A) == 3250u && app_batt_on_mv(&A) == 3450u &&
+                                        app_lte_min_mv(&A) == 3300u);
+        ok("기본값일 땐 빌드 옵션 처음 값을 넣음 · 범위 밖은 안 넣음", !app_batt_thr_init(&A, 2800, 3300, 3100) &&
+                                                                   app_batt_thr_init(&A, 3000, 3200, 3000) && app_batt_off_mv(&A) == 3000u);
+        (void)app_downlink(&A, APP_CFG_PORT, def, 7);
+        B.batt = 3700;
+        run_ack(3 * 60);
+        boot();
+        ok("다시 켜도 기본값", app_batt_off_mv(&A) == 3250u && A.cal.thr_mv[0] == 0u);
+    }
+
     printf("방출 기준(물트랩 압력)을 설정 명령으로 넣기\n");
     {
         B.batt = 3700;
@@ -3542,6 +3615,18 @@ int main(int argc, char **argv)
             ota_run(5);
             ok("LTE 로 온 다른 설정 명령(04 SDP810 끔)은 CRC 가 맞아도 무시 — LoRa 로만 받음 (12/1 검수)", !A.settings.sdp_off && B.sdp_calls == sdp0 &&
                A.lte_cmd_len == 0u);
+            SV.offer = cline("090BB80C800BB8");
+            for (int g = 0; g < 100 && SV.offer != NULL; g++) {
+                ota_tick(true);
+            }
+            ota_run(5);
+            ok("LTE 로 온 셀 문턱 09 는 받음 (12/3 유섭님)", app_batt_off_mv(&A) == 3000u && app_batt_on_mv(&A) == 3200u && A.lte_cmd_len == 0u);
+            SV.offer = cline("09000000000000");
+            for (int g = 0; g < 100 && SV.offer != NULL; g++) {
+                ota_tick(true);
+            }
+            ota_run(5);
+            ok("  09 0 0 0 → 기본값으로", app_batt_off_mv(&A) == 3250u);
             SV.offer = "C,076B0E60000012C002,0000";  /* CRC 틀림 */
             for (int g = 0; g < 100 && SV.offer != NULL; g++) {
                 ota_tick(true);

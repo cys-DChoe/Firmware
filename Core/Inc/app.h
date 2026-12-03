@@ -93,7 +93,7 @@
 #define APP_LTE_MODE_WAIT_MAX_S 86400u
 /* 원격 갱신 (12/1, 빌드 옵션 OTA_ENABLE 일 때만 켜짐 — 한 번 받는 데 LTE 데이터 약 0.4 MB)
  *   설정 명령 07 판4 길이3 보드1 (큰 쪽 먼저): 이 판을 LTE 로 받아라. LoRa 내려받기(포트 10) 또는 LTE 대답 본문의 "C,<hex>,<CRC-16 4 hex>" 줄로 옴
- *   (LTE 명령 줄은 07 만 받음). 판 번호 = 빌드 시각, 지금 판보다 새 판만 받음.
+ *   (LTE 명령 줄은 07 · 09 만 받음). 판 번호 = 빌드 시각, 지금 판보다 새 판만 받음.
  *   포트 7 올림: 01 판4 줄번호2 줄수1 = 줄 달라 (LTE 만) / 02 판4 상태1 오류1 진행%1 지금판4 = 상태 (LTE · LoRa)
  *   상태: 0–5 = ota_state_t · 6 새 판으로 켜져 지켜보는 중 · 7 새 판 확정 · 8 옛 판으로 되돌림 (6–8 은 보드 쪽이 app_ota_note 로 알림)
  *     · 9 켤 때 표식을 버림 (진단, app_ota_mark_dropped — 판 칸 = 그때 BKP5R, 오류 13–15 = 까닭, 진행% 칸 = 아래 비트) (12/1 검수 c)
@@ -152,6 +152,17 @@
  *   링에 못 넣은 1분 보고는 RAM 에서 LoRa 로 한 번 보냄 (순번은 이미 씀 — 안 보내면 영영 빈 순번, 12/1 검수 c-3).
  *   LoRa 다시 보내기: 20 s 에 하나 · 시간당 120개까지 · 다른 보낼 것이 없을 때만 · LTE 한 시간 묶음 중엔 안 함 */
 #define APP_CFG_ACK          0x08u
+/* 셀 문턱 바꾸기 (12/3 유섭님 — 모니터 페이지에서 바꿈): 09 멈춤2 다시2 LTE2 (mV, 큰 쪽 먼저). 0 = 펌웨어 기본값(아래 APP_BATT_OFF_MV ·
+ *   APP_BATT_ON_MV · APP_LTE_MIN_MV). 09 만 = 바꾸지 않고 지금 값만 알림. 받으면 바로 적용 · 저장(교정값 칸 — 외부 플래시, 없으면 거절).
+ *   범위: 멈춤 · LTE 2900–3600, 다시 3000–4100, 다시 ≥ 멈춤 + 100 (안 그러면 쉼 · 보냄이 매분 오감). 어기면 명령 전체 무시.
+ *   지금 값은 이벤트 기록 종류 7(report.h)로 알림 — 명령을 받을 때마다(같은 값이어도) · 넣은 값이 있으면 켤 때 한 번.
+ *   LoRa(포트 10) · LTE 대답 줄 "C,<hex>,<CRC>" 둘 다로 받음 (LTE 로 받는 설정은 07 과 이것뿐 — 12/3 유섭님이 허락, 값 범위로 막음).
+ *   주의: EG915U 전원 하한은 3.3 V — LTE 최소를 그 아래로 두면 연결 중 끊기거나 모듈이 다시 켜질 수 있음 */
+#define APP_CFG_BATT         0x09u
+#define APP_THR_LO_MV        2900u
+#define APP_THR_HI_MV        3600u
+#define APP_THR_ON_HI_MV     4100u
+#define APP_THR_GAP_MV       100u
 #define APP_RESEND_AGE_S     (7u * 86400u)        /* 이보다 오래된 기록은 안 보냄 (기록 시각 · 지금 시각을 다 믿을 때) */
 #define APP_RESEND_SLOTS     (7u * 1440u + 512u)  /* 링에서 거슬러 보는 한도 — 7일 치 1분 칸 + 이벤트 기록 여유 (시계를 못 믿을 때도) */
 #define APP_RESEND_GAP_S     20u
@@ -330,6 +341,7 @@ typedef struct {
     uint32_t ota_lte_put_s;     /* 마지막으로 실은 때 (up_s) */
     uint32_t ota_lte_rep0, ota_lte_ok0, ota_lte_drop0, ota_lte_posts0;   /* 실을 때 LTE 셈 (대답 수 · 200 수 · 버린 줄 · POST 수) */
     uint16_t ota_lte_need;      /* 실을 때 대답을 기다리던 POST 수 + 1 = 이 줄이 실린 POST 의 대답 차례 */
+    bool thr_report_pending;    /* 셀 문턱(이벤트 종류 7)을 알릴 차례 — 켤 때 · 명령 09 를 받을 때 */
     uint8_t lte_cmd[16];        /* LTE 대답 본문으로 온 명령 ("C,<hex>") — lte_step 밖에서 처리 */
     uint8_t lte_cmd_len;
     bool tx_is_lte;             /* 지금 보내는 것이 LTE 결과 (링 기록 아님) */
@@ -470,6 +482,12 @@ void app_set_fw_version(app_t *a, uint32_t ver);
  * err = APP_OTA_E_MK_*, mk = 버린 BKP4R, ver = 그때 BKP5R, swapped = 적용된 은행 바뀜.
  * 진행% 칸 = 비트 7 적용된 은행 바뀜 · 6 표식의 바뀜(MK_SWAP) · 5–4 상태 칸(1 시험 · 2 되돌림) · 3–0 켠 횟수(15 까지) */
 void app_ota_mark_dropped(app_t *a, uint8_t err, uint32_t mk, uint32_t ver, bool swapped);
+/* 지금 쓰는 셀 문턱 mV — 보내기 멈춤 · 다시 보냄 · LTE 켜기 최소 (명령 09 로 넣은 값, 없으면 기본값) */
+uint16_t app_batt_off_mv(const app_t *a);
+uint16_t app_batt_on_mv(const app_t *a);
+uint16_t app_lte_min_mv(const app_t *a);
+/* 빌드 옵션 BATT_THR_INIT: 저장된 문턱이 없을 때만 넣음 (명령 09 와 같은 범위 검사). 넣었으면 true */
+bool app_batt_thr_init(app_t *a, uint16_t off_mv, uint16_t on_mv, uint16_t lte_mv);
 /* 교정값 자리 연결 · 읽어서 계산에 적용 (app_init 뒤에) */
 void app_set_cal(app_t *a, nvlog_t *nv_cal);
 double app_cal_value(const app_t *a, unsigned k);          /* 지금 쓰는 값 (넣은 값 또는 기본값, cal_t 단위) */

@@ -15,6 +15,7 @@ static void ota_work(app_t *a);
 static bool ota_put_lte(app_t *a, const uint8_t *b, size_t n);
 static void ota_lora_end(app_t *a, bool ok);
 static void evt_drain(app_t *a, uint32_t now);
+static void evt_put(app_t *a, report_event_t *e);
 static void gone_work(app_t *a, uint32_t now);
 
 static void say(app_t *a, const char *m)
@@ -287,6 +288,100 @@ size_t app_cal_encode(const app_t *a, uint8_t o[APP_CAL_LEN])
     return APP_CAL_LEN;
 }
 
+/* ── 셀 문턱 (app.h APP_CFG_BATT, 12/3 유섭님) ── */
+static const uint16_t THR_DEF[3] = {APP_BATT_OFF_MV, APP_BATT_ON_MV, APP_LTE_MIN_MV};
+
+static uint16_t thr_get(const uint16_t v[3], unsigned k)
+{
+    return v[k] != 0u ? v[k] : THR_DEF[k];
+}
+
+uint16_t app_batt_off_mv(const app_t *a) { return thr_get(a->cal.thr_mv, 0u); }
+uint16_t app_batt_on_mv(const app_t *a) { return thr_get(a->cal.thr_mv, 1u); }
+uint16_t app_lte_min_mv(const app_t *a) { return thr_get(a->cal.thr_mv, 2u); }
+
+/* 넣은 칸(0 아님)은 범위 안 · 기본값과 섞은 실제 값으로 다시 ≥ 멈춤 + 100 */
+static bool thr_ok(const uint16_t v[3])
+{
+    if ((v[0] != 0u && (v[0] < APP_THR_LO_MV || v[0] > APP_THR_HI_MV)) ||
+        (v[1] != 0u && (v[1] < APP_THR_LO_MV + APP_THR_GAP_MV || v[1] > APP_THR_ON_HI_MV)) ||
+        (v[2] != 0u && (v[2] < APP_THR_LO_MV || v[2] > APP_THR_HI_MV))) {
+        return false;
+    }
+    return thr_get(v, 1u) >= thr_get(v, 0u) + APP_THR_GAP_MV;
+}
+
+/* 받아들인 새 문턱을 저장 · 알림. 같은 값이면 저장 안 함 (알림은 함 — 서버가 받은 것을 확인) */
+static bool thr_apply(app_t *a, const uint16_t v[3], const char *who)
+{
+    a->thr_report_pending = true;
+    if (memcmp(v, a->cal.thr_mv, sizeof(a->cal.thr_mv)) == 0) {
+        say(a, "설정: 셀 문턱 같은 값 — 그대로");
+        return true;
+    }
+    memcpy(a->cal.thr_mv, v, sizeof(a->cal.thr_mv));
+    flash_on(a, true);
+    const bool ok = cal_save(a->nv_cal, &a->cal) == NVLOG_OK;
+    flash_on(a, false);
+    char m[128];
+    snprintf(m, sizeof(m), "%s: 셀 문턱 멈춤 %u · 다시 %u · LTE %u mV%s", who, (unsigned)app_batt_off_mv(a),
+             (unsigned)app_batt_on_mv(a), (unsigned)app_lte_min_mv(a), ok ? "" : " (저장 실패 — 다시 켜면 옛 값)");
+    say(a, m);
+    a->batt_low_n = 0u;                 /* 새 멈춤 문턱으로 처음부터 셈 · 쉬는 중이면 다음 1분 측정이 새 '다시' 문턱과 견줌 */
+    return true;
+}
+
+static bool thr_command(app_t *a, const uint8_t *d, uint8_t len)
+{
+    if (len == 1u) {
+        a->thr_report_pending = true;   /* 바꾸지 않고 지금 값만 */
+        return true;
+    }
+    if (len != 7u) {
+        say(a, "설정: 셀 문턱 명령 모양이 틀림 — 무시");
+        return false;
+    }
+    if (a->nv_cal == NULL) {
+        say(a, "설정: 셀 문턱 저장 자리가 없음 — 무시");
+        return false;
+    }
+    const uint16_t v[3] = {(uint16_t)(d[1] << 8 | d[2]), (uint16_t)(d[3] << 8 | d[4]), (uint16_t)(d[5] << 8 | d[6])};
+    if (!thr_ok(v)) {
+        say(a, "설정: 셀 문턱 범위 밖 (멈춤 · LTE 2.9–3.6 V, 다시 ≥ 멈춤 + 0.1 V) — 무시");
+        return false;
+    }
+    return thr_apply(a, v, "설정");
+}
+
+bool app_batt_thr_init(app_t *a, uint16_t off_mv, uint16_t on_mv, uint16_t lte_mv)
+{
+    const uint16_t v[3] = {off_mv, on_mv, lte_mv};
+    if (a->nv_cal == NULL || a->cal.thr_mv[0] != 0u || a->cal.thr_mv[1] != 0u || a->cal.thr_mv[2] != 0u || !thr_ok(v)) {
+        return false;
+    }
+    return thr_apply(a, v, "빌드 옵션");
+}
+
+/* 종류 7 이벤트 기록으로 지금 문턱을 알림 */
+static void thr_event(app_t *a, uint32_t now)
+{
+    report_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.kind = REPORT_EV_BATT_THR;
+    e.start_s = now;
+    e.nm3 = NAN;
+    e.m3 = NAN;
+    e.thr_mv[0] = app_batt_off_mv(a);
+    e.thr_mv[1] = app_batt_on_mv(a);
+    e.thr_mv[2] = app_lte_min_mv(a);
+    for (unsigned k = 0; k < 3u; k++) {
+        if (a->cal.thr_mv[k] != 0u) {
+            e.thr_set |= (uint8_t)(1u << k);
+        }
+    }
+    evt_put(a, &e);
+}
+
 void app_set_cal(app_t *a, nvlog_t *nv_cal)
 {
     a->nv_cal = nv_cal;
@@ -297,8 +392,22 @@ void app_set_cal(app_t *a, nvlog_t *nv_cal)
         flash_on(a, false);
     }
     if (!cal_ok(&a->cal)) {
+        uint16_t thr[3];
+        memcpy(thr, a->cal.thr_mv, sizeof(thr));
         memset(&a->cal, 0, sizeof(a->cal));  /* 저장값이 깨졌으면 기본값으로 (계산이 엉뚱해지지 않게) */
+        memcpy(a->cal.thr_mv, thr, sizeof(thr));   /* 셀 문턱은 따로 검사 */
         say(a, "교정값: 저장값이 범위 밖 — 기본값으로");
+    }
+    if (!thr_ok(a->cal.thr_mv)) {
+        memset(a->cal.thr_mv, 0, sizeof(a->cal.thr_mv));
+        say(a, "셀 문턱: 저장값이 범위 밖 — 기본값으로");
+    }
+    if (a->cal.thr_mv[0] != 0u || a->cal.thr_mv[1] != 0u || a->cal.thr_mv[2] != 0u) {
+        a->thr_report_pending = true;       /* 명령으로 넣은 문턱이 있으면 켤 때 한 번 알림 (없으면 기본값 — 서버도 기본값으로 봄) */
+        char m[96];
+        snprintf(m, sizeof(m), "셀 문턱: 멈춤 %u · 다시 %u · LTE %u mV (명령으로 넣은 값)", (unsigned)app_batt_off_mv(a),
+                 (unsigned)app_batt_on_mv(a), (unsigned)app_lte_min_mv(a));
+        say(a, m);
     }
     cal_to_cfg(&a->cal, &a->meter.cfg);
     if (a->cal.has != 0u) {
@@ -335,6 +444,7 @@ static bool cal_command(app_t *a, const uint8_t *d, uint8_t len)
     }
     if (len == 2u && d[1] == 0x00u) {
         memset(&c, 0, sizeof(c));
+        memcpy(c.thr_mv, a->cal.thr_mv, sizeof(c.thr_mv));   /* 셀 문턱(명령 09)은 그대로 */
     } else if (len >= 6u && (len - 1u) % 5u == 0u && (len - 1u) / 5u <= CAL_N) {
         /* 칸을 다 넣고 나서 한 번만 검사 · 적용 — 같이 바뀌는 a · b · Re 최소가 섞인 채로 계산되지 않게 */
         for (uint8_t i = 1u; i < len; i += 5u) {
@@ -519,6 +629,9 @@ bool app_downlink(app_t *a, uint8_t port, const uint8_t *d, uint8_t len)
     if (d[0] == APP_CFG_CAL) {
         return cal_command(a, d, len);
     }
+    if (d[0] == APP_CFG_BATT) {
+        return thr_command(a, d, len);
+    }
     if (d[0] == APP_CFG_ACK && len == 3u) {
         return ack_take(a, (uint16_t)((d[1] << 8) | d[2]), "LoRa");
     }
@@ -606,8 +719,9 @@ static void on_lte_line(void *ctx, const char *line)
         return;
     }
     /* 명령 줄 "C,<hex>,<CRC-16 4 hex>" — CRC = ota_crc16(명령 바이트). 대답이 끊겨 읽힐 때 줄 토막이 명령으로 보이는 일을 막음.
-     * LTE 로는 원격 갱신(07)만 받음: 보고 연결 TLS 는 인증서를 확인하지 않아(seclevel 0) 길 중간에서 넣은 명령일 수 있음 —
-     * 07 은 받은 파일을 서명으로 다시 검사하니 괜찮고, 교정값 등 다른 설정은 LoRa(망 키로 보호)로만 (12/1 검수) */
+     * LTE 로는 원격 갱신(07) · 셀 문턱(09)만 받음: 보고 연결 TLS 는 인증서를 확인하지 않아(seclevel 0) 길 중간에서 넣은 명령일 수 있음 —
+     * 07 은 받은 파일을 서명으로 다시 검사하니 괜찮고, 교정값 등 다른 설정은 LoRa(망 키로 보호)로만 (12/1 검수).
+     * 09 는 12/3 유섭님이 LTE 전용 빌드에서도 페이지로 바꾸려고 허락 — 값 범위(2.9–4.1 V)로만 막음 */
     const char *comma = strchr(line + 2, ',');
     const size_t n = comma != NULL ? (size_t)(comma - (line + 2)) : 0u;
     if (n < 2u || n % 2u != 0u || n / 2u > sizeof(a->lte_cmd) || strlen(comma + 1) != 4u || a->lte_cmd_len != 0u) {
@@ -629,7 +743,7 @@ static void on_lte_line(void *ctx, const char *line)
         }
         crc = (uint16_t)(crc << 4 | (uint16_t)v);
     }
-    if (crc != ota_crc16(b, n / 2u) || b[0] != APP_CFG_OTA) {
+    if (crc != ota_crc16(b, n / 2u) || (b[0] != APP_CFG_OTA && b[0] != APP_CFG_BATT)) {
         return;
     }
     memcpy(a->lte_cmd, b, n / 2u);
@@ -904,9 +1018,9 @@ bool app_lte_test(app_t *a)
         return false;
     }
     const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
-    if (mv < APP_LTE_MIN_MV) {
+    if (mv < app_lte_min_mv(a)) {
         a->lte_refused++;
-        say(a, "LTE: 셀이 3.30 V 아래 — 시험 안 함");
+        say(a, "LTE: 셀이 LTE 최소 문턱 아래 — 시험 안 함");
         memset(&a->lte_last, 0, sizeof(a->lte_last));
         a->lte_last.code = LTE_R_LOW_BATT;  /* 서버가 '셀 낮아 안 함'을 알게 결과로 올림 */
         a->lte_last.csq = 99;
@@ -965,9 +1079,9 @@ static void lte_work(app_t *a, bool report)
         (int32_t)(now - a->lte_mode_next_s) >= 0) {
         a->lte_link_next_s = now + APP_LTE_LINK_RETRY_S;    /* 못 열고 꺼지면 이때 다시 */
         const uint16_t mv = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
-        if (mv < APP_LTE_MIN_MV) {
+        if (mv < app_lte_min_mv(a)) {
             a->lte_refused++;
-            say(a, "LTE: 셀이 3.30 V 아래 — 보고 연결 안 켬");
+            say(a, "LTE: 셀이 LTE 최소 문턱 아래 — 보고 연결 안 켬");
         } else if (lte_link_start(a->lte, now)) {
             a->lte_link_starts++;
             say(a, "LTE: 보고 연결 켜기 시작");
@@ -1103,7 +1217,7 @@ rak_err_t app_lora_start(app_t *a)
     rak_give_up(a->rak);                    /* 처음부터 다시: 전에 기다리던 소식은 버림 */
     /* 켤 때 셀이 이미 낮으면 가입(송신)부터 하지 않음 — 1분 보고 한 번으로 바로 쉬러 가게 */
     const uint16_t mv0 = a->hw.batt_mv != NULL ? a->hw.batt_mv(a->hw.ctx) : 0u;
-    if (mv0 != 0u && mv0 < APP_BATT_OFF_MV) {
+    if (mv0 != 0u && mv0 < app_batt_off_mv(a)) {
         a->batt_low_n = (uint8_t)(APP_BATT_OFF_COUNT - 1u);
         a->next_lora_try_s = a->hw.now_s(a->hw.ctx) + APP_JOIN_RETRY_S;
         say(a, "LoRa: 셀이 낮아 시작 안 함");
@@ -1187,7 +1301,7 @@ static void build_report(app_t *a, const meter_minute_t *mm, uint32_t now, repor
         f |= a->batt_flags;
         if (a->batt_off) {
             /* 쉬는 중: 매분 잰 셀이 ON 이상이면 이 기록부터 다시 보냄 — 밀린 기록은 다시 보내기로 (12/1 유섭님) */
-            if (mv >= APP_BATT_ON_MV) {
+            if (mv >= app_batt_on_mv(a)) {
                 a->batt_off = false;
                 a->batt_low_n = 0;
                 char m[64];
@@ -1196,7 +1310,7 @@ static void build_report(app_t *a, const meter_minute_t *mm, uint32_t now, repor
             }
         } else {
             /* 3.3 V 종료: 한 번 튄 값으로 멈추지 않게 이어서 낮을 때만 */
-            a->batt_low_n = (mv < APP_BATT_OFF_MV) ? (uint8_t)(a->batt_low_n + 1u) : 0u;
+            a->batt_low_n = (mv < app_batt_off_mv(a)) ? (uint8_t)(a->batt_low_n + 1u) : 0u;
             if (a->batt_low_n >= APP_BATT_OFF_COUNT) {
                 f |= REPORT_F_BATT_OFF;
                 a->batt_off_pending = true;
@@ -1217,6 +1331,10 @@ static void do_minute(app_t *a, uint32_t now)
     report_t r;
     build_report(a, &mm, now, &r);
     gone_work(a, now);                  /* 배터리 없음 의심 (12/2) — 이벤트 순번을 이 분 누적 저장에 같이 넣음 */
+    if (a->thr_report_pending) {
+        a->thr_report_pending = false;
+        thr_event(a, now);              /* 셀 문턱 (12/3) — 켤 때 · 명령 09 뒤 첫 1분 */
+    }
     {
         /* 보드에서 값을 바로 보게 1분마다 한 줄 (보드 오면 2 · 4 · 7단계) */
         char m[384];                    /* 보통 250 B, 값이 다 커도 320 B 안 (11/24 SDP810 · DS18B20 · 영점, 12/1 실제 부피 · 함체 온도) */
@@ -1340,7 +1458,7 @@ static bool send_ram(app_t *a)
 /* 이벤트 기록 하나를 묶고 → LTE 한 줄(열려 있으면) → 링에 넣고 보낼 줄에. 순번은 여기서 매김 (e->seq 를 채움) */
 static void evt_put(app_t *a, report_event_t *e)
 {
-    static const char *const KIND[] = {"?", "조리", "고갈", "방출", "누설", "배터리 없음 의심", "배터리 돌아옴"};
+    static const char *const KIND[] = {"?", "조리", "고갈", "방출", "누설", "배터리 없음 의심", "배터리 돌아옴", "셀 문턱"};
     e->seq = a->counter.evt_seq++;
     uint8_t b[REPORT_EVENT_LEN];
     report_event_encode(e, b);
@@ -1834,9 +1952,9 @@ static void hourly_work(app_t *a)
             say(a, "LTE 묶음: LTE 만 설정 실패 뒤 기다리는 중 — 이번 시간 건너뜀");
             return;
         }
-        if (a->batt_off || mv < APP_LTE_MIN_MV) {
+        if (a->batt_off || mv < app_lte_min_mv(a)) {
             a->hb_skips++;
-            say(a, a->batt_off ? "LTE 묶음: 쉬는 중 — 이번 시간 건너뜀" : "LTE 묶음: 셀이 3.30 V 아래 — 이번 시간 건너뜀");
+            say(a, a->batt_off ? "LTE 묶음: 쉬는 중 — 이번 시간 건너뜀" : "LTE 묶음: 셀이 LTE 최소 문턱 아래 — 이번 시간 건너뜀");
             return;
         }
         if (lte_busy(a->lte) && !a->lte->link_on) {

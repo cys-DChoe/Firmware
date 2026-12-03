@@ -212,6 +212,18 @@
   .ev-tbl td.k-cook { color: var(--ok); font-weight: 600; }
   .ev-tbl td.k-warn { color: var(--warn); font-weight: 600; }
   .ev-tbl td.k-bad { color: var(--bad); font-weight: 600; }
+  /* 셀 문턱 (12/3, 설정 09) */
+  .thr { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .thr .lora-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .thr .tv { font-size: 20px; }
+  .thr-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+  .thr-form label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .thr-form input { width: 5em; font: inherit; font-weight: 600; color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+  .thr-btns { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+  .thr-btns .btn { padding: 5px 11px; font-size: 12px; white-space: nowrap; }
+  .thr-msg { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .thr-msg.warn { color: var(--warn); } .thr-msg.bad { color: var(--bad); } .thr-msg.ok { color: var(--ok); }
+  @media (max-width: 520px) { .thr .lora-tiles { grid-template-columns: 1fr; } }
   .cadence { margin-top: 16px; }
   .cad-tbl { max-height: none; }
   .cad-tbl table { min-width: 640px; }
@@ -479,6 +491,26 @@
       <div class="tile"><p class="eyebrow">보고 번호</p><div class="tv num"><span id="lo-seq">—</span></div><p class="ts num" id="lo-sub">마지막 보고 기준</p></div>
     </div>
     <ul class="lora-flags" id="lo-flags" aria-label="계량기 상태"></ul>
+    <div class="thr" id="thr">
+      <div class="lte-h"><p class="eyebrow">셀 문턱 · 설정 명령 09</p><span class="pill" id="thr-conn" data-state="offline">알림 없음</span></div>
+      <div class="lora-tiles">
+        <div class="tile"><p class="eyebrow">보내기 멈춤</p><div class="tv num"><span id="thr-off">—</span><small>V</small></div><p class="ts num" id="thr-off-sub">2번 이어서 아래면 쉼</p></div>
+        <div class="tile"><p class="eyebrow">다시 보냄</p><div class="tv num"><span id="thr-on">—</span><small>V</small></div><p class="ts num" id="thr-on-sub">쉬는 중 이 위면 다시</p></div>
+        <div class="tile"><p class="eyebrow">LTE 켜기 최소</p><div class="tv num"><span id="thr-lte">—</span><small>V</small></div><p class="ts num" id="thr-lte-sub">이 아래면 LTE 안 켬</p></div>
+      </div>
+      <form class="thr-form" id="thr-form" novalidate>
+        <label>멈춤 <input id="thr-in-off" class="num" type="number" inputmode="decimal" min="2.9" max="3.6" step="0.01" aria-label="보내기 멈춤 V"> V</label>
+        <label>다시 <input id="thr-in-on" class="num" type="number" inputmode="decimal" min="3.0" max="4.1" step="0.01" aria-label="다시 보냄 V"> V</label>
+        <label>LTE <input id="thr-in-lte" class="num" type="number" inputmode="decimal" min="2.9" max="3.6" step="0.01" aria-label="LTE 켜기 최소 V"> V</label>
+        <span class="thr-btns">
+          <button type="submit" class="btn primary" id="thr-send">보내기</button>
+          <button type="button" class="btn" id="thr-def">기본값으로</button>
+          <button type="button" class="btn" id="thr-cancel" hidden>보내기 취소</button>
+        </span>
+      </form>
+      <p class="thr-msg" id="thr-msg"></p>
+      <p class="hist-note">셀 전압이 '멈춤' 아래로 1분 측정 2번 이어지면 계량기가 보내기를 멈추고(재기 · 기록은 계속), '다시' 위로 오르면 밀린 것까지 보냄. 'LTE' 아래면 LTE 를 안 켬. 기본값 3.25 · 3.45 · 3.30 V. 범위: 멈춤 · LTE 2.9–3.6 V, 다시 ≥ 멈춤 + 0.1 V. 보내기를 누르면 맥 수신기가 이 계량기의 다음 LTE 보고 대답에 명령을 실어 보냄(들어갈 때까지 2분마다) — 계량기가 셀이 낮아 쉬는 중이면 LTE 를 안 켜서 못 받음. EG915U 전원 하한은 3.3 V 라 LTE 를 그 아래에서 켜면 끊기거나 모듈이 다시 켜질 수 있음.</p>
+    </div>
     <div class="lte" id="lte">
       <div class="lte-h"><p class="eyebrow">LTE 모듈 (EG915U) · 마지막 시험</p><span class="pill" id="lte-conn" data-state="offline">결과 없음</span></div>
       <div class="lora-tiles">
@@ -671,6 +703,7 @@ function meterApp(P, cfg) {
     if (d.cal && typeof d.cal === "object") v.cal = d.cal;
     if (d.track && typeof d.track === "object") v.track = d.track;
     if (Array.isArray(d.events)) v.events = d.events.filter((r) => r && typeof r.start_unix === "number");   /* 이벤트 기록 (12/1) — 늘 통째로 옴 */
+    for (const k of ["batt_thr", "batt_thr_want", "batt_thr_done", "batt_thr_file"]) if (k in d) v[k] = d[k] && typeof d[k] === "object" ? d[k] : null;   /* 셀 문턱 (12/3) */
     return true;
   }
   const newestT = () => { const v = state.dev; if (!v) return 0; return Math.max(v.min.length ? v.min[v.min.length - 1].rx_ms : 0, v.live.length ? v.live[v.live.length - 1].rx_ms : 0, v.lte ? v.lte.rx_ms : 0); };
@@ -1173,10 +1206,91 @@ function meterApp(P, cfg) {
       const tr = document.createElement("tr");
       const end = typeof r.end_unix === "number" ? r.end_unix : r.start_unix + (r.dur_s || 0);
       const cells = [[r.kind_name || "모름", EV_TONE[r.kind] || ""], [typeof r.event_seq === "number" ? String(r.event_seq) : "—", ""], [fmtStamp(r.start_unix), ""], [fmtEnd(r.start_unix, end), ""],
-        [typeof r.dur_s === "number" ? (r.dur_s < 90 ? r.dur_s + "초" : dur(r.dur_s * 1000)) : "—", ""], [evVol(r.std_l), "pv"], [evVol(r.act_l), ""]];
+        [r.kind === 7 && r.thr ? "멈춤 " + (r.thr.off_mv / 1000).toFixed(2) + " · 다시 " + (r.thr.on_mv / 1000).toFixed(2) + " · LTE " + (r.thr.lte_mv / 1000).toFixed(2) + " V"
+          : typeof r.dur_s === "number" ? (r.dur_s < 90 ? r.dur_s + "초" : dur(r.dur_s * 1000)) : "—", ""], [evVol(r.std_l), "pv"], [evVol(r.act_l), ""]];
       for (const [txt, cls] of cells) { const td = document.createElement("td"); td.textContent = txt; if (cls) td.className = cls; tr.append(td); }
       tb.append(tr);
     }
+  }
+  /* ── 셀 문턱 (12/3, 설정 09 — 맥 수신기가 LTE 대답에 실어 보냄) ── */
+  const THR_DEF = [3250, 3450, 3300], THR_KEYS = ["off_mv", "on_mv", "lte_mv"], THR_IN = ["thr-in-off", "thr-in-on", "thr-in-lte"];
+  let thrBusy = false, thrMsg = null, thrTone = "", thrDirty = false;
+  const V = (mv) => (typeof mv === "number" ? (mv / 1000).toFixed(2) : "—");
+  /* 지금 계량기가 쓰는 값: 마지막 종류 7 알림, 없으면 기본값 */
+  function thrNow() {
+    const t = state.dev && state.dev.batt_thr;
+    return t ? THR_KEYS.map((k) => t[k]) : THR_DEF.slice();
+  }
+  /* 펌웨어 thr_ok 와 같은 검사 (0 = 기본값). 틀리면 까닭 글 */
+  function thrCheck(v) {
+    const [off, on, lte] = v;
+    if (v.some((x) => !Number.isInteger(x) || x < 0)) return "숫자를 넣어야 함";
+    if (off && (off < 2900 || off > 3600)) return "멈춤은 2.90–3.60 V";
+    if (on && (on < 3000 || on > 4100)) return "다시는 3.00–4.10 V";
+    if (lte && (lte < 2900 || lte > 3600)) return "LTE 는 2.90–3.60 V";
+    const e = v.map((x, i) => x || THR_DEF[i]);
+    if (e[1] < e[0] + 100) return "다시(" + V(e[1]) + ")는 멈춤(" + V(e[0]) + ") + 0.10 V 이상";
+    return null;
+  }
+  function renderThr() {
+    const v = state.dev, t = v && v.batt_thr, f = v && v.batt_thr_file, w = v && v.batt_thr_want, dn = v && v.batt_thr_done, conn = $("thr-conn");
+    const now = thrNow();
+    ["thr-off", "thr-on", "thr-lte"].forEach((id, i) => { $(id).textContent = V(now[i]); });
+    const tag = (i) => (t ? (t.set && t.set[i] ? "넣은 값" : "기본값") : "기본값 (알림 없음)");
+    $("thr-off-sub").textContent = "2번 이어서 아래면 쉼 · " + tag(0);
+    $("thr-on-sub").textContent = "쉬는 중 이 위면 다시 · " + tag(1);
+    $("thr-lte-sub").textContent = "이 아래면 LTE 안 켬 · " + tag(2);
+    if (f) {
+      const sent = w && w.set_ms === f.set_ms ? w : null;
+      conn.dataset.state = "stale";
+      conn.textContent = sent && sent.sent_n ? "보내는 중 · " + sent.sent_n + "번 · 마지막 " + fmtTime(sent.sent_ms) : "적어 둠 · 다음 LTE 보고 때 보냄";
+    } else if (dn && typeof dn.done_ms === "number" && Date.now() - dn.done_ms < 6 * 3600000) {
+      conn.dataset.state = "live"; conn.textContent = "들어감 · " + fmtTime(dn.done_ms);
+    } else if (t) {
+      conn.dataset.state = "live"; conn.textContent = "계량기가 알림 · " + fmtTime(t.rx_ms);
+    } else { conn.dataset.state = "offline"; conn.textContent = "알림 없음"; }
+    const can = !!(state.mcp && !state.viewer && v);
+    const ins = THR_IN.map((id) => $(id));
+    if (!thrDirty && !ins.some((el) => el === document.activeElement)) {
+      const show = f ? THR_KEYS.map((k, i) => f[k] || THR_DEF[i]) : now;
+      ins.forEach((el, i) => { el.value = typeof show[i] === "number" ? (show[i] / 1000).toFixed(2) : ""; });
+    }
+    for (const el of ins) el.disabled = !can || thrBusy;
+    $("thr-send").disabled = $("thr-def").disabled = !can || thrBusy;
+    $("thr-cancel").hidden = !f; $("thr-cancel").disabled = !can || thrBusy;
+    const m = $("thr-msg");
+    let msg = thrMsg, tone = thrTone;
+    if (!msg && !can) { msg = state.viewer ? "바꾸기는 페이지 주인의 맥 화면에서만 됨." : v ? "계량기 서버를 아직 못 읽음." : "이 판의 계량기 보고가 아직 없음."; tone = ""; }
+    if (can && (!msg || tone === "ok")) {
+      const lteNow = f ? f.lte_mv || THR_DEF[2] : now[2];
+      if (lteNow < 3300) { msg = (msg ? msg + " · " : "") + "LTE 최소가 3.30 V 아래 — EG915U 전원 하한 밖이라 LTE 가 끊기거나 모듈이 다시 켜질 수 있음."; tone = "warn"; }
+    }
+    m.textContent = msg || ""; m.className = "thr-msg" + (tone ? " " + tone : "");
+  }
+  async function thrCall(args, okText) {
+    if (!state.mcp || thrBusy || !state.dev) return;
+    thrBusy = true; thrMsg = "보내는 중…"; thrTone = ""; renderThr();
+    try {
+      const r = await state.mcp.callTool(SERVER, "set_batt_thr", Object.assign({ dev_eui: state.dev.eui }, args));
+      const p = r && r.payload;
+      if (!p || !p.ok) throw { message: (p && p.error) || "응답 형식이 예상과 다름" };
+      state.dev.batt_thr_file = p.file || null;
+      thrDirty = false; thrMsg = okText; thrTone = "ok";
+    } catch (e) {
+      const c = e && e.code;
+      thrMsg = c === "not_in_manifest" || c === "tool_not_found" ? "맥의 계량기 서버가 옛 판이라 이 도구가 없음 — Claude 앱을 껐다 켜야 함."
+        : c === "approval_required" || c === "cancelled" || c === "declined" ? "허용을 안 해서 못 보냄." : "못 보냄: " + ((e && e.message) || String(c || "알 수 없음"));
+      thrTone = "bad";
+    } finally { thrBusy = false; renderThr(); }
+  }
+  function thrSend(ev) {
+    if (ev) ev.preventDefault();
+    const v = THR_IN.map((id) => { const x = Number($(id).value); return $(id).value.trim() === "" ? -1 : Math.round(x * 1000); });
+    const err = thrCheck(v);
+    if (err) { thrMsg = err; thrTone = "bad"; renderThr(); return; }
+    /* 기본값과 같은 칸은 0(기본값)으로 보냄 — 펌웨어 기본값이 바뀌면 따라가게 */
+    const send = v.map((x, i) => (x === THR_DEF[i] ? 0 : x));
+    thrCall({ off_mv: send[0], on_mv: send[1], lte_mv: send[2] }, "적어 둠 — 계량기의 다음 LTE 보고 때 보냄 (멈춤 " + V(v[0]) + " · 다시 " + V(v[1]) + " · LTE " + V(v[2]) + " V)");
   }
   function renderLte() {
     const v = state.dev, Lt = v && v.lte, conn = $("lte-conn");
@@ -1411,6 +1525,7 @@ function meterApp(P, cfg) {
     redraw();
     renderLora();
     renderEvents();
+    renderThr();
     renderLte();
     renderPaths();
     renderEndu();
@@ -1627,7 +1742,8 @@ function meterApp(P, cfg) {
     const t = newestT(), now = Date.now();
     if (t === state.pubT || now - state.pubAt < 10000) return;
     state.pubT = t; state.pubAt = now;
-    state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist, cal: v.cal, track: v.track || null, events: (v.events || []).slice(-30) } } })
+    state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist, cal: v.cal, track: v.track || null, events: (v.events || []).slice(-30),
+      batt_thr: v.batt_thr || null, batt_thr_want: v.batt_thr_want || null, batt_thr_done: v.batt_thr_done || null, batt_thr_file: v.batt_thr_file || null } } })
       .catch((e) => { const c = e && e.code; if (c === "invalid_argument" || c === "revoked" || c === "not_granted") state.pubOff = true; });
   }
   function subscribeShared() {
@@ -1683,10 +1799,14 @@ function meterApp(P, cfg) {
   $("tm-clear").addEventListener("click", () => tmPress("clear"));
   $("tm-save").addEventListener("click", tmSaveCsv);
   $("tm-cal-copy").addEventListener("click", calCopy);
+  $("thr-form").addEventListener("submit", thrSend);
+  for (const id of THR_IN) $(id).addEventListener("input", () => { thrDirty = true; thrMsg = null; });
+  $("thr-def").addEventListener("click", () => { thrDirty = false; thrCall({ off_mv: 0, on_mv: 0, lte_mv: 0 }, "적어 둠 — 기본값(3.25 · 3.45 · 3.30 V)으로 되돌림, 다음 LTE 보고 때 보냄"); });
+  $("thr-cancel").addEventListener("click", () => { thrDirty = false; thrCall({ cancel: true }, "보내기 취소함 (이미 들어간 값은 그대로)"); });
   $("tm-meter").addEventListener("change", () => { const v = Number($("tm-meter").value); tmPress("meter", v > 0 ? v : 0); });
   $("tm-meter").addEventListener("keydown", (e) => { if (e.key === "Enter") $("tm-meter").blur(); });
   setInterval(renderTimer, 500);
-  setInterval(() => { renderHead(); renderRail(); renderLora(); renderLte(); renderPaths(); renderEndu(); }, 5000);   /* '몇 초 전' · 멈춤 표시 */
+  setInterval(() => { renderHead(); renderRail(); renderLora(); renderThr(); renderLte(); renderPaths(); renderEndu(); }, 5000);   /* '몇 초 전' · 멈춤 표시 */
   if (window.ResizeObserver) new ResizeObserver(() => redraw()).observe($("chart")); else window.addEventListener("resize", redraw);
   const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
   if (mq && mq.addEventListener) mq.addEventListener("change", redraw);

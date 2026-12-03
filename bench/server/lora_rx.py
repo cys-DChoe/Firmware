@@ -16,6 +16,10 @@ ChirpStack 쪽 설정: Applications → gasmeter → Integrations → HTTP
     lora/events-YYYY-MM-DD.csv    이벤트 기록(포트 9, 12/1) — 두 길로 와도 처음 온 한 번만 (via 칸 = 처음 온 길)
   배터리 없음 의심 (12/2, 포트 9 종류 5 · 6): latest.json 기기 칸에 batt_missing(True · False) · batt_missing_ms(마지막으로 '의심' 기록을
     받은 시각) · batt_gone(자세한 것) — 아래 _batt_state 설명
+  셀 문턱 (12/3, 포트 9 종류 7 · 설정 명령 09): 계량기가 알린 지금 값 = 기기 칸 batt_thr. 바꿀 값은 lora/cmd/<DevEUI>.json
+    ({"off_mv", "on_mv", "lte_mv", "set_ms"}, 0 = 펌웨어 기본값 — 모니터 페이지 → meter_server.py set_batt_thr 가 씀)에 두면
+    LTE 대답에 명령 줄 "C,09…" 를 2분마다 실음(갱신 명령 줄이 없을 때만). 계량기가 같은 값을 종류 7 로 알리면 파일을 지우고 끝.
+    보내는 중인 것 = batt_thr_want (sent_n · sent_ms), 끝난 것 = batt_thr_done — 아래 _thr_* 설명
 
 원격 갱신 (12/1, 형식은 ota_srv.py · 저장소 Core/Inc/ota.h): 이 파일 옆 ota 폴더 (BENCH_OTA_DIR 로 바꿀 수 있음)
     ota/<이름>.ota        tools/ota_pack.py 가 만든 갱신 파일
@@ -32,6 +36,7 @@ import base64
 import csv
 import hmac
 import secrets
+import struct
 import ipaddress
 import json
 import os
@@ -91,6 +96,11 @@ OTA_DIR = os.environ.get("BENCH_OTA_DIR", os.path.join(_HERE, "ota"))
 OTA_REQ_MAX = 32                 # 한 번에 주는 줄 수 상한 (계량기는 16줄씩 달라고 함)
 OTA_POST_MAX = 64                # POST 하나의 대답에 싣는 갱신 줄 상한
 OTA_OFFER_GAP_MS = 60 * 1000     # 명령 줄 "C,…" 은 기기마다 이 간격으로 한 번만
+# 셀 문턱 (12/3 유섭님 — 펌웨어 Core/Inc/app.h APP_CFG_BATT 와 같은 값 · 같은 범위 검사)
+THR_DIR = os.path.join(LOG_DIR, "cmd")
+THR_DEF = (3250, 3450, 3300)      # 멈춤 · 다시 보냄 · LTE 켜기 최소 mV (0 을 보내면 이 값)
+THR_LO, THR_HI, THR_ON_HI, THR_GAP = 2900, 3600, 4100, 100
+THR_GAP_MS = 120 * 1000           # 같은 기기에 명령 줄을 다시 싣는 간격 (계량기는 다음 1분에 종류 7 로 알림)
 OTA_FETCH_MS = 60 * 1000         # 줄을 달라고 한 지 이만큼 안 지났으면 받는 중 → 명령 줄 안 보냄
 OTA_HOLD_MS = 60 * 60 * 1000     # "받음 · 바꾸기 직전" · "새 판으로 켜짐" 을 들은 뒤 이만큼은 명령 줄을 쉼 (확정 · 되돌림을 기다림 — 확정은 켠 뒤 10분 + 보고 1번이라 넉넉히)
 OTA_FAIL_MAX = 3                 # 같은 판에서 실패 보고가 이만큼 오면 그만 알림
@@ -338,6 +348,14 @@ def _event_up(dev, eui, name, raw, via, now_ms):
         evs.remove(min(evs, key=lambda e: e.get("rx_ms") or 0))
     evs.sort(key=lambda e: (e.get("start_unix") or 0, e.get("event_seq") or 0))
     _csv_event(ev, eui, name)
+    if dec["kind"] == report_decode.EV_BATT_THR:
+        done = _thr_seen(dev, eui, dec, via, now_ms)
+        t = dec["thr"]
+        what = (f"{name} 셀 문턱 멈춤 {t['off_mv']} · 다시 {t['on_mv']} · LTE {t['lte_mv']} mV"
+                f"{' — 페이지에서 보낸 값 들어감' if done else ''} ({'LTE' if via == 'lte' else 'LoRa'})")
+        if via == "lte":
+            print(time.strftime("%H:%M:%S"), what, flush=True)
+        return what
     if batt:
         _batt_state(dev, dec, via, now_ms)
         what = f"{name} 이벤트 #{dec['event_seq']} {dec['kind_name']} · {dec['dur_s']} s ({'LTE' if via == 'lte' else 'LoRa'})"
@@ -346,6 +364,88 @@ def _event_up(dev, eui, name, raw, via, now_ms):
         return what
     vol = "넘침" if dec["std_l"] is None else f"{dec['std_l']:.1f} NL"
     return f"{name} 이벤트 #{dec['event_seq']} {dec['kind_name']} · {dec['dur_s']} s · {vol} ({'LTE' if via == 'lte' else 'LoRa'})"
+
+
+def thr_valid(off, on, lte):
+    """펌웨어 thr_ok 와 같음: 0 = 기본값, 넣은 칸은 범위 안, 실제 값으로 다시 ≥ 멈춤 + 100"""
+    v = (off, on, lte)
+    if not all(isinstance(x, int) and 0 <= x <= 0xFFFF for x in v):
+        return False
+    if (off and not THR_LO <= off <= THR_HI) or (on and not THR_LO + THR_GAP <= on <= THR_ON_HI) or (lte and not THR_LO <= lte <= THR_HI):
+        return False
+    eff = [x or d for x, d in zip(v, THR_DEF)]
+    return eff[1] >= eff[0] + THR_GAP
+
+
+def thr_cmd(off, on, lte):
+    """설정 명령 09 바이트: 09 멈춤2 다시2 LTE2 (큰 쪽 먼저)"""
+    return struct.pack(">BHHH", 9, off, on, lte)
+
+
+def _thr_path(eui):
+    return os.path.join(THR_DIR, eui.lower() + ".json")
+
+
+def _thr_want(eui):
+    """lora/cmd/<eui>.json 의 바꿀 값 (형식 · 범위가 틀리면 None)"""
+    try:
+        with open(_thr_path(eui), encoding="utf-8") as f:
+            w = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(w, dict):
+        return None
+    off, on, lte = w.get("off_mv"), w.get("on_mv"), w.get("lte_mv")
+    if not thr_valid(off, on, lte):
+        return None
+    return {"off_mv": off, "on_mv": on, "lte_mv": lte, "set_ms": w.get("set_ms")}
+
+
+def _thr_line(eui, now_ms):
+    """LTE 대답에 실을 셀 문턱 명령 줄 "C,09…,<CRC>" (없거나 아직 다시 보낼 때가 아니면 None). 잠금(_lock) 안에서 부름."""
+    dev = _devices.get(eui)
+    if dev is None:
+        return None
+    w = _thr_want(eui)
+    old = dev.get("batt_thr_want") if isinstance(dev.get("batt_thr_want"), dict) else {}
+    if w is None:
+        if old:
+            dev["batt_thr_want"] = None          # 파일을 지움 (페이지에서 취소)
+        return None
+    same = all(old.get(k) == w[k] for k in ("off_mv", "on_mv", "lte_mv", "set_ms"))
+    st = dict(w, sent_n=old.get("sent_n", 0) if same else 0, sent_ms=old.get("sent_ms") if same else None)
+    dev["batt_thr_want"] = st
+    if st["sent_ms"] is not None and 0 <= now_ms - st["sent_ms"] < THR_GAP_MS:
+        return None
+    st["sent_ms"] = now_ms
+    st["sent_n"] += 1
+    c = thr_cmd(w["off_mv"], w["on_mv"], w["lte_mv"])
+    print(time.strftime("%H:%M:%S"), f"셀 문턱: {dev.get('name') or eui} 에 보냄 ({st['sent_n']}번째) — {c.hex()}", flush=True)
+    return "C,%s,%04X" % (c.hex().upper(), ota_srv.crc16(c))
+
+
+def _thr_seen(dev, eui, dec, via, now_ms):
+    """종류 7 하나: 기기 칸 batt_thr 를 고치고, 보내던 값과 같으면 파일을 지우고 True. 잠금(_lock) 안에서 부름.
+    늦게 온 옛 알림(이벤트 순번이 앞)은 batt_thr 를 안 고침."""
+    t = dec["thr"]
+    cur = dev.get("batt_thr") if isinstance(dev.get("batt_thr"), dict) else None
+    if cur and isinstance(cur.get("event_seq"), int) and -EVSEQ_RESET < _evseq_d(dec["event_seq"], cur["event_seq"]) <= 0:
+        return False
+    dev["batt_thr"] = dict(t, event_seq=dec["event_seq"], unix=dec["start_unix"], rx_ms=now_ms, via=via)
+    w = _thr_want(eui)
+    if w is None:
+        return False
+    for k, key in enumerate(("off_mv", "on_mv", "lte_mv")):
+        if (w[key] == 0 and t["set"][k]) or (w[key] != 0 and (not t["set"][k] or t[key] != w[key])):
+            return False
+    try:
+        os.remove(_thr_path(eui))
+    except OSError:
+        pass
+    sent = dev.get("batt_thr_want") if isinstance(dev.get("batt_thr_want"), dict) else {}
+    dev["batt_thr_done"] = dict(w, done_ms=now_ms, sent_n=sent.get("sent_n"))
+    dev["batt_thr_want"] = None
+    return True
 
 
 def _pick(d, *names):
@@ -968,6 +1068,8 @@ def handle_lte(text, now_ms=None):
             except Exception as e:  # 갱신 쪽 문제로 보고 받기를 막지 않게
                 c = None
                 print("갱신 알림 실패:", type(e).__name__, e, flush=True)
+            if not c:
+                c = _thr_line(eui, now_ms)   # 셀 문턱 (12/3) — 계량기는 명령 줄을 한 번에 하나만 받음, 갱신이 먼저
             if c:
                 replies.insert(0, c)   # 명령 줄을 맨 앞에 (대답 첫 토막에 들어가게)
     _ack_lte_reply(acks, replies, now_ms)   # 받은 순번 "A,…" (12/1 유섭님)

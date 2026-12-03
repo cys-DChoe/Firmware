@@ -12,7 +12,7 @@
 
 #define PERSIST_SETTINGS_LEN  54u   /* 옛 50 · 52 B 판도 읽힘: 빠진 칸은 0 */
 #define PERSIST_COUNTER_LEN   49u   /* 옛 38 · 42 · 43 B 판도 읽힘: 빠진 칸은 0 (11/18, 12/1 이벤트 순번 · 누설 시작 +6 B) */
-#define PERSIST_CAL_LEN       34u   /* 교정값: 형식 1 · 칸 표시 1 · float 8개 (11/24) */
+#define PERSIST_CAL_LEN       40u   /* 교정값: 형식 1 · 칸 표시 1 · float 8개 (11/24) + 셀 문턱 mV 3개 (12/3, 옛 34 B 판은 0 = 기본값) */
 #define CAL_N                 8u
 
 typedef struct {
@@ -61,6 +61,9 @@ enum {
 typedef struct {
     uint8_t has;        /* 비트 k = v[k] 를 넣었음 */
     float v[CAL_N];
+    /* 셀 문턱 (설정 명령 09, 12/3 유섭님) — 0 = 펌웨어 기본값. 교정값과 같은 저장 칸에 둠(설정 칸 54 B 가 꽉 참).
+     * [0] 보내기 멈춤 · [1] 다시 보냄 · [2] LTE 켜기 최소 (app.h APP_BATT_OFF_MV · APP_BATT_ON_MV · APP_LTE_MIN_MV) */
+    uint16_t thr_mv[3];
 } cal_t;
 
 void settings_default(settings_t *s);

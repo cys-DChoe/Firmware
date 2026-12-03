@@ -202,7 +202,7 @@ int main(int argc, char **argv)
 
     printf("이벤트 기록 (포트 9, 12/1)\n");
     {
-        const report_event_t e = {REPORT_EV_COOK, 0x0A0B, 1794819600u, 754u, 0.1234, 0.13579};
+        const report_event_t e = {REPORT_EV_COOK, 0x0A0B, 1794819600u, 754u, 0.1234, 0.13579, {0, 0, 0}, 0};
         uint8_t eb[REPORT_EVENT_LEN];
         ok("20 바이트 · 포트 9", report_event_encode(&e, eb) == 20u && REPORT_EVENT_LEN == 20u && REPORT_EVENT_PORT == 9u);
         /* 1794819600 = 6A FA C6 10 · 754 = 02 F2 · 1234 = 04 D2 · 1358 = 05 4E (0.13579 → 1357.9 반올림) */
@@ -234,9 +234,9 @@ int main(int argc, char **argv)
         bad[1] = 0;
         const bool k0 = !report_event_decode(bad, 20, &d);
         bad[1] = REPORT_EV_MAX + 1u;
-        ok("형식 2 · 종류 0 · 7 거부", v_bad && k0 && !report_event_decode(bad, 20, &d));
+        ok("형식 2 · 종류 0 · 8 거부", v_bad && k0 && !report_event_decode(bad, 20, &d));
         /* 배터리 없음 의심 (12/2): 종류 5 = 의심 중 · 6 = 돌아옴, 부피 칸은 뜻 없음(FFFFFFFF) */
-        const report_event_t g = {REPORT_EV_BATT_GONE, 0x0102, 1794819600u, 600u, NAN, NAN};
+        const report_event_t g = {REPORT_EV_BATT_GONE, 0x0102, 1794819600u, 600u, NAN, NAN, {0, 0, 0}, 0};
         const uint8_t gw[20] = {1, 5, 0x01, 0x02, 0x6A, 0xFA, 0xC6, 0x10, 0, 0, 0x02, 0x58,
                                 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
         report_event_encode(&g, eb);
@@ -246,7 +246,15 @@ int main(int argc, char **argv)
                                                                               isnan(d.nm3) && isnan(d.m3));
         eb[1] = REPORT_EV_BATT_BACK;
         ok("배터리 돌아옴(종류 6)도 풂 · 종류 번호는 5 · 6 (서버와 약속)", report_event_decode(eb, 20, &d) && d.kind == 6u &&
-                                                                          REPORT_EV_BATT_GONE == 5u && REPORT_EV_MAX == 6u);
+                                                                          REPORT_EV_BATT_GONE == 5u && REPORT_EV_MAX == 7u);
+        /* 셀 문턱 (12/3): 종류 7 — 8–19 바이트 = 멈춤 · 다시 · LTE mV · 넣은 칸 비트 · FF × 5 */
+        const report_event_t t = {REPORT_EV_BATT_THR, 0x012E, 1794819600u, 0u, NAN, NAN, {3000u, 3200u, 3300u}, 3u};
+        const uint8_t tw[20] = {1, 7, 0x01, 0x2E, 0x6A, 0xFA, 0xC6, 0x10, 0x0B, 0xB8, 0x0C, 0x80,
+                                0x0C, 0xE4, 0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        report_event_encode(&t, eb);
+        ok("셀 문턱(종류 7): 바이트 배치 · 풀면 같은 값", memcmp(eb, tw, 20) == 0 && report_event_decode(eb, 20, &d) && d.kind == 7u &&
+                                                          d.thr_mv[0] == 3000u && d.thr_mv[1] == 3200u && d.thr_mv[2] == 3300u &&
+                                                          d.thr_set == 3u && d.dur_s == 0u && isnan(d.nm3));
         uint16_t sq;
         ok("1분 보고로 보지 않음 (순번 엿보기 · 다시 보냄 비트 안 됨)", !report_peek_seq(want, 20, &sq) &&
                                                                       !report_set_resent(bad, 20));
@@ -281,8 +289,8 @@ int main(int argc, char **argv)
                         cv[k].leaks);
             }
             /* 이벤트 기록 — 배터리 없음 의심 · 돌아옴 (12/2): 16진|종류|순번|시작|길이|표준 원값|실제 원값 */
-            const report_event_t ev[2] = {{REPORT_EV_BATT_GONE, 300u, 1794819600u, 1200u, NAN, NAN},
-                                          {REPORT_EV_BATT_BACK, 301u, 1794819600u, 4260u, NAN, NAN}};
+            const report_event_t ev[2] = {{REPORT_EV_BATT_GONE, 300u, 1794819600u, 1200u, NAN, NAN, {0, 0, 0}, 0},
+                                          {REPORT_EV_BATT_BACK, 301u, 1794819600u, 4260u, NAN, NAN, {0, 0, 0}, 0}};
             for (int k = 0; k < 2; k++) {
                 uint8_t evb[REPORT_EVENT_LEN];
                 report_event_encode(&ev[k], evb);

@@ -112,7 +112,7 @@ bool report_counts_decode(const uint8_t *in, size_t len, report_counts_t *c);
 /* 이벤트 기록 (LoRa 포트 9, 12/1 유섭님) — 끝난 이벤트 하나에 20 B, 큰 쪽 먼저. 링에 넣고 못 보낸 것은 7일 안에서 다시 보냄
  *   바이트  크기  내용
  *    0     1    형식 1
- *    1     1    종류: 1 조리 · 2 고갈 · 3 방출 · 4 계량기 뒤 누설 · 5 배터리 없음 의심 · 6 배터리 돌아옴 (5 · 6 은 12/2)
+ *    1     1    종류: 1 조리 · 2 고갈 · 3 방출 · 4 계량기 뒤 누설 · 5 배터리 없음 의심 · 6 배터리 돌아옴 (5 · 6 은 12/2) · 7 셀 문턱 (12/3)
  *    2     2    이벤트 순번 (1분 보고 순번과 따로, 저장돼 다시 켜도 이어짐)
  *    4     4    시작 Unix 초
  *    8     4    길이 초 (끝 = 시작 + 길이)
@@ -126,7 +126,11 @@ bool report_counts_decode(const uint8_t *in, size_t len, report_counts_t *c);
  *   5 = 의심 중: 의심이 선 때 하나, 그 뒤 풀릴 때까지 APP_BATT_GONE_REPEAT_S 마다 하나 — 시작 = 의심이 선 때, 길이 = 그때부터 지금까지
  *       (같은 의심이면 시작이 같고 길이만 늘어남 → 서버는 시작이 같은 5 를 한 줄로 보고 마지막으로 본 때를 고침).
  *   6 = 풀림(배터리 돌아옴): 한 번 — 시작 = 그 의심이 선 때, 길이 = 의심이 이어진 시간.
- *   부피 두 칸은 둘 다 0xFFFFFFFF (뜻 없음) */
+ *   부피 두 칸은 둘 다 0xFFFFFFFF (뜻 없음)
+ *
+ * 셀 문턱 (종류 7, 12/3 유섭님 — app.h APP_CFG_BATT): 명령 09 를 받을 때마다 · 넣은 값이 있으면 켤 때 한 번. 시작 = 그때 시각, 8–19 바이트는 아래처럼 바꿔 씀
+ *    8  2  보내기 멈춤 mV · 10  2  다시 보냄 mV · 12  2  LTE 켜기 최소 mV (지금 쓰는 값, 큰 쪽 먼저)
+ *   14  1  비트 k = 칸 k 를 명령으로 넣음(0 = 펌웨어 기본값) · 15–19 0xFF */
 #define REPORT_EVENT_LEN       20u
 #define REPORT_EVENT_VERSION   1u
 #define REPORT_EVENT_PORT      9u
@@ -136,7 +140,8 @@ bool report_counts_decode(const uint8_t *in, size_t len, report_counts_t *c);
 #define REPORT_EV_LEAK         4u
 #define REPORT_EV_BATT_GONE    5u   /* 배터리 없음 의심 (12/2) */
 #define REPORT_EV_BATT_BACK    6u   /* 배터리 돌아옴 — 의심 풀림 (12/2) */
-#define REPORT_EV_MAX          REPORT_EV_BATT_BACK
+#define REPORT_EV_BATT_THR     7u   /* 셀 문턱 (12/3) */
+#define REPORT_EV_MAX          REPORT_EV_BATT_THR
 #define REPORT_EV_NONE32       0xFFFFFFFFu
 
 typedef struct {
@@ -146,10 +151,12 @@ typedef struct {
     uint32_t dur_s;
     double nm3;             /* 표준 부피 — NAN = 모름 · 넘침 */
     double m3;              /* 실제 부피 */
+    uint16_t thr_mv[3];     /* 종류 7 만: 멈춤 · 다시 · LTE 최소 mV */
+    uint8_t thr_set;        /* 종류 7 만: 비트 k = thr_mv[k] 를 명령으로 넣음 */
 } report_event_t;
 
 size_t report_event_encode(const report_event_t *e, uint8_t out[REPORT_EVENT_LEN]);
-/* 길이 20 · 형식 1 · 종류 1–6 일 때만 true */
+/* 길이 20 · 형식 1 · 종류 1–7 일 때만 true */
 bool report_event_decode(const uint8_t *in, size_t len, report_event_t *e);
 
 /* 셀 전압 → 배터리 비트 (오르내림 폭 50 mV: 내려갈 땐 문턱 − 50, 다시 올라갈 땐 문턱 + 50) */

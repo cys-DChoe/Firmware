@@ -144,6 +144,10 @@ size_t cal_pack(const cal_t *c, uint8_t *o)
         memcpy(&u, &c->v[k], 4);
         put_u32(o + 2 + 4 * k, u);
     }
+    for (unsigned k = 0; k < 3u; k++) {
+        o[34 + 2 * k] = (uint8_t)c->thr_mv[k];      /* 작은 쪽 먼저 (이 파일의 다른 칸과 같음) */
+        o[35 + 2 * k] = (uint8_t)(c->thr_mv[k] >> 8);
+    }
     return PERSIST_CAL_LEN;
 }
 
@@ -157,6 +161,9 @@ void cal_unpack(const uint8_t *in, cal_t *c)
     for (unsigned k = 0; k < CAL_N; k++) {
         const uint32_t u = get_u32(in + 2 + 4 * k);
         memcpy(&c->v[k], &u, 4);
+    }
+    for (unsigned k = 0; k < 3u; k++) {
+        c->thr_mv[k] = (uint16_t)(in[34 + 2 * k] | in[35 + 2 * k] << 8);   /* 옛 34 B 판은 0 (nvlog_load 가 채움) */
     }
 }
 

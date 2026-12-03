@@ -177,7 +177,7 @@ def decode_cal(buf: bytes) -> dict:
 EVENT_PORT = 9          # 이벤트 기록 (12/1 유섭님) — 포트 8 은 Nucleo 벤치 기본 포트라 피함
 EVENT_FMT = ">BBHIIII"  # 형식 · 종류 · 이벤트 순번 · 시작 Unix 초 · 길이 초 · 표준 부피 0.1 L · 실제 부피 0.1 L
 EVENT_LEN = struct.calcsize(EVENT_FMT)     # 20 B
-EVENT_KINDS = {1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설", 5: "배터리 없음 의심", 6: "배터리 돌아옴"}
+EVENT_KINDS = {1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설", 5: "배터리 없음 의심", 6: "배터리 돌아옴", 7: "셀 문턱"}
 # 배터리 없음 의심 (12/2 유섭님 — 펌웨어 Core/Inc/app.h APP_BATT_GONE_* · report.h): J_BAT 에 배터리가 없고 태양 · 5 V 만 있을 때
 # 충전 칩이 BATT 선을 혼자 흔들어 셀이 4.17 V 로 읽히다 뚝 떨어지는 것을 계량기가 1분 측정의 뜀으로 알아챔.
 #   종류 5 = 의심 중: 의심이 선 때 하나 + 풀릴 때까지 10분마다 하나 (시작 = 의심이 선 때 그대로, 길이 = 그때부터 지금까지)
@@ -185,6 +185,10 @@ EVENT_KINDS = {1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설",
 # 부피 두 칸은 0xFFFFFFFF (뜻 없음 → None). 1분 보고(포트 1) 34 B · 상태 비트는 안 바뀜.
 EV_BATT_GONE = 5
 EV_BATT_BACK = 6
+# 셀 문턱 (종류 7, 12/3 유섭님 — 펌웨어 app.h APP_CFG_BATT · report.h): 설정 명령 09 를 받을 때마다 · 넣은 값이 있으면 켤 때 한 번.
+# 8–19 바이트를 바꿔 씀: 멈춤 mV 2 · 다시 보냄 mV 2 · LTE 켜기 최소 mV 2 (큰 쪽 먼저, 지금 쓰는 값) · 넣은 칸 비트 1 · FF × 5
+# → thr = {"off_mv", "on_mv", "lte_mv", "set": [멈춤, 다시, LTE 를 명령으로 넣었나]}, 길이 0 · 부피 None
+EV_BATT_THR = 7
 EVENT_OVER = 0xFFFFFFFF  # 부피가 넘침
 
 
@@ -198,6 +202,11 @@ def decode_event(buf: bytes) -> dict:
     ver, kind, eseq, start, dur, std, act = struct.unpack(EVENT_FMT, buf)
     if ver != 1:
         raise ValueError(f"모르는 형식 버전 {ver}")
+    if kind == EV_BATT_THR:
+        off, on, lte, bits = struct.unpack(">HHHB", buf[8:15])
+        return {"kind": kind, "kind_name": EVENT_KINDS[kind], "event_seq": eseq, "start_unix": start, "dur_s": 0,
+                "end_unix": start, "std_l": None, "act_l": None, "batt_missing": None,
+                "thr": {"off_mv": off, "on_mv": on, "lte_mv": lte, "set": [bool(bits & 1), bool(bits & 2), bool(bits & 4)]}}
     return {"kind": kind, "kind_name": EVENT_KINDS.get(kind, "모름"), "event_seq": eseq,
             "start_unix": start, "dur_s": dur, "end_unix": start + dur,
             "std_l": None if std == EVENT_OVER else std / 10.0,     # 표준상태 L (Nm³ × 1000)
@@ -229,6 +238,11 @@ EVENT_VECTORS = [
     ("0103" "8000" "FFFFFFF0" "0000000F" "00000001" "FFFFFFFE",
      {"kind": 3, "kind_name": "방출", "event_seq": 32768, "start_unix": 0xFFFFFFF0, "dur_s": 15,
       "end_unix": 0xFFFFFFFF, "std_l": 0.1, "act_l": 429496729.4}),
+    # 셀 문턱 (12/3) · 순번 302 · 멈춤 3000 · 다시 3200 (둘 다 명령) · LTE 3300 (기본값)
+    ("0107" "012E" "692D4F80" "0BB8" "0C80" "0CE4" "03" "FFFFFFFFFF",
+     {"kind": 7, "kind_name": "셀 문턱", "event_seq": 302, "start_unix": 0x692D4F80, "dur_s": 0, "end_unix": 0x692D4F80,
+      "std_l": None, "act_l": None, "batt_missing": None,
+      "thr": {"off_mv": 3000, "on_mv": 3200, "lte_mv": 3300, "set": [True, True, False]}}),
     # 모르는 종류 9 — 받되 '모름'
     ("0109" "0001" "00000001" "00000001" "00000001" "00000001", {"kind": 9, "kind_name": "모름", "batt_missing": None}),
 ]

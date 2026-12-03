@@ -14,7 +14,7 @@ var REPORT_PORTS = [1, 8, 9];
 var COUNTS_PORT = 3;
 var CAL_PORT = 4;
 var EVENT_PORT = 9;
-var EVENT_KINDS = { 1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설", 5: "배터리 없음 의심", 6: "배터리 돌아옴" };   // 5 · 6 은 12/2 (report.h)
+var EVENT_KINDS = { 1: "조리", 2: "고갈", 3: "방출", 4: "계량기 뒤 누설", 5: "배터리 없음 의심", 6: "배터리 돌아옴", 7: "셀 문턱" };   // 5 · 6 은 12/2, 7 은 12/3 (report.h)
 var CAL_NAMES = ["c_re_a", "c_re_b", "c_re_min", "throat_mm", "inlet_mm", "visc_upas", "visc_s_k", "molar_gmol"];
 
 function u16(b, i) { return (b[i] << 8) | b[i + 1]; }
@@ -97,6 +97,11 @@ function decodeEvent(b) {
     return { errors: ["이벤트 기록 형식 버전 " + b[0] + " · 길이 " + b.length + " B 가 안 맞음 (20 B · 버전 1)"] };
   }
   var start = u32(b, 4), dur = u32(b, 8), std = u32(b, 12), act = u32(b, 16);
+  if (b[1] === 7) {   // 셀 문턱 (12/3): 8–19 = 멈춤 · 다시 · LTE 최소 mV 2 B 씩 · 넣은 칸 비트 · FF × 5
+    return { data: { kind: 7, kind_name: EVENT_KINDS[7], event_seq: u16(b, 2), start_unix: start, dur_s: 0, end_unix: start,
+                     std_l: null, act_l: null, batt_missing: null,
+                     thr: { off_mv: u16(b, 8), on_mv: u16(b, 10), lte_mv: u16(b, 12), set: [!!(b[14] & 1), !!(b[14] & 2), !!(b[14] & 4)] } } };
+  }
   return { data: {
     kind: b[1],
     kind_name: EVENT_KINDS[b[1]] || "모름",
