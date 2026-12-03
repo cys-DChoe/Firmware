@@ -20,6 +20,8 @@
 #define RAK_PAYLOAD_MAX  242u    /* 이 펌웨어가 한 번에 보내는 최대 바이트 (매뉴얼 한도 250) */
 #define RAK_RX_MAX       64u     /* 내려오는 값 최대 바이트 (설정 바꾸기용, 넉넉히) */
 #define RAK_CMD_TIMEOUT_MS   1000u
+#define RAK_SETTLE_MS        50u     /* 명령 앞: 모듈이 마지막 글자를 보낸 뒤 이만큼 조용해질 때까지 받아 처리 (= LORA_TX_GAP_MS) */
+#define RAK_SETTLE_MAX_MS    300u    /* 그래도 계속 떠들면 이만큼만 기다림 (12/3 검수 8번) */
 #define RAK_BOOT_MS          1500u   /* 리셋 · 모드 바꾼 뒤 기다림 [가정 — 보드에서 잼] */
 #define RAK_RESET_PULSE_MS   2u      /* NRST 낮음 유지 [가정 — STM32 NRST 일반값 1 ms 이상] */
 
@@ -54,6 +56,7 @@ typedef enum {
     RAK_EV_CONFIRMED_FAILED,
     RAK_EV_RX,
     RAK_EV_NOT_JOINED,       /* 송신 뒤 늦게 온 AT_NO_NETWORK_JOINED */
+    RAK_EV_LINKCHECK,        /* +EVT:LINKCHECK:<상태>,… — 상태 0 = 망이 답함 (12/3) */
     RAK_EV_OTHER,            /* 알아본 +EVT 이지만 쓰지 않는 것 */
 } rak_ev_kind_t;
 
@@ -89,6 +92,8 @@ typedef struct {
     rak_ev_kind_t last_tx;   /* TX_DONE · CONFIRMED_* · NOT_JOINED */
     bool rx_new;
     rak_event_t rx;          /* 마지막으로 내려온 값 */
+    bool lc_new, lc_ok;      /* 링크 확인 답이 옴 · 망이 답함 (12/3 검수 3번) */
+    uint32_t last_rx_ms;     /* 모듈에서 마지막 글자를 받은 때 (io.ms) */
     uint32_t join_fail_count, tx_count, writes;
     /* 줄 모으기 */
     char line[RAK_LINE_MAX];
@@ -112,6 +117,9 @@ rak_err_t rak_send_start(rak_t *r, uint8_t port, const uint8_t *data, size_t len
 /* 기다리던 소식(송신 끝 · 가입 결과)을 놓쳤다고 보고 기다림을 풂 — 제한 시간은 부르는 쪽(app)이 RTC 로 잼
  * (HAL 틱은 Stop 중 멈춰서 여기서 못 잼) */
 void rak_give_up(rak_t *r);
+/* 링크 확인 한 번 (AT+LINKCHECK=1): 다음 송신에 LinkCheckReq 를 실음 → 답은 +EVT:LINKCHECK 로 (lc_new · lc_ok).
+ * 망 서버에 세션이 남아 있는지 보는 데 씀 (12/3 검수 3번). 답 형식은 RUI3 매뉴얼 기준 — 실물에서 아직 못 봄 */
+rak_err_t rak_link_check(rak_t *r);
 rak_err_t rak_set_baud(rak_t *r, uint32_t baud);  /* 모듈에 저장됨 — 부른 뒤 MCU 쪽 속도도 바꿀 것 */
 /* 모듈과 want 속도로 말이 통하게 맞춤 (잠 중에도 받으려면 9600, 설계서 결정 ⑦):
  *   want 로 "AT" → 되면 끝. 안 되면 old(공장값 115200)로 "AT" → AT+BAUD=want → MCU 도 want →

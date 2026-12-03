@@ -27,6 +27,7 @@
 #define MK_TRIAL       0x00000100u
 #define MK_ROLLED      0x00000200u
 #define MK_NOTED       0x00000400u     /* 되돌림을 이미 알림 — 그 판(BKP5R)은 계속 거절만 (12/1 검수 c-9) */
+#define MK_EXPECT      0x00002000u     /* 되돌림 표식에 '되돌린 뒤 은행 상태'(MK_SWAP)가 실려 있음 (12/3 검수 6번) */
 #define MK_BOOTS_MASK  0x000000FFu
 
 #define RAM_BASE       0x20000000u
@@ -108,6 +109,15 @@ ota_boot_t ota_stm32_boot(void)
     }
     if ((m & MK_STATE_MASK) == MK_ROLLED) {
         r.refuse_ver = ver;                     /* 되돌린 판은 계속 거절 (12/1 검수 c-9) */
+        if ((m & MK_EXPECT) != 0u && ((m & MK_SWAP) != 0u) != swapped) {
+            /* 되돌림 표식을 적은 뒤 옵션 바이트를 적기 전에 리셋됨 → 은행이 안 바뀐 채 새 판이 돌고 있음.
+             * 전엔 여기서 '되돌림'으로 알리고 새 판이 보호 없이 굳었음 (12/3 검수 6번) → 되돌리기를 다시 함 */
+            if (other_image_ok() && swap_program(!swapped) == 0) {
+                NVIC_SystemReset();
+            }
+            r.stuck = true;                     /* 못 함 — 표식을 그대로 두고 다음에 켤 때 다시 해 봄 */
+            return r;
+        }
         if ((m & MK_NOTED) != 0u) {
             return r;                           /* 이미 알림 — 보통 켜짐 */
         }
@@ -138,7 +148,8 @@ ota_boot_t ota_stm32_boot(void)
             r.stuck = true;
             return r;
         }
-        TAMP->BKP4R = MK_MAGIC | MK_ROLLED;
+        /* 되돌린 뒤 은행 상태(!swapped)를 같이 적음 — 옵션 바이트를 적기 전에 리셋되면 다음 켤 때 알아보고 다시 함 (12/3 검수 6번) */
+        TAMP->BKP4R = MK_MAGIC | MK_ROLLED | MK_EXPECT | (!swapped ? MK_SWAP : 0u);
         if (swap_program(!swapped) == 0) {
             NVIC_SystemReset();
         }

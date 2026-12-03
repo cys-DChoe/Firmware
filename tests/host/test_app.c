@@ -34,6 +34,7 @@ typedef struct {
     int save_calls;
     int led_green, led_red1, led_red2, led_red3, led_red4;   /* LED 깜빡임 횟수 (초록 1번 · 빨강 1 · 2 · 3 · 4번) */
     bool time_ok;
+    bool set_time_fail;         /* RTC 쓰기 실패 흉내 (12/3) */
     uint16_t batt;
     int flash_on_calls;
     char last_log[96];
@@ -89,6 +90,9 @@ static void b_log(void *ctx, const char *m)
 static bool b_set_time(void *ctx, uint32_t t)
 {
     board_t *b = ctx;
+    if (b->set_time_fail) {
+        return false;
+    }
     b->now = t;
     b->time_ok = true;
     return true;
@@ -1037,6 +1041,8 @@ typedef struct {
     int tx_fail;                /* 1 = 송신 실패로 답함 */
     int port2;                  /* LoRa 포트 2 (LTE 결과) 송신 수 */
     bool lte_seen_on;           /* 가짜 LTE 모듈이 켜진 적 있음 */
+    int lc, joins;              /* AT+LINKCHECK=1 · AT+JOIN 보낸 수 (12/3) */
+    bool lc_answer, auto_join;  /* 링크 확인에 성공 답 · 가입 명령에 JOINED 답 */
 } sq_t;
 static sq_t SQ;
 
@@ -1109,6 +1115,19 @@ static void sq_tick(void)
         const char *l = F.log[i];
         if (strncmp(l, "AT+SEND=2:", 10) == 0) {
             SQ.port2++;
+        }
+        if (strcmp(l, "AT+LINKCHECK=1") == 0) {
+            SQ.lc++;
+            if (SQ.lc_answer) {
+                push(&F, "+EVT:LINKCHECK:0,20,1,-60,8\r\n");
+            }
+        }
+        if (strncmp(l, "AT+JOIN=", 8) == 0) {
+            SQ.joins++;
+            if (SQ.auto_join) {
+                push(&F, "+EVT:JOINED\r\n");
+                F.joined = true;
+            }
         }
         if (strncmp(l, "AT+SEND=1:", 10) != 0 || strlen(l) < 10u + 48u) {
             continue;
@@ -1390,6 +1409,61 @@ static void test_ack_fix(void)
         const int32_t left = (int32_t)(A.next_evt_s - B.now);
         printf("       (맞춘 뒤 다음 이벤트 살핌까지 %ld s)\n", (long)left);
         ok("시계 2시간 뒤로 → 이벤트 살핌은 60 s 안", A.time_syncs == sy0 + 1u && B.now < real + 600u && left <= (int32_t)APP_EVT_GAP_S);
+    }
+}
+
+/* ---------- LoRa 세션 잃음 · 시각 맞춤 꼬임 (12/3 검수 3 · 4번) ---------- */
+static void test_rejoin_timesync(void)
+{
+    printf("LoRa: 망이 48시간 답 안 하면 다시 가입 (12/3 검수 3번)\n");
+    {
+        sq_boot();
+        SQ.auto_join = true;
+        sq_run(3600);
+        ok("(켤 때 가입됨 · 링크 확인 아직 안 함)", R.joined && SQ.lc == 0);
+        const int jb = SQ.joins;
+        SQ.lc_answer = true;                /* 살아 있는 세션: 링크 확인에 답이 옴 */
+        sq_run(72u * 3600u);
+        printf("       (72시간 · 링크 확인 %d번 · 그 사이 가입 %d번)\n", SQ.lc, SQ.joins - jb);
+        ok("6시간마다 링크 확인 · 답이 오면 다시 가입 안 함", SQ.lc >= 11 && SQ.lc <= 13 && A.rejoins == 0u && SQ.joins == jb);
+        SQ.lc_answer = false;               /* 망 쪽 세션이 사라짐: 송신은 TX_DONE 그대로, 답은 안 옴 */
+        const int j0 = SQ.joins;
+        sq_run(47u * 3600u);
+        ok("47시간까지는 그대로", A.rejoins == 0u && SQ.joins == j0);
+        sq_run(8u * 3600u);
+        ok("48시간 답 없으면 다시 가입 한 번", A.rejoins == 1u && SQ.joins == j0 + 1 && R.joined);
+        const int n0 = SQ.n;
+        sq_run(3600);
+        ok("다시 가입한 뒤 1분 보고가 이어서 나감", SQ.n >= n0 + 55);
+        SQ.lc_answer = true;
+        sq_run(60u * 3600u);
+        ok("다시 답이 오면 더는 가입 안 함", A.rejoins == 1u);
+    }
+
+    printf("시각 맞춤 꼬임 (12/3 검수 4번)\n");
+    {
+        sq_boot();
+        SQ.auto_join = true;
+        sq_run(10 * 60);
+        /* (가) 시각 요청을 건 뒤 답 전에 모듈만 리셋 → 다시 가입: 요청이 다시 걸려야 함 */
+        A.timereq_on = true;
+        A.time_synced = false;
+        R.joined = false;
+        A.next_join_s = B.now;
+        sq_run(5 * 60);
+        ok("다시 가입하면 시각 요청을 다시 걺 (AT+TIMEREQ=1)", R.joined && val_of(&F, "AT+TIMEREQ") != NULL &&
+                                                               strcmp(val_of(&F, "AT+TIMEREQ"), "1") == 0 && A.timereq_on);
+        /* (나) 망 시각은 받았는데 RTC 쓰기 실패 → 맞춘 것으로 치지 않고 다시 해 봄 */
+        const uint32_t real = B.now + 3600u;
+        lp_civil_t c;
+        lp_civil_from_unix(real, &c);
+        snprintf(F.ltime, sizeof(F.ltime), "%02uh%02um%02us on %02u/%02u/%04u", c.hour, c.min, c.sec, c.month, c.day, c.year);
+        B.set_time_fail = true;
+        sq_run(5 * 60);
+        ok("RTC 쓰기 실패면 '맞춤'으로 안 침 · 시계 그대로", !A.time_synced && B.now < real);
+        B.set_time_fail = false;
+        sq_run(5 * 60);
+        ok("쓰기가 되면 다음 송신 뒤 맞춤", A.time_synced && B.now >= real);
     }
 }
 
@@ -3925,6 +3999,7 @@ int main(int argc, char **argv)
     test_batt_gone();
     test_ack_fix();
     test_ota_c();
+    test_rejoin_timesync();
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
     if (g_vec != NULL) {

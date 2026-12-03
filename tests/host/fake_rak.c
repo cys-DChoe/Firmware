@@ -53,9 +53,9 @@ static void fake_factory(fake_t *f)
     memset(f, 0, sizeof(*f));
     f->rst_level = true;
     static const char *K[] = {"AT+NWM", "AT+NJM", "AT+BAND", "AT+DEVEUI", "AT+APPEUI", "AT+APPKEY", "AT+CFM",
-                              "AT+ADR", "AT+LBT", "AT+LBTRSSI", "AT+LBTSCANTIME", "AT+LPMLVL", "AT+LPM", "AT+NJS", "AT+TIMEREQ"};
+                              "AT+ADR", "AT+LBT", "AT+LBTRSSI", "AT+LBTSCANTIME", "AT+LPMLVL", "AT+LPM", "AT+NJS", "AT+TIMEREQ", "AT+LINKCHECK"};
     static const char *V[] = {"1", "1", "4", "AC1F09FFFE000000", "0000000000000000",
-                              "00000000000000000000000000000000", "0", "1", "0", "-80", "5", "1", "0", "0", "0"};
+                              "00000000000000000000000000000000", "0", "1", "0", "-80", "5", "1", "0", "0", "0", "0"};
     for (size_t i = 0; i < sizeof(K) / sizeof(K[0]); i++) {
         set_key(f, K[i], V[i]);
     }
@@ -139,9 +139,25 @@ static void handle(fake_t *f, const char *cmd)
     f->awake_until = f->clock + 50u;
 }
 
+/* 늦은 줄이 도착할 때가 됐으면 받는 쪽에 넣음 — 모듈이 막 보냈으니 그때부터 다시 깨어 있음 */
+static void late_due(fake_t *f)
+{
+    if (f->late != NULL && f->clock >= f->late_at) {
+        push(f, f->late);
+        f->late = NULL;
+        f->awake_until = f->clock + 50u;
+    }
+}
+
 int fk_write(void *ctx, const char *s, size_t n)
 {
     fake_t *f = ctx;
+    if (f->tx_gap > 0u && n > 2u) {
+        while (f->clock - f->last_rx < f->tx_gap) {   /* 보내기 전 기다림 — 그 사이 늦은 줄이 도착할 수 있음 (읽지는 않음) */
+            f->clock++;
+            late_due(f);
+        }
+    }
     for (size_t i = 0; i < n; i++) {
         if (s[i] == '\n') {
             if (f->txlen > 0 && f->txline[f->txlen - 1] == '\r') {
@@ -160,11 +176,13 @@ int fk_write(void *ctx, const char *s, size_t n)
 int fk_getc(void *ctx)
 {
     fake_t *f = ctx;
+    late_due(f);
     if (f->head == f->tail) {
         f->head = f->tail = 0;      /* 다 읽었으면 처음부터 다시 씀 (긴 시험에서 줄 버퍼가 넘치지 않게) */
         f->clock++;                 /* 받을 게 없으면 1 ms 흐름 */
         return -1;
     }
+    f->last_rx = f->clock;
     return (unsigned char)f->rxq[f->head++];
 }
 

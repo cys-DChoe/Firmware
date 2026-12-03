@@ -271,9 +271,23 @@ def test_pack():
     if oc:
         elf = os.path.join(WORK, "gasmeter_pcb3_2.elf")
         sh([oc, "-I", "binary", "-O", "elf32-littlearm", fw, elf])
-        pack("--elf", elf, "--board", "2", "--out", os.path.join(WORK, "out_elf"))
+        # 12/3 검수 7번: 이 bin 엔 공개 키가 없음(OTA 끈 판과 같음) → ELF 는 거절, --allow-no-ota 면 묶음
+        r = pack("--elf", elf, "--board", "2", "--out", os.path.join(WORK, "out_elf"), ok=False)
+        assert r.returncode == 1 and "공개 키가 없음" in r.stderr.decode() and not os.path.exists(os.path.join(WORK, "out_elf", name))
+        pack("--elf", elf, "--board", "2", "--out", os.path.join(WORK, "out_elf"), "--allow-no-ota")
         e = open(os.path.join(WORK, "out_elf", name), "rb").read()
         assert e[:-64] == ota[:-64] and openssl_verify(e, pub)
+        # 공개 키(X · Y)가 들어 있는 판은 그대로 묶음
+        txt = open(PUBH, encoding="utf-8").read()
+        xy = b"".join(bytes(int(v, 16) for v in re.search(r"%s\[32\] = \{ ([^}]*) \}" % nm, txt).group(1).split(", "))
+                      for nm in ("OTA_PUBKEY_X", "OTA_PUBKEY_Y"))
+        fwk = os.path.join(WORK, "fwk.bin")
+        with open(fwk, "wb") as f:
+            f.write(raw[:1000] + xy + raw[1000 + len(xy):])
+        elfk = os.path.join(WORK, "gasmeter_pcb3_2_k.elf")
+        sh([oc, "-I", "binary", "-O", "elf32-littlearm", fwk, elfk])
+        r = pack("--elf", elfk, "--board", "2", "--out", os.path.join(WORK, "out_elfk"))
+        assert "공개 키가 없음" not in r.stderr.decode() and os.path.exists(os.path.join(WORK, "out_elfk", name))
     else:
         print("  (arm-none-eabi-objcopy 가 없어 ELF 길은 건너뜀)")
     return name, ota

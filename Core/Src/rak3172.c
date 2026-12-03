@@ -118,6 +118,15 @@ bool rak_parse_event(const char *line, rak_event_t *ev)
         ev->kind = RAK_EV_CONFIRMED_OK;
     } else if (strcmp(name, "SEND_CONFIRMED_FAILED") == 0) {
         ev->kind = RAK_EV_CONFIRMED_FAILED;
+    } else if (strcmp(name, "LINKCHECK") == 0 && rest != NULL) {
+        /* +EVT:LINKCHECK:<상태>,<여유>,<게이트웨이 수>,<RSSI>,<SNR> — 상태 0 = 성공 (RUI3 매뉴얼) */
+        char *end = NULL;
+        const long st = strtol(rest, &end, 10);
+        if (end == rest) {
+            return false;
+        }
+        ev->kind = RAK_EV_LINKCHECK;
+        ev->port = (uint8_t)(st == 0 ? 0u : 1u);   /* 상태: 0 = 성공 */
     } else if (strncmp(name, "RX_", 3) == 0 && rest != NULL) {
         /* RX_1:<rssi>:<snr>:UNICAST:<port>:<16진> — 예 "RX_1:-70:8:UNICAST:1:1234" */
         char buf[RAK_LINE_MAX];
@@ -185,6 +194,10 @@ static void apply_event(rak_t *r, const rak_event_t *ev)
         r->rx = *ev;
         r->rx_new = true;
         break;
+    case RAK_EV_LINKCHECK:
+        r->lc_new = true;
+        r->lc_ok = ev->port == 0u;
+        break;
     default:
         break;
     }
@@ -225,6 +238,7 @@ rak_ev_kind_t rak_poll(rak_t *r)
     rak_ev_kind_t last = RAK_EV_NONE;
     int c;
     while ((c = r->io.getc(r->io.ctx)) >= 0) {
+        r->last_rx_ms = r->io.ms(r->io.ctx);
         if (feed(r, c)) {
             char line[RAK_LINE_MAX];
             take_line(r, line, sizeof(line));
@@ -245,8 +259,17 @@ static rak_err_t cmd_raw_(rak_t *r, const char *cmd, char *val, size_t val_len, 
     if (val != NULL && val_len > 0) {
         val[0] = '\0';
     }
-    /* 명령 보내기 전에 쌓인 이벤트부터 처리 */
-    rak_poll(r);
+    /* 명령 보내기 전에 쌓인 이벤트부터 처리 — 모듈이 막 답한 참이면 RAK_SETTLE_MS 조용해질 때까지 받으면서.
+     * 전엔 비운 뒤 io.write 안에서 50 ms 를 기다려, 그 사이 온 늦은 "OK"(깨우는 AT 의 둘째 답)가 이 명령의 답으로 읽힘
+     * → 모듈이 거절한 AT+SEND 가 성공으로 보이거나 질의 값이 빔 (12/3 검수 8번) */
+    const uint32_t s0 = r->io.ms(r->io.ctx);
+    for (;;) {
+        rak_poll(r);
+        const uint32_t now = r->io.ms(r->io.ctx);
+        if ((uint32_t)(now - r->last_rx_ms) >= RAK_SETTLE_MS || (uint32_t)(now - s0) >= RAK_SETTLE_MAX_MS) {
+            break;
+        }
+    }
 
     const size_t n = strlen(cmd);
     if (r->io.write(r->io.ctx, cmd, n) != 0 || r->io.write(r->io.ctx, "\r\n", 2) != 0) {
@@ -260,6 +283,9 @@ static rak_err_t cmd_raw_(rak_t *r, const char *cmd, char *val, size_t val_len, 
     const uint32_t t0 = r->io.ms(r->io.ctx);
     for (;;) {
         int c = r->io.getc(r->io.ctx);
+        if (c >= 0) {
+            r->last_rx_ms = r->io.ms(r->io.ctx);
+        }
         if (c < 0) {
             if ((uint32_t)(r->io.ms(r->io.ctx) - t0) >= timeout_ms) {
 #ifdef LORA_DIAG
@@ -557,6 +583,11 @@ bool rak_parse_ltime(const char *s, uint32_t *unix_s)
     const lp_civil_t c = {(uint16_t)y, (uint8_t)mon, (uint8_t)day, (uint8_t)h, (uint8_t)m, (uint8_t)sec};
     *unix_s = lp_unix_from_civil(&c);
     return true;
+}
+
+rak_err_t rak_link_check(rak_t *r)
+{
+    return rak_cmd(r, "AT+LINKCHECK=1", NULL, 0);
 }
 
 rak_err_t rak_time_request(rak_t *r, bool on)

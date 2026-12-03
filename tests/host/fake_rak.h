@@ -30,6 +30,10 @@ typedef struct {
     bool rst_level;
     uint32_t rst_low_ms;
     char ltime[48];           /* AT+LTIME=? 답 (비면 "00h00m00s on 01/01/2000") */
+    const char *late;         /* 이 줄이 late_at(ms)에 늦게 도착 (12/3 검수 8번) */
+    uint32_t late_at;
+    uint32_t tx_gap;          /* >0: 마지막으로 받은 글자 뒤 이만큼 지나야 보냄 (STM32 io_write 의 LORA_TX_GAP_MS 흉내) */
+    uint32_t last_rx;         /* MCU 가 마지막 글자를 읽은 때 */
 } fake_t;
 
 void push(fake_t *f, const char *s);

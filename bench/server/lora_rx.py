@@ -206,6 +206,14 @@ def _csv_event(ev, eui, name):
 BATT_STALE_REPORTS = 180
 
 
+def _evseq_d(a, b):
+    """이벤트 순번 a − b (16비트, −32768 … 32767). 계량기는 순번을 저장해 다시 켜도 이어 감 (12/1)"""
+    return (a - b + 0x8000) % 0x10000 - 0x8000
+
+
+EVSEQ_RESET = 1000   # 이보다 크게 뒤로 가면 순번을 처음부터 다시 센 것(플래시 지움)으로 봄
+
+
 def _batt_state(dev, dec, via, now_ms):
     """처음 받은 종류 5 · 6 기록 하나로 기기의 배터리 없음 의심 상태를 고침. 상태가 바뀌었으면 True. 잠금(_lock) 안에서 부름.
     latest.json 기기 칸:
@@ -214,19 +222,27 @@ def _batt_state(dev, dec, via, now_ms):
       batt_gone        since_unix 의심이 선 때 · seen_unix 계량기가 마지막으로 '의심 중'이라 한 때 · dur_s 이어진 초 · n 받은 종류 5 수
                        · seen_ms · via(마지막 것이 온 길) · quiet_n(그 뒤 의심 기록 없이 온 새 1분 보고 수)
                        · cleared_ms · cleared_unix · cleared_by("event" = 돌아옴 기록 · "stale" = 의심 기록이 오래 안 옴) · last_unix
-    늦게 온 옛 기록(계량기 시각이 지금 상태보다 앞)으로는 상태를 안 바꿈 — 두 시각이 다 맞춘 RTC 일 때만 견줌
-    (배터리 없이 전원이 완전히 나갔다 들어오면 RTC 가 2000년부터 돎 → 그때는 온 차례대로)."""
+    늦게 온 옛 기록으로는 상태를 안 바꿈 — 차례는 이벤트 순번으로 봄(12/3 검수 15번: 배터리가 없으면 RTC 가 2000년부터 돌아
+    시각으로는 차례를 못 가림 → 늦게 온 의심이 풀림을 3시간 되돌리던 것). 순번이 없는 옛 기록만 두 시각이 다 맞을 때 시각으로."""
     bg = dev.get("batt_gone")
     if not isinstance(bg, dict):
         bg = dev["batt_gone"] = {}
     t = dec["end_unix"]
-    last = bg.get("last_unix")
-    if isinstance(last, int) and min(last, t) >= ACK_RTC_MIN and t < last:
-        return False
+    seq = dec.get("event_seq")
+    last_seq = bg.get("last_seq")
+    if isinstance(seq, int) and isinstance(last_seq, int):
+        if -EVSEQ_RESET < _evseq_d(seq, last_seq) <= 0:
+            return False
+    else:
+        last = bg.get("last_unix")
+        if isinstance(last, int) and min(last, t) >= ACK_RTC_MIN and t < last:
+            return False
     was = dev.get("batt_missing")
     bg.update(last_unix=t, quiet_n=0)
+    if isinstance(seq, int):
+        bg["last_seq"] = seq
     if dec["kind"] == report_decode.EV_BATT_GONE:
-        if was is not True or bg.get("since_unix") != dec["start_unix"]:
+        if was is not True:
             bg["n"] = 0                                  # 새 의심
             for k in ("cleared_ms", "cleared_unix", "cleared_by"):
                 bg.pop(k, None)
@@ -262,6 +278,27 @@ def _batt_quiet(dev, now_ms):
             _track_event(dev["track"], now_ms, "batt_back", "배터리 없음 의심 풀림 — 의심 기록이 오래 안 옴 ('돌아옴' 기록은 못 받음)")
 
 
+def _batt_open_row(evs, dec):
+    """dec(종류 5)가 이을 의심 줄: 사이에 '돌아옴'(종류 6)이 없는 종류 5 줄 가운데 순번이 가장 가까운 것. 없으면 None.
+    순번이 EVSEQ_RESET 넘게 떨어진 줄(순번을 다시 센 기기의 옛 줄)은 안 봄 (12/3 검수 15번)."""
+    q = dec["event_seq"]
+    backs = [e["event_seq"] for e in evs if e.get("kind") == report_decode.EV_BATT_BACK and isinstance(e.get("event_seq"), int)
+             and abs(_evseq_d(q, e["event_seq"])) < EVSEQ_RESET]
+    best = None
+    for e in evs:
+        if e.get("kind") != report_decode.EV_BATT_GONE or not isinstance(e.get("event_seq"), int):
+            continue
+        d = _evseq_d(q, e["event_seq"])
+        if abs(d) >= EVSEQ_RESET:
+            continue
+        lo, hi = (e["event_seq"], q) if d > 0 else (q, e["event_seq"])
+        if any(_evseq_d(x, lo) > 0 and _evseq_d(hi, x) > 0 for x in backs):
+            continue                                     # 사이에 '돌아옴' — 다른 의심
+        if best is None or abs(d) < abs(_evseq_d(q, best["event_seq"])):
+            best = e
+    return best
+
+
 def _event_up(dev, eui, name, raw, via, now_ms):
     """포트 9 올림 하나. 화면 로그 글 또는 None (같은 기록이 또 옴). 잠금(_lock) 안에서 부름.
     형식이 틀려도 예외를 안 냄 — LTE 로 같이 온 다른 줄(1분 보고)은 그대로 받게. 버린 글은 돌려주고,
@@ -282,21 +319,24 @@ def _event_up(dev, eui, name, raw, via, now_ms):
             return None
     batt = dec["kind"] in (report_decode.EV_BATT_GONE, report_decode.EV_BATT_BACK)   # 배터리 없음 의심 · 돌아옴 (12/2)
     if dec["kind"] == report_decode.EV_BATT_GONE:
-        for old in evs:
-            if old.get("kind") == dec["kind"] and old.get("start_unix") == dec["start_unix"]:
-                # 같은 의심의 되풀이(10분마다): 새 줄을 안 만들고 그 줄의 길이 · 끝 · 순번만 고침. 늦게 온 앞 것(길이가 안 늘어남)은 버림
-                if dec["dur_s"] <= (old.get("dur_s") or 0):
-                    return None
-                old.update(dec, hex=raw.hex(), seen_ms=now_ms, repeats=int(old.get("repeats") or 0) + 1)
-                old[via + "_ms"] = old.get(via + "_ms") or now_ms
-                evs.sort(key=lambda e: (e.get("start_unix") or 0, e.get("event_seq") or 0))
-                _csv_event(dict(old, rx_ms=now_ms, via=via), eui, name)
-                _batt_state(dev, dec, via, now_ms)
-                return None                # 10분마다라 화면 로그는 안 찍음 (None 이어도 부른 쪽이 latest.json 은 씀)
+        old = _batt_open_row(evs, dec)
+        if old is not None:
+            # 같은 의심의 되풀이(10분마다): 새 줄을 안 만들고 그 줄의 길이 · 끝 · 순번만 고침. 늦게 온 앞 것(순번이 앞)은 버림.
+            # 같은 의심 = 사이에 '돌아옴'(종류 6)이 없는 종류 5 — 시작 시각이 달라도(시계를 맞추며 옮겨짐) 이음 (12/3 검수 15번)
+            if _evseq_d(dec["event_seq"], old.get("event_seq") or 0) <= 0:
+                return None
+            old.update(dec, hex=raw.hex(), seen_ms=now_ms, repeats=int(old.get("repeats") or 0) + 1)
+            old[via + "_ms"] = old.get(via + "_ms") or now_ms
+            evs.sort(key=lambda e: (e.get("start_unix") or 0, e.get("event_seq") or 0))
+            _csv_event(dict(old, rx_ms=now_ms, via=via), eui, name)
+            _batt_state(dev, dec, via, now_ms)
+            return None                # 10분마다라 화면 로그는 안 찍음 (None 이어도 부른 쪽이 latest.json 은 씀)
     ev = dict(dec, rx_ms=now_ms, via=via, hex=raw.hex(), **{via + "_ms": now_ms})
     evs.append(ev)
+    while len(evs) > EVENTS_MAX:
+        # 가장 먼저 받은 것을 뺌 — 시작 시각 순으로 자르면 시계가 안 맞은(2000년) 새 기록이 바로 밀려났음 (12/3 검수 작은 것 6번)
+        evs.remove(min(evs, key=lambda e: e.get("rx_ms") or 0))
     evs.sort(key=lambda e: (e.get("start_unix") or 0, e.get("event_seq") or 0))
-    del evs[:-EVENTS_MAX]
     _csv_event(ev, eui, name)
     if batt:
         _batt_state(dev, dec, via, now_ms)
@@ -1077,6 +1117,8 @@ def _lan(addr):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "lora_rx/1"
+    # 연결마다 읽기 한도 — 머리만 보내고 본문을 안 보내는 연결이 스레드 · 파일 번호를 끝없이 쥐던 것 (12/3 검수 13번)
+    timeout = 20
 
     def _reply(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1117,11 +1159,19 @@ class Handler(BaseHTTPRequestHandler):
             n = -1
         if n <= 0 or n > BODY_MAX:
             return self._reply(413, {"error": "bad length"})
-        raw = self.rfile.read(n)
         path = urlparse(self.path).path
+        if path.startswith("/lte/") and not hmac.compare_digest(path[5:].encode(), TOKEN.encode()):
+            self.close_connection = True
+            return self._reply(404, {"error": "not found"})     # 토큰이 틀리면 본문을 안 읽음 (12/3 검수 13번)
+        try:
+            raw = self.rfile.read(n)
+        except OSError:                                          # 읽기 한도(timeout) 넘김 · 끊김
+            self.close_connection = True
+            return None
+        if len(raw) != n:
+            self.close_connection = True
+            return self._reply(400, {"error": "short body"})
         if path.startswith("/lte/"):
-            if not hmac.compare_digest(path[5:].encode(), TOKEN.encode()):
-                return self._reply(404, {"error": "not found"})
             src = self.headers.get("CF-Connecting-IP") or ("LAN " + self.client_address[0])
             with _lock:
                 now_ms = int(time.time() * 1000)

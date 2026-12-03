@@ -172,6 +172,8 @@
 #define APP_LTE_HOUR_ROOM    96u     /* 칸에 남겨 두는 자리 — 갱신 상태 · 이벤트 줄이 밀어내지 않게 */
 #define APP_LTE_HOUR_LINGER_S 2u     /* 마지막 대답 뒤 A 줄을 기다리는 틈 */
 #define APP_JOIN_RETRY_S     600u
+#define APP_LINKCHECK_S      21600u  /* 6시간마다 링크 확인 한 번 (다음 송신에 실림, 12/3 검수 3번) */
+#define APP_REJOIN_SILENT_S  172800u /* 48시간 동안 망이 한 번도 답 안 하면(가입 · 내려받음 · 링크 확인) 세션을 잃은 것으로 보고 다시 가입 */
 #define APP_JOIN_BUSY_RETRY_S 60u     /* AT+JOIN 이 AT_BUSY_ERROR(모듈이 앞 가입 · 송신 중) 이면 10분 말고 1분 뒤 다시 */
 #define APP_ZERO_SAMPLES     16u     /* 영점 = 최근 16번 읽은 차압 평균 */
 #define APP_ZERO_AUTO_DROP_PA 1.0    /* 임시(켤 때) 영점: 흐름 없을 때 평균이 이만큼 넘게 낮으면 그 값으로 내림 (12/3 검수 2번) */
@@ -219,6 +221,8 @@
 #define APP_BATT_GONE_JUMPS     2u
 #define APP_BATT_GONE_QUIET_MV  100u
 #define APP_BATT_GONE_CLEAR_N   10u
+#define APP_BATT_GONE_HIGH_MV   4050u   /* 뜀은 이 위를 끼고 뛸 때만 · 풀림 10분은 이 아래 값이 보일 때만 (12/3 검수 11 · 12번) */
+#define APP_BATT_GONE_CLEAR_LONG 60u    /* 높은 값만 이어지면 1시간 잔잔해야 풀림 */
 #define APP_BATT_GONE_REPEAT_S  600u
 /* LED 상태 표시 (설계서 8번, 11/17): 10 s 마다 짧게 한 번 깜빡 — 늘 켜 두지 않음
  *   평균: LED 2.8 mA × 30 ms / 10 s ≈ 8 µA + 그동안 MCU 가 깨어 있는 몫 → 십수 µA [계산, 보드에서 잼]
@@ -397,6 +401,9 @@ typedef struct {
     uint8_t lora_misses;        /* 무응답 · 소식 놓침 연속 횟수 */
     bool joined_seen;           /* 가입을 본 뒤 (가입되면 놓침 횟수를 지움) */
     bool timereq_on;            /* 모듈에 시각 요청을 켜 둠 */
+    uint32_t dl_seen_s;         /* 망이 답한 마지막 때 (up_s) — 가입 · 내려받음 · 링크 확인 성공 (12/3 검수 3번) */
+    uint32_t next_lc_s;         /* 다음 링크 확인 (up_s) */
+    uint32_t rejoins, lc_fails; /* 망 답이 없어 다시 가입한 횟수 · 링크 확인 실패 (로그용) */
     bool time_synced;           /* 이번 켜짐 뒤 망 시각으로 맞춘 적 있음 */
     uint32_t next_timesync_s;
     uint32_t time_syncs;

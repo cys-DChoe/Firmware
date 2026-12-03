@@ -502,6 +502,27 @@ def test_http():
         assert ct.startswith("application/json")
         d = json.load(open(lora_rx.LATEST, encoding="utf-8"))["devices"][eui]["ack"]
         assert d["s"] == 321 and d["s_hex"] == "0141" and d["sent_s"] == 321 and d["sent_via"] == "lte" and isinstance(d["sent_ms"], int)
+        # 12/3 검수 13번: 토큰이 틀리면 본문을 안 기다리고 바로 404 · 본문을 안 보내는 연결은 읽기 한도에서 끊김
+        import socket
+        c = socket.create_connection(("127.0.0.1", port), timeout=5)
+        c.sendall(b"POST /lte/wrong HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n")
+        t0 = time.time()
+        got = c.recv(4096)
+        assert got.startswith(b"HTTP/1.0 404") or got.startswith(b"HTTP/1.1 404"), got[:40]
+        assert time.time() - t0 < 2
+        c.close()
+        lora_rx.Handler.timeout = 1
+        try:
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            c.sendall(("POST " + path + " HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc").encode())
+            t0 = time.time()
+            got = c.recv(4096)                                       # 서버가 끊으면 b""
+            assert time.time() - t0 < 4, "본문을 안 보낸 연결을 한도 안에 안 끊음"
+            c.close()
+        finally:
+            lora_rx.Handler.timeout = 20
+        st, ct, body = post(port, path, f"{eui},9,00\n")              # 그 뒤에도 정상으로 받음
+        assert st == 200
     finally:
         srv.shutdown()
         srv.server_close()

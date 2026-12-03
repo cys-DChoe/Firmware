@@ -1040,6 +1040,7 @@ static rak_err_t join(app_t *a, uint32_t now)
 {
     const rak_err_t e = rak_join_start(a->rak);
     a->joins++;
+    a->timereq_on = false;                  /* 새 세션엔 시각 요청을 다시 걺 — 요청 뒤 답 전에 모듈만 리셋되면 굳던 것 (12/3 검수 4번) */
     a->join_start_s = now;
     a->next_join_s = now + (e == RAK_E_BUSY ? APP_JOIN_BUSY_RETRY_S : APP_JOIN_RETRY_S);
     if (no_answer(e)) {
@@ -1147,7 +1148,8 @@ static void build_report(app_t *a, const meter_minute_t *mm, uint32_t now, repor
     {
         /* 배터리 없음 의심 (12/2): 이 1분 측정을 판정에 넣음 — 기록은 do_minute 의 gone_work 가 냄 */
         static const batt_gone_cfg_t GONE = {APP_BATT_GONE_JUMP_MV, APP_BATT_GONE_QUIET_MV, APP_BATT_GONE_WINDOW,
-                                             APP_BATT_GONE_JUMPS, APP_BATT_GONE_CLEAR_N};
+                                             APP_BATT_GONE_JUMPS, APP_BATT_GONE_CLEAR_N, APP_BATT_GONE_HIGH_MV,
+                                             APP_BATT_GONE_CLEAR_LONG};
         (void)batt_gone_step(&a->gone, &GONE, mv, a->lte != NULL && lte_busy(a->lte));
     }
     if (mv != 0u) {
@@ -1510,7 +1512,12 @@ static void time_sync(app_t *a, uint32_t now)
         return;                             /* 아직 답이 안 옴 — 다음 송신 뒤 다시 */
     }
     const int32_t diff = (int32_t)(t - now);
-    if ((diff > APP_TIME_STEP_S || diff < -APP_TIME_STEP_S) && a->hw.set_time(a->hw.ctx, t)) {
+    const bool step = diff > APP_TIME_STEP_S || diff < -APP_TIME_STEP_S;
+    if (step && !a->hw.set_time(a->hw.ctx, t)) {
+        say(a, "시계 맞춤: RTC 쓰기 실패 — 다음 송신 뒤 다시");
+        return;                             /* 맞춘 것으로 안 침 — 전엔 '맞춤'으로 쳐 하루 뒤까지 안 맞춤 (12/3 검수 4번) */
+    }
+    if (step) {
         /* 시계가 뛴 만큼 기준도 옮겨서 큰 간격을 적산하지 않게.
          * RTC 초로 잰 기다림(송신 · 가입 소식 · 다시 보냄 · 다시 가입 · LED · 쉬기 직전 마지막 보고 기다림)도 같이 옮김 —
          * 안 옮기면 앞으로 뛸 땐 한꺼번에 끝나고(방금 시작한 송신이 '소식 없음'), 뒤로 뛸 땐 그만큼 멈춤 (11/18 검수) */
@@ -1886,12 +1893,37 @@ static void lora_work(app_t *a, uint32_t now)
     rak_poll(a->rak);
     if (a->rak->rx_new) {
         a->rak->rx_new = false;
+        a->dl_seen_s = a->up_s;             /* 내려받음 = 망이 답함 */
         (void)app_downlink(a, a->rak->rx.port, a->rak->rx.data, a->rak->rx.len);
     }
     if (a->rak->joined != a->joined_seen) {
         a->joined_seen = a->rak->joined;
         if (a->joined_seen) {
             a->lora_misses = 0;             /* 가입 소식이 왔으니 모듈은 살아 있음 */
+            a->dl_seen_s = a->up_s;         /* 가입 = 망이 답함 */
+            a->next_lc_s = a->up_s + APP_LINKCHECK_S;
+        }
+    }
+    if (a->rak->lc_new) {
+        a->rak->lc_new = false;
+        if (a->rak->lc_ok) {
+            a->dl_seen_s = a->up_s;
+        } else {
+            a->lc_fails++;
+        }
+    }
+    /* 망 서버에서 세션이 사라지면(기기 다시 등록 · DB 복구 · 게이트웨이 이전) 모듈은 계속 TX_DONE 을 줘서 모름 →
+     * 48시간 동안 망이 한 번도 답 안 하면 다시 가입 (12/3 검수 3번). 6시간마다 링크 확인을 실어 살아 있는 세션은 답을 받음 */
+    if (a->rak->joined && !a->rak->joining && !a->rak->tx_pending && !a->tx_live && !a->batt_off) {
+        if (a->up_s - a->dl_seen_s >= APP_REJOIN_SILENT_S) {
+            say(a, "LoRa: 48시간 망 답 없음 → 다시 가입");
+            a->rak->joined = false;
+            a->joined_seen = false;
+            a->dl_seen_s = a->up_s;
+            a->next_join_s = now;
+            a->rejoins++;
+        } else if ((int32_t)(a->up_s - a->next_lc_s) >= 0) {
+            a->next_lc_s = a->up_s + (rak_link_check(a->rak) == RAK_OK ? APP_LINKCHECK_S : APP_JOIN_RETRY_S);
         }
     }
 

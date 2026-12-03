@@ -181,6 +181,15 @@ def pack(a):
         ver = tag
     else:
         raise Stop('bin 안에 판 번호 표 "GMFWVER:XXXXXXXX" 가 없음 — --ver <hex> 로 줄 것')
+    # 묶는 펌웨어 안에 이 키의 공개 키(X · Y)가 들어 있는지 — 없으면 OTA 를 끈 판(OTA_ENABLE 기본 OFF)이거나 다른 키로 만든 판.
+    # 받은 기기는 바꾸고 확정까지 하지만 그 뒤 원격으로 다시 못 고침 (12/3 검수 7번). ELF 는 막고, 시험용 --bin 은 주의만
+    px, py = pub_point(key)
+    if px not in raw or py not in raw:
+        msg = ("묶는 펌웨어에 이 키의 공개 키가 없음 — OTA 를 끈 빌드(-DOTA_ENABLE=ON 이 아님)이거나 다른 키로 만든 판. "
+               "받은 기기는 다음부터 원격 갱신을 못 함")
+        if a.elf and not a.allow_no_ota:
+            raise Stop(msg + " (일부러면 --allow-no-ota)")
+        print("주의: " + msg, file=sys.stderr)
     # 저장소의 공개 키(펌웨어에 들어가는 것)와 이 키가 짝인지 — 아니면 계량기가 다 받고 나서 서명에서 버림(LTE 데이터만 씀)
     try:
         with open(os.path.expanduser(a.pubkey_out), encoding="utf-8") as f:
@@ -219,6 +228,7 @@ def main(argv=None):
     ap.add_argument("--key", default=KEY_DEFAULT, help="서명 키 PEM (기본 %(default)s)")
     ap.add_argument("--out", default=OUT_DEFAULT, help="만든 파일을 둘 폴더 (기본 %(default)s)")
     ap.add_argument("--ver", help="판 번호 16진 (bin 안의 GMFWVER 표 대신)")
+    ap.add_argument("--allow-no-ota", action="store_true", help="펌웨어에 이 키의 공개 키가 없어도 묶음 (OTA 를 끄는 마지막 판을 일부러 낼 때만)")
     ap.add_argument("--keygen", action="store_true", help="키가 없으면 만들고 공개 키 머리 파일을 다시 씀")
     ap.add_argument("--pubkey-out", default=PUBKEY_DEFAULT, help="--keygen 이 쓰는 머리 파일 (기본 Core/Inc/ota_pubkey.h)")
     a = ap.parse_args(argv)

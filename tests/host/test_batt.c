@@ -14,7 +14,7 @@ static void ok(const char *what, int v)
 
 /* ---------- 배터리 없음 의심 (12/2) ---------- */
 static const batt_gone_cfg_t GC = {APP_BATT_GONE_JUMP_MV, APP_BATT_GONE_QUIET_MV, APP_BATT_GONE_WINDOW, APP_BATT_GONE_JUMPS,
-                                   APP_BATT_GONE_CLEAR_N};
+                                   APP_BATT_GONE_CLEAR_N, APP_BATT_GONE_HIGH_MV, APP_BATT_GONE_CLEAR_LONG};
 
 /* 1분 측정 n 개를 차례로 넣음 (load = 그 분에 LTE 가 켜져 있나, NULL 이면 늘 꺼짐).
  * 처음 의심이 선 자리(0부터, 없으면 −1)를 돌려주고 끝 상태를 *end 에 */
@@ -149,7 +149,38 @@ static void test_gone(void)
         (void)feed(&g, mid, NULL, 11, &end);
         ok("잔잔 9번으로는 안 풀림 · 중간에 160 mV 흔들리면 처음부터 다시 셈", still9 && end && g.quiet_n == 9u);
         const uint16_t one[] = {4170};
-        ok("그 뒤 잔잔 10번째에 풀림", feed(&g, one, NULL, 1, &end) < 0 && !end);
+        ok("높은 값만이면 잔잔 10번째에도 안 풀림 (배터리 없이 충전 칩만, 12/3 검수 12번)", feed(&g, one, NULL, 1, &end) == 0 && end);
+        uint16_t hold[60];
+        for (int i = 0; i < 60; i++) {
+            hold[i] = (uint16_t)(4160 + (i % 2) * 10);
+        }
+        int cl = -1;
+        for (int i = 0; i < 60 && cl < 0; i++) {
+            if (!batt_gone_step(&g, &GC, hold[i], false)) {
+                cl = i;
+            }
+        }
+        ok("높은 값만 1시간 이어지면 풀림 (잔잔 60번)", cl >= 0 && g.quiet_n >= APP_BATT_GONE_CLEAR_LONG && !g.gone);
+    }
+    printf("배터리 없음 의심: 약한 셀이 LTE 켜진 동안 한 분만 처짐 (12/3 검수 11번)\n");
+    {
+        const uint16_t mv[] = {3800, 3800, 3780, 3250, 3780, 3800, 3790, 3240, 3790, 3800};
+        const bool on[] = {false, false, true, true, true, false, true, true, true, false};
+        memset(&g, 0, sizeof(g));
+        ok("켜짐끼리 530 mV 처졌다 돌아와도(높은 쪽 4.05 V 아래) 의심 안 함", feed(&g, mv, on, 10, &end) < 0 && !end);
+    }
+    {
+        /* 배터리 없이 높은 값 사이 흔들림은 그대로 잡음 */
+        const uint16_t mv[] = {4150, 2500, 4150, 4150, 4150};
+        memset(&g, 0, sizeof(g));
+        ok("4150 ↔ 2500 은 그대로 의심 (3번째)", feed(&g, mv, NULL, 5, &end) == 2 && end);
+        uint16_t high[30];
+        for (int i = 0; i < 30; i++) {
+            high[i] = 4150;
+        }
+        ok("그 뒤 4150 만 30분 이어져도 안 풀림 (전엔 10분에 풀림 → 섬 · 돌아옴 되풀이)", feed(&g, high, NULL, 30, &end) == 0 && end);
+        const uint16_t again[] = {2500, 4150};
+        ok("다시 꺼져도 이미 의심 중 (새 '돌아옴' 없음)", feed(&g, again, NULL, 2, &end) == 0 && end && g.gone);
     }
     ok("문턱: 뜀 500 mV · 창 5분 · 뜀 2번 · 잔잔 100 mV · 풀림 10번 (app.h)", APP_BATT_GONE_JUMP_MV == 500u && APP_BATT_GONE_WINDOW == 5u &&
                                                                               APP_BATT_GONE_JUMPS == 2u && APP_BATT_GONE_QUIET_MV == 100u &&

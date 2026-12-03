@@ -270,6 +270,31 @@ def test_batt_missing_stale():
     assert latest_dev()["batt_missing"] is False and latest_dev()["batt_gone"]["cleared_by"] == "event"
 
 
+def test_batt_unsynced_order():
+    """12/3 검수 15번: 배터리가 없어 RTC 가 2000년부터 돌 때 — 차례는 이벤트 순번으로"""
+    y2k = 946684800
+    t = T1 + 400 * 60 * S
+    lora(t, 9, ev(5, 3000, y2k + 100, 0, NONE, NONE))
+    assert latest_dev()["batt_missing"] is True
+    lora(t + 30 * 60 * S, 9, ev(6, 3002, y2k + 100, 1800, NONE, NONE))
+    assert latest_dev()["batt_missing"] is False
+    # (가) 늦게 온 되풀이(순번 3001 — 돌아옴 3002 보다 앞): 상태는 풀린 그대로 (전엔 시각을 못 견줘 3시간 다시 '의심')
+    n_rows = len(batt_rows())
+    lte(t + 31 * 60 * S, f"{EUI},9,{ev(5, 3001, y2k + 100, 600, NONE, NONE)}")
+    dev = latest_dev()
+    assert dev["batt_missing"] is False and dev["batt_gone"]["cleared_by"] == "event", dev["batt_gone"]
+    assert len(batt_rows()) == n_rows                    # 그 의심 줄의 길이만 고침
+    # (나) 다시 켜진 뒤 같은 초(2000-01-01 00:01:40)에 선 새 의심: 버리지 않고 새 줄 · 다시 의심 (전엔 시작 초가 같아 버림)
+    lora(t + 60 * 60 * S, 9, ev(5, 3003, y2k + 100, 0, NONE, NONE))
+    dev = latest_dev()
+    assert dev["batt_missing"] is True and len(batt_rows()) == n_rows + 1, (dev["batt_gone"], len(batt_rows()))
+    # (다) 의심 중에 시각을 맞춰 계량기가 시작을 2026년으로 옮김: 같은 의심으로 이음 (전엔 2000년 · 2026년 두 줄)
+    shifted = START + 200000
+    lora(t + 70 * 60 * S, 9, ev(5, 3004, shifted, 600, NONE, NONE))
+    dev = latest_dev()
+    assert dev["batt_missing"] is True and len(batt_rows()) == n_rows + 1 and dev["batt_gone"]["n"] == 2, (dev["batt_gone"], len(batt_rows()))
+
+
 def main():
     steps = []
     try:
@@ -279,7 +304,8 @@ def main():
                           ("틀린 형식 버림 · 다른 줄은 받음", test_bad_format),
                           ("최근 100개 · 다시 켜도 이어 감", test_keep_last_100),
                           ("배터리 없음 의심: 종류 5 → True · 되풀이는 한 줄 · 종류 6 → False", test_batt_missing),
-                          ("배터리 없음 의심: 돌아옴을 놓치면 1분 보고 180개 뒤 풀림 · 다시 켜도 이어 감", test_batt_missing_stale)):
+                          ("배터리 없음 의심: 돌아옴을 놓치면 1분 보고 180개 뒤 풀림 · 다시 켜도 이어 감", test_batt_missing_stale),
+                          ("배터리 없음 의심: 시계 미동기 때 차례는 순번으로 (12/3 검수 15번)", test_batt_unsynced_order)):
             fn()
             steps.append(label)
             print("통과:", label, flush=True)

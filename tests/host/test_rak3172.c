@@ -80,7 +80,7 @@ static void test_cmd(void)
     F.dead = true;
     const uint32_t t0 = F.clock;
     ok("답 없음 → 시간 초과", rak_cmd(&R, "AT", NULL, 0) == RAK_E_TIMEOUT);
-    ok("기다린 시간 = 1 s", F.clock - t0 >= RAK_CMD_TIMEOUT_MS && F.clock - t0 < RAK_CMD_TIMEOUT_MS + 5);
+    ok("기다린 시간 = 1 s (+ 앞 조용함 기다림 50 ms 안)", F.clock - t0 >= RAK_CMD_TIMEOUT_MS && F.clock - t0 < RAK_CMD_TIMEOUT_MS + RAK_SETTLE_MS + 5);
 }
 
 static rak_cfg_t test_cfg(void)
@@ -158,6 +158,17 @@ static void test_join_send(void)
     ok("다음 번엔 OK", rak_send_start(&R, 2, rep, 4) == RAK_OK);
     push(&F, "+EVT:TX_DONE\r\n");
     rak_poll(&R);
+
+    printf("늦게 온 OK 가 다음 명령의 답으로 읽히지 않음 (12/3 검수 8번)\n");
+    {
+        F.tx_gap = 50u;                         /* 보드처럼 보내기 전 50 ms 기다림 */
+        ok("(깨우는 AT 답 받음)", rak_cmd(&R, "AT", NULL, 0) == RAK_OK);
+        F.late = "\r\nOK\r\n";              /* 둘째 AT 의 답이 20 ms 뒤 늦게 옴 */
+        F.late_at = F.clock + 20u;
+        F.busy_left = 1;                        /* 본 명령은 모듈이 거절 */
+        ok("늦은 OK 는 앞에서 받아 버리고, 거절(BUSY)을 그대로 받음", rak_send_start(&R, 2, rep, 4) == RAK_E_BUSY && !R.tx_pending);
+        F.tx_gap = 0u;
+    }
 
     printf("내려온 값\n");
     push(&F, "+EVT:RX_1:-98:-2:UNICAST:3:0A0B\r\n");
