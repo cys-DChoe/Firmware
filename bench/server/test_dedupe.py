@@ -196,6 +196,34 @@ def test_lte_hourly_field():
     assert saved["hourly"] is True
 
 
+def test_rewind_unsynced():
+    """12/3 검수 14번: 0–299 를 받은 기기가 플래시를 지우고 시계도 안 맞은 채(2000년) 0 부터 다시 보냄 →
+    버리지 않고 CSV 에 남기고, 1분 간격으로 3개 이어지면 순번을 다시 셈 · last 도 새것으로"""
+    eui = "70b3d57ed00d0007"
+    t = T0
+    for k in range(300):
+        lte(t + k * MIN, eui, rep(k, t + k * MIN))
+    d = dev(eui)
+    assert d["ack"]["s"] == 299 and d["ack"]["resets"] == 0
+    # 지우고 다시 켬: 순번 0 부터 · 보고 시각은 2000-01-01 부터 1분씩 (시계 미동기). 매분 LTE 로
+    t2 = t + 400 * MIN
+    y2k = 946684800 * 1000
+    for k in range(30):
+        lte(t2 + k * MIN, eui, rep(k, y2k + k * MIN, flags=FLAG["TIME_UNSYNCED"] | (FLAG["BOOT"] if k == 0 else 0)))
+        if k == 1:
+            assert d["ack"]["resets"] == 0                        # 2개까지는 아직 다시 셈 아님 (그래도 버리지는 않음)
+    assert csv_seqs(eui, "lte-").count(0) == 2 and csv_seqs(eui, "lte-").count(29) == 2, "되감긴 30개가 CSV 에 다 남아야 함"
+    assert d["ack"]["resets"] == 1 and d["ack"]["s"] == 29, d["ack"]
+    assert d["last"]["seq"] == 29
+    # 같은 시계 미동기 상태에서 한 시간 묶음이 지난 보고를 한 POST 로 또 실음 → 다시 셈이 또 생기면 안 됨
+    lte(t2 + 31 * MIN, eui, *[rep(k, y2k + k * MIN, flags=FLAG["TIME_UNSYNCED"]) for k in range(10, 20)])
+    assert d["ack"]["resets"] == 1 and d["ack"]["s"] == 29
+    # LoRa 다시 보냄(20 s 간격)으로 옛 순번이 이어 와도 다시 셈 아님
+    for i, k in enumerate(range(5, 10)):
+        lora(t2 + 32 * MIN + i * 20 * S, eui, rep(k, y2k + k * MIN, flags=FLAG["TIME_UNSYNCED"] | FLAG["RESENT"]))
+    assert d["ack"]["resets"] == 1
+
+
 def main():
     steps = []
     try:
@@ -203,7 +231,8 @@ def main():
                           ("LoRa 다시 보냄(RESENT) · 두 길이 20분 벌어짐", test_lora_resent),
                           ("추적 사건 · 셀 · 표시를 되풀이 · 되돌리지 않음", test_track_events),
                           ("recent 밖 옛 기록이 또 옴", test_beyond_recent),
-                          ("LTE 묶음 간격 hourly", test_lte_hourly_field)):
+                          ("LTE 묶음 간격 hourly", test_lte_hourly_field),
+                          ("시계 미동기 + 순번 되감김 (12/3 검수 14번)", test_rewind_unsynced)):
             fn()
             steps.append(label)
             print("통과:", label, flush=True)

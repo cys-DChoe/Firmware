@@ -5,6 +5,8 @@
 #include "lowpower.h"
 
 static void boot_zero(app_t *a);
+static void zero_auto_track(app_t *a);
+static bool zero_store(app_t *a, double z, bool autoz);
 static void live_take(app_t *a, bool got, const meter_sample_t *s);
 static bool live_work(app_t *a, uint32_t now, bool lora_idle);
 static bool ota_cmd(app_t *a, const uint8_t *d);
@@ -1128,7 +1130,7 @@ static void build_report(app_t *a, const meter_minute_t *mm, uint32_t now, repor
     if (mm->depleted) f |= REPORT_F_DEPLETED;
     if (a->meter.leak_active) f |= REPORT_F_LEAK_B;
     if (mm->out_of_range) f |= REPORT_F_OUT_OF_RANGE;
-    if (!a->settings.zero_set) f |= REPORT_F_ZERO_UNSET;
+    if (!a->settings.zero_set || a->settings.zero_auto) f |= REPORT_F_ZERO_UNSET;   /* 켤 때 알아서 잡은 영점도 "확인 안 됨" (12/3 검수 2번) */
     if (a->hw.time_valid == NULL || !a->hw.time_valid(a->hw.ctx)) f |= REPORT_F_TIME_UNSYNCED;
     if (mm->secs < 54.0) f |= REPORT_F_INCOMPLETE;
     if (a->baro_held_min) f |= REPORT_F_BARO_HELD;
@@ -2206,6 +2208,7 @@ uint32_t app_step(app_t *a)
             a->dp_n++;
         }
         boot_zero(a);
+        zero_auto_track(a);
     }
     evt_drain(a, now);                  /* 조리 · 고갈은 측정 중에 끝남 */
 
@@ -2379,7 +2382,7 @@ static bool live_work(app_t *a, uint32_t now, bool lora_idle)
     const double n = (double)a->live_n;
     uint8_t st = 0u;
     if (meter_is_flowing(&a->meter)) st |= 0x01u;
-    if (!a->settings.zero_set) st |= 0x02u;
+    if (!a->settings.zero_set || a->settings.zero_auto) st |= 0x02u;
     if (a->live_miss) st |= 0x04u;
     uint8_t b[APP_LIVE_LEN];
     (void)app_live_encode(b, a->live_seq, a->live_dp_sum / n, a->live_pg_sum / n, a->live_flow_sum / n, a->meter.total_nm3,
@@ -2441,8 +2444,56 @@ static void boot_zero(app_t *a)
         say(a, m);
         return;
     }
-    say(a, "켤 때 영점: 저장된 영점이 없어 지금 차압 평균으로 잡음");
-    (void)app_zero(a);
+    say(a, "켤 때 영점: 저장된 영점이 없어 지금 차압 평균으로 잡음 (임시 — 흐름 없을 때 더 낮으면 내림)");
+    (void)zero_store(a, z, true);
+}
+
+/* 켤 때 잡은 영점(임시)을 흐름 없을 때의 값으로 내림 (12/3 검수 2번).
+ * 켤 때 ±50 Pa 안의 약한 흐름(버너 한 구)이 있었으면 그 흐름이 영점이 되어 계속 덜 셈 → 흐름이 그친 뒤엔
+ * 차압이 영점보다 낮게 고르게 읽힘. 흐름은 차압을 올리기만 하므로 '고르게 읽힌 가장 낮은 평균'이 참 영점에 가까움.
+ * 내리기만 함(올리면 실제 흐름을 영점으로 삼을 수 있음). 버튼으로 잡으면 임시가 풀려 더는 안 건드림.
+ * APP_ZERO_SAMPLES 번 읽을 때마다 한 번 봄. 저장은 내릴 때만이라 쓰기가 드묾. */
+static void zero_auto_track(app_t *a)
+{
+    if (!a->settings.zero_set || !a->settings.zero_auto || a->dp_n < APP_ZERO_SAMPLES || a->dp_head != 0u ||
+        meter_is_flowing(&a->meter)) {
+        return;
+    }
+    double sum = 0.0, lo = a->dp_hist[0], hi = a->dp_hist[0];
+    for (uint16_t i = 0; i < APP_ZERO_SAMPLES; i++) {
+        const double v = a->dp_hist[i];
+        if (!(v == v)) {
+            return;                         /* NaN — 이번엔 안 봄 */
+        }
+        sum += v;
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    const double z = sum / APP_ZERO_SAMPLES;
+    if (hi - lo > APP_ZERO_AUTO_SPREAD_PA || z >= a->settings.zero_pa - APP_ZERO_AUTO_DROP_PA ||
+        z < -APP_BOOT_ZERO_MAX_PA) {
+        return;                             /* 흔들림 · 거의 같음 · 말이 안 되게 낮음 */
+    }
+    char m[64];
+    snprintf(m, sizeof(m), "임시 영점 내림: %.2f → %.2f Pa", a->settings.zero_pa, z);
+    say(a, m);
+    (void)zero_store(a, z, true);
+}
+
+/* 영점을 넣고 저장. autoz = 켤 때 알아서 잡은 임시 영점 */
+static bool zero_store(app_t *a, double z, bool autoz)
+{
+    meter_set_zero(&a->meter, z);
+    a->settings.zero_pa = z;
+    a->settings.zero_set = true;
+    a->settings.zero_auto = autoz;
+    flash_on(a, true);
+    const bool ok = settings_save(a->nv_set, &a->settings) == NVLOG_OK;
+    flash_on(a, false);
+    char m[48];
+    snprintf(m, sizeof(m), "영점 %.3f Pa %s", z, ok ? "저장" : "저장 실패");
+    say(a, m);
+    return ok;
 }
 
 bool app_zero(app_t *a)
@@ -2454,17 +2505,7 @@ bool app_zero(app_t *a)
     for (uint16_t i = 0; i < a->dp_n; i++) {
         sum += a->dp_hist[i];
     }
-    const double z = sum / a->dp_n;
-    meter_set_zero(&a->meter, z);
-    a->settings.zero_pa = z;
-    a->settings.zero_set = true;
-    flash_on(a, true);
-    const bool ok = settings_save(a->nv_set, &a->settings) == NVLOG_OK;
-    flash_on(a, false);
-    char m[48];
-    snprintf(m, sizeof(m), "영점 %.3f Pa %s", z, ok ? "저장" : "저장 실패");
-    say(a, m);
-    return ok;
+    return zero_store(a, sum / a->dp_n, false);   /* 사람이 흐름 없을 때 누름 — 임시 풀림 */
 }
 
 bool app_batt_cal(app_t *a, uint16_t actual_mv)

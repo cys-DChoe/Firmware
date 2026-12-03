@@ -315,6 +315,9 @@ int main(void)
     if (i2c_stm32_init(&s_i2c_dp, I2C2) != HAL_OK || i2c_stm32_init(&s_i2c_pg, I2C3) != HAL_OK) {
         Error_Handler();
     }
+    if (s_i2c_dp.clears != 0u || s_i2c_pg.clears != 0u) {
+        printf("I2C 버스 풀기: SDA 가 물려 있었음 (I2C2 %lu · I2C3 %lu)\n", (unsigned long)s_i2c_dp.clears, (unsigned long)s_i2c_pg.clears);
+    }
     sensors_init(&s_sens, &s_i2c_dp.bus, &s_i2c_pg.bus, sens_power);
     {
         const sens_err_t e = sensors_power_on(&s_sens);
@@ -357,7 +360,11 @@ int main(void)
     const w25q_err_t fe = w25q_init(&s_flash.dev);
     printf("W25Q128: %s\n", fe == W25Q_OK ? "OK" : "ID 다름 · 응답 없음");
     if (fe != W25Q_OK || ring_mount(&s_ring, &s_flash.dev, RING_DEFAULT_BASE, RING_DEFAULT_SECTORS) != RING_OK) {
-        Error_Handler();
+        /* 전엔 Error_Handler → 재시작 · Standby 를 끝없이 되풀이해 계량 · 보고가 다 멈췄음 (12/3 검수 10번).
+         * 누적 · 설정은 내장 EDATA 라 계량은 됨 → 링만 '못 씀'으로 두고 계속 켬: 1분 보고는 RAM 에서 한 번씩 LoRa 로,
+         * 다시 보내기 · LTE 묶음은 없음, LED 는 저장 실패(빨강 3번). 다음에 켤 때 다시 열어 봄 */
+        ring_set_dead(&s_ring);
+        printf("링: 외부 플래시를 못 엶 — 링 없이 계속 (1분 보고는 RAM 에서 한 번씩, LED 빨강 3번)\n");
     }
     /* 누적 · 설정 · 키: MCU 내장 고내구 데이터 플래시(EDATA, 은행 1 섹터 124–127). 처음 켤 땐 옵션 바이트로 EDATA 를 켬.
      * 안 되면 외부 플래시 위 4 MB 로 대신함 (로그로 알림) */

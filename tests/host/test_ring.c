@@ -229,11 +229,43 @@ static void test_ring_verify(void)
     C.stuck_program = 1;
     rep_for(1, rep);
     uint32_t seq = 0;
-    ok("한 칸 버리고 다음 칸(순번 2)에 씀", ring_append(&r, rep, &seq) == RING_OK && seq == 2 && r.skipped == 1);
-    ok("순번 1 은 없음 · 2 는 그 내용", !read_matches(&r, 1, 1) && read_matches(&r, 2, 1));
+    ok("한 번 안 써지면 같은 칸(순번 1)에 다시 씀 · 안 버림 (12/3)", ring_append(&r, rep, &seq) == RING_OK && seq == 1 && r.skipped == 0);
     C.stuck_program = 2;
-    ok("두 번 다 안 써지면 확인 실패", ring_append(&r, rep, &seq) == RING_E_VERIFY);
+    rep_for(2, rep);
+    ok("같은 칸이 두 번 다 안 써지면 그 칸을 버리고 다음 칸(순번 3)에 씀", ring_append(&r, rep, &seq) == RING_OK && seq == 3 && r.skipped == 1);
+    ok("순번 2 는 없음 · 3 은 그 내용", !read_matches(&r, 2, 2) && read_matches(&r, 3, 2));
+    C.stuck_program = 4;
+    ok("네 번 다 안 써지면 확인 실패", ring_append(&r, rep, &seq) == RING_E_VERIFY);
     ok("섹터 경계 아닌 시작 주소 거부", ring_mount(&r, &DEV, 100, 4) == RING_E_ARG);
+}
+
+static void test_ring_first_slot(void)
+{
+    printf("링 — 섹터 첫 칸을 버린 채 다시 켬 (12/3 검수 1번)\n");
+    chip_new();
+    ring_t r;
+    ring_mount(&r, &DEV, 0, 4);
+    uint8_t rep[RING_REPORT_SIZE];
+    for (uint32_t i = 0; i < RING_PER_SECTOR; i++) {
+        rep_for(i, rep);
+        ring_append(&r, rep, NULL);
+    }
+    C.stuck_program = 2;                    /* 순번 64(둘째 섹터 첫 칸)가 두 번 다 안 써짐 → 버리고 65 에 씀 */
+    rep_for(65, rep);
+    uint32_t seq = 0;
+    ok("섹터 첫 칸 버리고 65 에 씀", ring_append(&r, rep, &seq) == RING_OK && seq == 65 && r.skipped == 1);
+    rep_for(66, rep);
+    ring_append(&r, rep, NULL);
+    ring_t r2;
+    ok("다시 켜면 다음 순번 67 (64 로 되돌아가 섹터를 지우지 않음)", ring_mount(&r2, &DEV, 0, 4) == RING_OK && r2.next_seq == 67);
+    rep_for(67, rep);
+    const int er0 = C.erases;
+    ok("다음 쓰기에 지우기 없음 · 65 · 66 이 남음", ring_append(&r2, rep, &seq) == RING_OK && seq == 67 && C.erases == er0 &&
+                                                     read_matches(&r2, 65, 65) && read_matches(&r2, 66, 66) && read_matches(&r2, 63, 63));
+    /* 빈 섹터는 그대로 빈 것으로 (첫 3칸 다 FFh) */
+    chip_new();
+    ring_mount(&r, &DEV, 0, 4);
+    ok("빈 링은 순번 0", r.next_seq == 0);
 }
 
 static void test_ring_ext(void)
@@ -326,6 +358,7 @@ int main(void)
     test_ring_power_cut();
     test_ring_sent();
     test_ring_verify();
+    test_ring_first_slot();
     test_ring_ext();
     free(C.mem);
     printf("\n%d / %d 통과\n", checks - fails, checks);

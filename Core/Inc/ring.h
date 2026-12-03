@@ -58,9 +58,13 @@ typedef struct {
     uint32_t next_seq;      /* 다음에 쓸 순번 */
     uint32_t oldest_seq;    /* 남아 있을 수 있는 가장 오래된 순번 */
     uint32_t skipped;       /* 쓰다 끊기거나 확인 실패로 버린 칸 수(켠 뒤) */
+    bool dead;              /* 켤 때 플래시 · 링을 못 엶 — 모든 읽기 · 쓰기가 RING_E_FLASH (12/3 검수 10번) */
 } ring_t;
 
 ring_err_t ring_mount(ring_t *r, const spi_dev_t *dev, uint32_t base, uint32_t sectors);
+/* 켤 때 외부 플래시 · 링을 못 열었을 때: 링을 '못 씀'으로 두고 계속 켬 (계량 · 1분 보고는 RAM 길로, 12/3 검수 10번).
+ * 그 뒤 모든 링 함수는 플래시를 안 건드리고 RING_E_FLASH. 다음에 켤 때 다시 열어 봄 */
+void ring_set_dead(ring_t *r);
 /* 옛 모양 칸 하나 (1분 보고 28 B, 포트 1) */
 ring_err_t ring_append(ring_t *r, const uint8_t report[RING_REPORT_SIZE], uint32_t *seq_out);
 /* 아무 길이(1–52 B) · 포트. 길이 28 · 포트 1 이면 옛 모양 그대로 씀 */

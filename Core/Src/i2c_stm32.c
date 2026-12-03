@@ -6,6 +6,9 @@
 void i2c_stm32_reopen(i2c_stm32_t *p)
 {
     (void)HAL_I2C_DeInit(&p->h);
+    if (i2c_bus_clear(p->h.Instance)) {
+        p->clears++;
+    }
     (void)HAL_I2C_Init(&p->h);
     p->fails = 0;
     p->reopens++;
@@ -79,5 +82,8 @@ HAL_StatusTypeDef i2c_stm32_init(i2c_stm32_t *p, I2C_TypeDef *inst)
     p->bus.ctx = p;
     p->fails = 0;
     p->reopens = 0;
+    /* MCU 만 다시 켜졌을 때 센서가 SDA 를 물고 있으면 풂 (12/3 검수 9번). I2C3(ABP2 · BMP280)만 — 3V3 상시라 전원으로 안 풀림.
+     * I2C2(HSC)는 이때 센서 레일(풀업도 같은 레일)이 꺼져 SDA 가 늘 낮게 읽힘 → 여기선 안 하고, 레일을 켠 뒤의 reopen 에서 함 */
+    p->clears = (inst == I2C3 && i2c_bus_clear(inst)) ? 1u : 0u;
     return HAL_I2C_Init(&p->h);
 }

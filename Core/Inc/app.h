@@ -174,6 +174,8 @@
 #define APP_JOIN_RETRY_S     600u
 #define APP_JOIN_BUSY_RETRY_S 60u     /* AT+JOIN 이 AT_BUSY_ERROR(모듈이 앞 가입 · 송신 중) 이면 10분 말고 1분 뒤 다시 */
 #define APP_ZERO_SAMPLES     16u     /* 영점 = 최근 16번 읽은 차압 평균 */
+#define APP_ZERO_AUTO_DROP_PA 1.0    /* 임시(켤 때) 영점: 흐름 없을 때 평균이 이만큼 넘게 낮으면 그 값으로 내림 (12/3 검수 2번) */
+#define APP_ZERO_AUTO_SPREAD_PA 3.0  /* 그때 16번 읽은 값의 폭이 이 아래여야 (고르게 읽힘) */
 #define APP_BOOT_ZERO_MAX_PA 50.0    /* 켤 때 영점: 평균이 ±이 값을 넘으면 압력이 걸린 것으로 보고 안 잡음 (벤치 펌웨어 HSC_ZERO_MAX_PA 와 같음) */
 #define APP_LORA_BAUD        9600u   /* 잠 중에도 받는 속도 (설계서 결정 ⑦) */
 #define APP_LORA_BAUD_OLD    115200u /* 모듈 공장값 */
@@ -427,7 +429,9 @@ size_t app_live_encode(uint8_t o[APP_LIVE_LEN], uint16_t seq, double dp_pa, doub
 /* 버튼 길게: 지금 차압 평균을 영점으로 · 저장.
  * 켤 때 영점(11/30, 벤치 펌웨어와 같은 규칙): 저장된 영점이 없으면 켠 뒤 처음 APP_ZERO_SAMPLES 번 읽은 평균을
  * app_step 이 알아서 이 함수로 잡아 저장함 — 설치 때 버튼을 안 눌러도 가짜 유량이 안 쌓이게. 흐름이 없는 상태로 켜야 함.
- * 평균이 ±APP_BOOT_ZERO_MAX_PA 를 넘으면 안 잡음(버튼으로). 영점이 이미 있으면 안 건드림 — 조리 중에 다시 켜져도 흐름을 영점으로 삼지 않게. */
+ * 평균이 ±APP_BOOT_ZERO_MAX_PA 를 넘으면 안 잡음(버튼으로). 영점이 이미 있으면 안 건드림 — 조리 중에 다시 켜져도 흐름을 영점으로 삼지 않게.
+ * 켤 때 잡은 영점은 임시(settings.zero_auto): 보고에 "영점 없음" 비트를 켜 두고, 흐름 없을 때 고르게 더 낮게 읽히면 그 값으로 내림
+ * (켤 때 ±50 Pa 안의 약한 흐름이 영점이 되는 것을 바로잡음, 12/3 검수 2번). 버튼으로 잡으면 임시가 풀림. */
 bool app_zero(app_t *a);
 /* 키 넣기 (처음 설치 때 · secrets.h 에서) — 저장 뒤 다시 설정 · 가입 */
 /* 켠 까닭: abnormal = 워치독 · 오류로 재시작함 → 첫 기록에 REPORT_F_FAULT_RESET */

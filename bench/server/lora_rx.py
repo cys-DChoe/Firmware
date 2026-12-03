@@ -670,6 +670,10 @@ ACK_RUNS_MAX = 2000               # 덩어리가 이보다 많으면 두 번째 
 ACK_HOLD_MS = 3 * 3600 * 1000     # 새로 세기 시작한 기기: 처음 순번보다 앞의 기록이 이만큼 안 와야 A 를 알림 (12/1 검수 c-1, 위 설명)
 ACK_SKIP_MS = 6 * 3600 * 1000     # 맨 앞 빈 칸이 연락이 이어진 채 이만큼 그대로면 건너뜀 (c-3)
 ACK_CONTACT_MS = 75 * 60 * 1000   # 이보다 오래 1분 보고가 없다 오면 연락이 끊겼던 것 — hold · 빈 칸 시계를 새로 (LTE 묶음 60분 + 8분 + 여유)
+# 시계가 안 맞은 계량기의 순번 되감김 (12/3 검수 14번): 시각으로 다시 셈을 못 가리므로, 이미 받은 순번이 1씩 늘며
+# 실제 1분 간격으로 잇달아 오면 새로 세는 것으로 봄. 묶음(한 POST 에 여러 줄) · LoRa 다시 보냄(20 s 간격)은 간격이 짧아 안 걸림
+ACK_UDUP_N = 3                    # 이만큼 잇달아
+ACK_UDUP_GAP_MS = 45 * 1000       # 앞 것과 이만큼 넘게 떨어져 도착
 
 
 def ack_cmd(s):
@@ -758,15 +762,17 @@ def _ack_note(dev, eui, raw, now_ms, via):
                 if r.get("port") == 1 and isinstance(r.get("seq"), int):
                     _ack_put(ak, r["seq"], r.get("unix_s"), r.get("rx_ms") or now_ms)
         res = _ack_put(ak, dec["seq"], dec["unix_s"], now_ms)
+        res = _ack_udup(ak, dec, res, now_ms)
         if res == "reset":
             ak["resets"] = int(ak.get("resets") or 0) + 1
             ak["reset_ms"] = now_ms
             ak.pop("lte", None)
             ak.pop("lora", None)
             _ack_hold(ak, now_ms)
-            _ota_log(f"받은 순번: {dev.get('name')} 순번을 다시 셈 — #{dec['seq']} 부터 새로")
+            first = ak["runs"][0][0] if ak.get("runs") else dec["seq"]   # 시계 미동기 되감김이면 잇단 첫 순번 (12/3)
+            _ota_log(f"받은 순번: {dev.get('name')} 순번을 다시 셈 — #{first} 부터 새로")
             if isinstance(dev.get("track"), dict):
-                _track_event(dev["track"], now_ms, "ack_reset", f"1분 보고 순번 다시 셈 (#{dec['seq']} 부터)")
+                _track_event(dev["track"], now_ms, "ack_reset", f"1분 보고 순번 다시 셈 (#{first} 부터)")
         if ak.get("rx_ms") is not None and now_ms - ak["rx_ms"] > ACK_CONTACT_MS:
             ak["front_ms"] = now_ms                          # 연락이 끊겼었음 — 계량기가 다시 보낼 틈이 없었으니 시계 새로
             if ak.get("hold"):
@@ -782,6 +788,30 @@ def _ack_note(dev, eui, raw, now_ms, via):
     except Exception as e:
         print("받은 순번 셈 실패:", type(e).__name__, e, flush=True)
         return None
+
+
+def _ack_udup(ak, dec, res, now_ms):
+    """시계가 안 맞은 '이미 받음'이 순번 1씩 · 1분 간격으로 ACK_UDUP_N 개 이어지면 다시 셈 (12/3 검수 14번).
+    다시 셈이면 그 잇단 순번을 받은 것으로 넣고 "reset", 아니면 res 그대로."""
+    seq = dec["seq"] & 0xFFFF
+    rtc = isinstance(dec.get("unix_s"), int) and ACK_RTC_MIN <= dec["unix_s"] <= now_ms // 1000 + 86400
+    if res != "dup" or rtc:
+        ak.pop("udup", None)
+        return res
+    u = ak.get("udup")
+    if isinstance(u, list) and len(u) == 4 and seq == u[1]:
+        return res                                       # 같은 순번이 다른 길로 또 옴 — 셈은 그대로
+    if isinstance(u, list) and len(u) == 4 and seq == (u[1] + 1) & 0xFFFF and now_ms - u[2] > ACK_UDUP_GAP_MS:
+        u[1], u[2], u[3] = seq, now_ms, u[3] + 1
+    else:
+        u = ak["udup"] = [seq, seq, now_ms, 1]           # [처음 순번, 마지막 순번, 마지막 도착 ms, 개수]
+    if u[3] < ACK_UDUP_N:
+        return res
+    now_s = now_ms // 1000
+    first = u[0]
+    ak.pop("udup", None)
+    ak["runs"] = [[first, seq, now_s, now_s]]
+    return "reset"
 
 
 def _ack_hold(ak, now_ms):
@@ -945,8 +975,10 @@ def handle_event(event, body, now_ms=None, via="lora", replies=None):
             if dec1 is not None:
                 hit = _min_same(dev["recent"], dec1)
         res = _ack_note(dev, eui, raw, now_ms, via) if port == 1 else None   # 받은 순번 알림 (12/1 유섭님)
-        if dec1 is not None and hit is None and res == "dup":
-            # recent(4시간) 밖의 옛 기록 — 같은 순번이 다른 시각으로 recent 에 있으면(이상한 경우) 새 기록으로 둠
+        rtc1 = dec1 is not None and isinstance(dec1.get("unix_s"), int) and ACK_RTC_MIN <= dec1["unix_s"] <= now_ms // 1000 + 86400
+        if dec1 is not None and hit is None and res == "dup" and rtc1:
+            # recent(4시간) 밖의 옛 기록 — 같은 순번이 다른 시각으로 recent 에 있으면(이상한 경우) 새 기록으로 둠.
+            # 시계가 안 맞은 보고는 옛것인지 순번이 되감긴 새것인지 못 가리므로 버리지 않고 저장 (12/3 검수 14번 — 전엔 바이트도 안 남음)
             old_dup = not any(r.get("port") == 1 and r.get("seq") == dec1["seq"] for r in dev["recent"])
         fresh = hit is None and not old_dup
         newest = dec1 is not None and fresh and _min_newer(dec1, dev.get("last"), res == "reset")

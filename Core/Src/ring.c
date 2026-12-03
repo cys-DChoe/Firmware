@@ -15,6 +15,9 @@ _Static_assert(OFF_EXT + (RING_PAYLOAD_MAX - RING_REPORT_SIZE) == OFF_LEN, "뒤�
 _Static_assert(OFF_CRC2 + 2u == RING_REC_SIZE, "뒤쪽 CRC 자리가 틀림");
 _Static_assert(256u % RING_REC_SIZE == 0u, "칸이 페이지를 넘음");
 #define FLAG_UNSENT 0x01u
+/* 섹터 첫 칸이 비어 있어도 이만큼은 더 봄: 쓰기가 안 먹어 버린 칸(ring_append_rec 의 skipped)이 섹터 첫 칸이면
+ * 그 섹터를 빈 것으로 봐 다시 켤 때 지우던 것 (12/3 검수 1번). 한 번 쓰기에 버리는 칸은 많아야 2 (시도 2번) */
+#define RING_MOUNT_FF_PEEK 3u
 
 uint16_t ring_crc16(const uint8_t *p, uint32_t n)
 {
@@ -82,6 +85,9 @@ ring_err_t ring_mount(ring_t *r, const spi_dev_t *dev, uint32_t base, uint32_t s
                 return RING_E_FLASH;
             }
             if (all_ff(b)) {
+                if (k + 1u < RING_MOUNT_FF_PEEK) {
+                    continue;               /* 첫 칸이 버려졌을 수 있음 — 몇 칸 더 봄 (12/3 검수 1번) */
+                }
                 break;                      /* 이 섹터는 여기부터 비어 있음 */
             }
             if (valid_at(r, b, slot)) {
@@ -117,6 +123,12 @@ ring_err_t ring_mount(ring_t *r, const spi_dev_t *dev, uint32_t base, uint32_t s
     return RING_OK;
 }
 
+void ring_set_dead(ring_t *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->dead = true;
+}
+
 static void build(uint8_t *b, uint32_t seq, uint8_t port, const uint8_t *rep, uint8_t len)
 {
     memset(b, 0xFF, RING_REC_SIZE);      /* 옛 모양(28 B · 포트 1)이면 36–63 은 비움 */
@@ -149,6 +161,9 @@ ring_err_t ring_append(ring_t *r, const uint8_t report[RING_REPORT_SIZE], uint32
 
 ring_err_t ring_append_rec(ring_t *r, uint8_t port, const uint8_t *report, uint8_t len, uint32_t *seq_out)
 {
+    if (r->dead) {
+        return RING_E_FLASH;
+    }
     if (len == 0u || len > RING_PAYLOAD_MAX || port == 0xFFu) {
         return RING_E_ARG;
     }
@@ -174,6 +189,15 @@ ring_err_t ring_append_rec(ring_t *r, uint8_t port, const uint8_t *report, uint8
             w25q_read(r->dev, addr, chk, sizeof(chk)) != W25Q_OK) {
             return RING_E_FLASH;
         }
+        if (memcmp(b, chk, sizeof(b)) != 0 && all_ff(chk)) {
+            /* 아무것도 안 써짐(FFh 그대로) — 같은 칸에 한 번 더. 칸을 버리면 순번이 비고, 그게 섹터 첫 칸이면
+             * 다시 켤 때 섹터를 빈 것으로 볼 수 있음 (12/3 검수 1번) */
+            if ((ext && w25q_program(r->dev, addr + OFF_EXT, b + OFF_EXT, RING_REC_SIZE - OFF_EXT) != W25Q_OK) ||
+                w25q_program(r->dev, addr, b, ext ? OFF_EXT : RING_REC_SIZE) != W25Q_OK ||
+                w25q_read(r->dev, addr, chk, sizeof(chk)) != W25Q_OK) {
+                return RING_E_FLASH;
+            }
+        }
         if (memcmp(b, chk, sizeof(b)) == 0) {
             if (seq_out != NULL) {
                 *seq_out = seq;
@@ -192,6 +216,9 @@ static bool in_window(const ring_t *r, uint32_t seq)
 
 ring_err_t ring_read(const ring_t *r, uint32_t seq, ring_rec_t *out)
 {
+    if (r->dead) {
+        return RING_E_FLASH;
+    }
     if (!in_window(r, seq)) {
         return RING_E_MISSING;
     }
@@ -232,6 +259,9 @@ ring_err_t ring_read(const ring_t *r, uint32_t seq, ring_rec_t *out)
 
 ring_err_t ring_last(const ring_t *r, ring_rec_t *out)
 {
+    if (r->dead) {
+        return RING_E_FLASH;
+    }
     /* 마지막 칸이 깨졌으면 한 섹터 안에서 거슬러 찾음 */
     for (uint32_t i = 1; i <= RING_PER_SECTOR && i <= r->next_seq; i++) {
         const ring_err_t e = ring_read(r, r->next_seq - i, out);
@@ -244,6 +274,9 @@ ring_err_t ring_last(const ring_t *r, ring_rec_t *out)
 
 ring_err_t ring_mark_sent(const ring_t *r, uint32_t seq)
 {
+    if (r->dead) {
+        return RING_E_FLASH;
+    }
     ring_rec_t rec;
     const ring_err_t e = ring_read(r, seq, &rec);
     if (e != RING_OK) {
@@ -263,6 +296,9 @@ ring_err_t ring_find_unsent(const ring_t *r, uint32_t max_back, uint32_t *seq_ou
 
 ring_err_t ring_find_unsent_port(const ring_t *r, uint32_t max_back, uint8_t port, uint32_t *seq_out)
 {
+    if (r->dead) {
+        return RING_E_FLASH;
+    }
     bool found = false;
     for (uint32_t i = 1; i <= max_back && i <= r->next_seq; i++) {
         const uint32_t seq = r->next_seq - i;

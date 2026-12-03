@@ -74,7 +74,7 @@ static void b_log(void *ctx, const char *m)
 {
     board_t *b = ctx;
     snprintf(b->last_log, sizeof(b->last_log), "%s", m);
-    if (strstr(m, "켤 때 영점") != NULL) {
+    if (strstr(m, "켤 때 영점") != NULL || strstr(m, "임시 영점") != NULL) {
         snprintf(b->zero_log, sizeof(b->zero_log), "%s", m);
     }
     if (strncmp(m, "1분 #", strlen("1분 #")) == 0) {
@@ -1263,6 +1263,29 @@ static void test_ack_fix(void)
         ok("다음 기록부터는 평소대로", A.reports >= r0 + 2u && !A.store_failed && sq_count(i0, (uint16_t)(q + 1u), false) == 1);
     }
 
+    printf("켤 때 링을 못 엶 → 링 없이 계속 (12/3 검수 10번 — 전엔 재시작만 되풀이)\n");
+    {
+        sq_boot();
+        ring_set_dead(&RING);               /* main 이 ring_mount 실패 때 하는 것 */
+        const double tot0 = A.meter.total_nm3;
+        const uint16_t q0 = A.counter.report_seq;
+        const int i0 = SQ.n;
+        B.s.dp_raw_pa = 30.0;               /* 조리 */
+        sq_run(10 * 60);
+        int sent = 0;
+        for (uint16_t q = q0; q != A.counter.report_seq; q++) {
+            sent += sq_count(i0, q, false) == 1;
+        }
+        printf("       (1분 보고 %u · LoRa 로 나간 것 %d)\n", (unsigned)(uint16_t)(A.counter.report_seq - q0), sent);
+        ok("계량은 이어짐 (누적이 늚)", A.meter.total_nm3 > tot0);
+        ok("1분 보고가 RAM 에서 LoRa 로 거의 다 나감 (10분에 9개 이상)", (uint16_t)(A.counter.report_seq - q0) >= 9u && sent >= 9);
+        ok("링 함수는 플래시를 안 건드리고 실패", RING.dead && RING.next_seq == 0u && A.store_failed);
+        ok("LED: 저장 실패", A.led_state == APP_LED_STORE);
+        B.s.dp_raw_pa = 0.0;
+        boot();                             /* 다음 켬: 플래시가 멀쩡하면 다시 엶 */
+        ok("다음에 켜면 링을 다시 엶 · 누적 이어짐", !RING.dead && A.meter.total_nm3 > tot0);
+    }
+
     printf("영영 빈 순번: S 가 6시간 멈추면 받음 없음 동작 → 다시 보냄 폭주 없음 (12/1 검수 c-3)\n");
     {
         sq_boot();
@@ -1535,9 +1558,10 @@ int main(int argc, char **argv)
         ok("첫 보고: 영점 없음 비트", t_ring_read(0, &recz) == RING_OK && report_decode(recz.report, recz.len, &rz) &&
                                           (rz.flags & REPORT_F_ZERO_UNSET));
     }
-    ok("보고: 켤 때 영점이 잡혀 '영점 없음' 꺼짐 · 시계 안 맞춤 비트", last_report(&r) && !(r.flags & REPORT_F_ZERO_UNSET) &&
+    ok("보고: 켤 때 영점은 임시라 '영점 없음' 켜 둠 · 시계 안 맞춤 비트", last_report(&r) && (r.flags & REPORT_F_ZERO_UNSET) &&
                                                                           (r.flags & REPORT_F_TIME_UNSYNCED));
-    ok("켤 때 영점: 차압 0 → 영점 0 Pa 저장", A.settings.zero_set && fabs(A.settings.zero_pa) < 1e-9 && A.boot_zero_done);
+    ok("켤 때 영점: 차압 0 → 영점 0 Pa 저장 (임시)", A.settings.zero_set && A.settings.zero_auto && fabs(A.settings.zero_pa) < 1e-9 &&
+                                                       A.boot_zero_done);
     ok("보고: 정압 600 Pa · 온도 25 °C · 대기압 101000 Pa", r.pg_pa == 600.0 && fabs(r.t_c - 25.0) < 0.05 &&
                                                                 r.patm_pa == 101000.0);
     ok("가스 안 쓸 땐 10초마다 깸", app_step(&A) == 10000u);
@@ -2718,8 +2742,9 @@ int main(int argc, char **argv)
         const double tot0 = A.meter.total_nm3;
         run_for(5 * 60);
         report_t rb;
-        ok("그 뒤로는 유량 0 · 누적 안 늘어남 · '영점 없음' 비트 꺼짐", last_report(&rb) && rb.flow_nm3h == 0.0 &&
-                                                                         A.meter.total_nm3 == tot0 && !(rb.flags & REPORT_F_ZERO_UNSET));
+        ok("그 뒤로는 유량 0 · 누적 안 늘어남 · 임시라 '영점 없음' 비트 켜 둠", last_report(&rb) && rb.flow_nm3h == 0.0 &&
+                                                                         A.meter.total_nm3 == tot0 && (rb.flags & REPORT_F_ZERO_UNSET));
+        ok("잡음 없이 고르면 같은 값이라 다시 안 내림", fabs(A.settings.zero_pa - 3.75) < 1e-9 && A.settings.zero_auto);
 
         /* 조리 중(차압 30 Pa)에 다시 켜짐: 저장된 영점이 있으니 다시 안 잡음 — 흐름을 영점으로 삼으면 안 됨 */
         B.s.dp_raw_pa = 33.75;
@@ -2744,6 +2769,55 @@ int main(int argc, char **argv)
         ok("버튼은 그대로 됨", app_zero(&A) && fabs(A.settings.zero_pa - 2.0) < 1e-9);
         boot();
         ok("다시 켜면 버튼 영점 그대로", A.settings.zero_set && fabs(A.settings.zero_pa - 2.0) < 1e-9);
+    }
+
+    printf("켤 때 영점이 약한 흐름을 잡은 경우 (12/3 검수 2번 — 임시 영점을 흐름 없을 때 내림)\n");
+    {
+        /* 새 보드를 버너 한 구 조리 중(차압 30 Pa = 센서 치우침 3.75 + 흐름 26.25)에 켬: ±50 Pa 안이라 30 Pa 를 영점으로 잡음 */
+        chip_new();
+        fresh();
+        idle_gas();
+        B.s.dp_raw_pa = 30.0;
+        boot();
+        run_for(200);
+        ok("켤 때 30 Pa 를 임시 영점으로 잡음", A.settings.zero_set && A.settings.zero_auto && fabs(A.settings.zero_pa - 30.0) < 1e-9);
+        report_t rz;
+        run_for(60);
+        ok("임시 영점이면 보고에 '영점 없음' 비트", last_report(&rz) && (rz.flags & REPORT_F_ZERO_UNSET));
+        /* 더 세게 조리(40 Pa) — 흐름 중엔 내리지도 올리지도 않음 */
+        B.s.dp_raw_pa = 40.0;
+        run_for(300);
+        ok("흐름 중엔 그대로", fabs(A.settings.zero_pa - 30.0) < 1e-9);
+        /* 조리 끝: 차압이 센서 치우침 3.75 Pa 로 내려와 고르게 읽힘 → 그 값으로 내림 */
+        B.s.dp_raw_pa = 3.75;
+        run_for(400);
+        ok("흐름이 그치면 3.75 Pa 로 내림 · 아직 임시", fabs(A.settings.zero_pa - 3.75) < 1e-9 && fabs(A.meter.zero_pa - 3.75) < 1e-9 &&
+                                                          A.settings.zero_auto);
+        ok("내림을 로그로 알림", strstr(B.zero_log, "임시 영점 내림") != NULL);
+        boot();
+        ok("다시 켜도 내린 값 · 임시 표시가 남음 (저장됨)", fabs(A.settings.zero_pa - 3.75) < 1e-9 && A.settings.zero_auto);
+        /* 같은 버너 한 구 조리가 이제는 흐름으로 잡힘 */
+        B.s.dp_raw_pa = 30.0;
+        run_for(300);
+        ok("같은 조리(30 Pa)가 이제는 유량으로 잡힘", last_report(&rz) && rz.flow_nm3h > 0.0 && fabs(rz.dp_pa - 26.25) < 0.05);
+        /* 흔들리는 값(폭 6 Pa)은 낮아도 안 내림 */
+        B.s.dp_raw_pa = 3.75;
+        run_for(400);
+        const double z0 = A.settings.zero_pa;
+        for (int i = 0; i < 40; i++) {
+            B.s.dp_raw_pa = (i & 1) ? 3.0 : -3.0;
+            run_for(10);
+        }
+        ok("고르지 않으면(폭 6 Pa) 평균이 낮아도 안 내림", A.settings.zero_pa == z0);
+        /* 버튼으로 잡으면 임시가 풀리고 비트도 꺼짐, 그 뒤로는 안 내림 */
+        B.s.dp_raw_pa = 3.75;
+        run_for(200);
+        ok("버튼 영점 → 임시 풀림", app_zero(&A) && !A.settings.zero_auto && fabs(A.settings.zero_pa - 3.75) < 1e-9);
+        run_for(60);
+        ok("버튼 영점이면 '영점 없음' 비트 꺼짐", last_report(&rz) && !(rz.flags & REPORT_F_ZERO_UNSET));
+        B.s.dp_raw_pa = 1.0;
+        run_for(400);
+        ok("버튼 영점은 낮게 읽혀도 안 건드림", fabs(A.settings.zero_pa - 3.75) < 1e-9);
     }
 
     printf("빠른 보고 (벤치 빌드 옵션 LIVE_REPORT_S, 11/30)\n");

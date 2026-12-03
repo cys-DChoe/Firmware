@@ -383,7 +383,7 @@ int main(void)
         now++; lte_step(&L, now);
         ok("한 번 나감 · 대답 기다림", F.posts == p0 + 1 && L.awaiting == 1u && L.tx_sent == 62u);
         const uint32_t r0 = L.link_reopens;
-        for (int i = 0; i < 35; i++) { now++; lte_step(&L, now); }
+        for (int i = 0; i < 45; i++) { now++; lte_step(&L, now); }   /* 30 s + 실패 1번 쉼 5 s (12/3 검수 5번) + 다시 열기 */
         ok("30 s 대답 없음 → 다시 엶 · 같은 줄을 다시 보냄 (지우지 않음)", L.link_reopens > r0 && F.posts >= p0 + 2 && L.tx_len == 62u);
         F.no_reply = false;
         for (int i = 0; i < 40; i++) { now++; lte_step(&L, now); }
@@ -490,6 +490,38 @@ int main(void)
     lte_result_encode(&L.res, b);
     ok("11 바이트: 데이터 8 · 오류 0x0243", b[7] == 8 && b[8] == 0x02 && b[9] == 0x43);
     ok("열린 적이 없어 열림 알림은 없음", !L.link_evt);
+
+    printf("보고 연결: TLS 는 열리는데 서버가 대답을 안 함 → 5번 뒤 끔 (12/3 검수 5번 — 전엔 쉼 · 한도 없이 끝없이 다시 엶)\n");
+    {
+        fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.no_reply = true;
+        lte_link_start(&L, now); run(60);
+        ok("(열림)", lte_link_up(&L));
+        for (int i = 0; i < 1200 && lte_busy(&L); i++) {
+            if (i % 60 == 0) {
+                lte_link_put(&L, ln, strlen(ln));   /* 1분마다 한 줄 */
+            }
+            now++; lte_step(&L, now);
+        }
+        printf("       (TLS 연 횟수 %d · 다시 엶 %lu)\n", F.sslopen_cmds, (unsigned long)L.link_reopens);
+        ok("'연결 끊김'(9) · 오류 2 · 꺼짐", L.done && L.res.data == LTE_D_LINK_LOST && L.res.link_err == 2u && !F.on);
+        ok("TLS 는 많아야 5번 엶 (쉼이 늘어남)", F.sslopen_cmds <= 5);
+        F.no_reply = false;
+    }
+
+    printf("보고 연결: 대답이 한 번 오면 실패 셈이 지워짐 (가끔 끊기는 연결은 안 끔)\n");
+    {
+        fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t");
+        lte_link_start(&L, now); run(60);
+        for (int k = 0; k < 8; k++) {
+            F.no_reply = true;                  /* 한 번 대답 없음 → 다시 엶 */
+            lte_link_put(&L, ln, strlen(ln));
+            for (int i = 0; i < 40; i++) { now++; lte_step(&L, now); }
+            F.no_reply = false;                 /* 다시 연 뒤 대답 → 셈 지움 */
+            for (int i = 0; i < 30; i++) { now++; lte_step(&L, now); }
+        }
+        ok("대답 없음이 8번 있었지만 사이사이 200 이라 안 끔", lte_link_up(&L) && L.open_fails == 0u && L.tx_len == 0u);
+        lte_stop(&L); run(120);
+    }
 
     printf("보고 연결: TLS 결과가 끝내 안 옴\n");
     fresh(); lte_link_cfg(&L, "h.example.com", "/lte/t"); F.tls_no_urc = true;

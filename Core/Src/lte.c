@@ -35,6 +35,7 @@ static void link_status(lte_t *l, unsigned st)
     if (st == 200u) {
         l->link_ok++;
         l->http_bad_run = 0;
+        l->open_fails = 0;                      /* 실패 셈은 TLS 가 열릴 때가 아니라 서버가 200 으로 답할 때 지움 (12/3 검수 5번) */
     } else {
         l->link_http_err++;
         if (l->http_bad_run < 255u) {
@@ -722,7 +723,8 @@ bool lte_step(lte_t *l, uint32_t now)
                 const char *comma = strchr(l->line, ',');
                 const unsigned err = comma != NULL ? (unsigned)atoi(comma + 1) : 1u;
                 if (err == 0u) {
-                    l->open_fails = 0;
+                    /* 여기서 open_fails 를 안 지움: TLS 는 열리는데 서버가 대답을 안 하면(멈춘 수신기 · 터널 앞단만 삶)
+                     * 쉼 · 한도 없이 끝없이 다시 열던 것 (12/3 검수 5번) — 200 대답(link_status)에서 지움 */
                     l->was_up = true;
                     l->res.data = LTE_D_LINK_UP;
                     l->res.link_err = 0;
@@ -774,8 +776,16 @@ bool lte_step(lte_t *l, uint32_t now)
         }
         if (l->closed) {
             l->closed = false;
-            l->link_reopens++;
+            /* 보낼 줄 · 대답 기다리는 줄이 남은 채 끊김 = 실패로 셈 → 쉬었다 다시, 잇달아 LTE_LINK_RETRY_MAX 번이면 끔.
+             * 다 답한 뒤 서버가 닫은 것은 안 셈 (12/3 검수 5번) */
+            const bool unfinished = l->awaiting > 0u || l->tx_len > l->tx_sent;
             inflight_reset(l);                  /* 대답 못 받은 줄도 다시 연 뒤 다시 보냄 (두 번 가면 수신기가 걸러 냄) */
+            if (unfinished) {
+                l->res.link_err = 2u;
+                link_retry(l, now);             /* 한도면 '연결 끊김'(9)으로 끔 */
+                break;
+            }
+            l->link_reopens++;
             (void)lte_cmd(l, "AT+QSSLCLOSE=0", NULL, NULL, 0, LTE_CMD_MS);
             go(l, LTE_S_TLS_CFG, now);
         }
