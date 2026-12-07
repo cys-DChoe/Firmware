@@ -9,7 +9,7 @@ set -e
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DST="$HOME/bench/server"
 mkdir -p "$DST"
-rsync -a --exclude .venv --exclude logs --exclude __pycache__ --exclude .pytest_cache --exclude venturi_cal.json --exclude lte_token.txt "$SRC/" "$DST/"
+rsync -a --exclude .venv --exclude logs --exclude __pycache__ --exclude .pytest_cache --exclude venturi_cal.json --exclude lte_token.txt --exclude udp_keys.json --exclude udp_ctr.json "$SRC/" "$DST/"
 [ -f "$DST/venturi_cal.json" ] || cp "$SRC/venturi_cal.json" "$DST/venturi_cal.json"
 cp "$SRC/../../tools/report_decode.py" "$DST/report_decode.py"   # LoRa 보고 수신기(lora_rx.py)가 보고를 풀 때 씀
 chmod 600 "$DST/credentials.txt" 2>/dev/null || true

@@ -41,7 +41,8 @@ REPO_TOKEN_WAS = os.path.exists(REPO_TOKEN)
 for d in (SRV, WORK, os.path.join(TMP, "logs")):
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
-for src in (os.path.join(HERE, "lora_rx.py"), os.path.join(HERE, "ota_srv.py"), os.path.join(REPO, "tools", "report_decode.py")):
+for src in (os.path.join(HERE, "lora_rx.py"), os.path.join(HERE, "ota_srv.py"), os.path.join(HERE, "gm_udp.py"),
+            os.path.join(REPO, "tools", "report_decode.py")):
     shutil.copy(src, SRV)
 os.environ["BENCH_LOG_DIR"] = os.path.join(TMP, "logs")
 os.environ.pop("BENCH_OTA_DIR", None)   # 기본 자리(수신기 옆 ota)를 시험

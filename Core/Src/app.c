@@ -17,6 +17,7 @@ static void ota_lora_end(app_t *a, bool ok);
 static void evt_drain(app_t *a, uint32_t now);
 static void evt_put(app_t *a, report_event_t *e);
 static void gone_work(app_t *a, uint32_t now);
+static void udp_ctr_work(app_t *a);
 
 static void say(app_t *a, const char *m)
 {
@@ -179,6 +180,12 @@ void app_init(app_t *a, const app_hw_t *hw, ring_t *ring, nvlog_t *nv_set, nvlog
             say(a, "누적: 링 마지막 보고에서 되살림");
         }
     }
+    /* 되살린 누적을 계수 기록(RAM)에도 맞춤 (12/7 검수 2차 A1): 첫 1분 저장 전에 다른 저장(UDP 순번 예약 등)이
+     * 계수 기록을 통째로 적어도 되살린 값이 남게. 안 그러면 누적 0 · 한 분 전 값이 저장되고, 순번은 링 다음이라
+     * 그 뒤 다시 켜면 링이 앞서 있지 않아 되살리지 않음 → 누적이 영영 0 · 그 분을 잃음 */
+    a->counter.total_nm3 = a->meter.total_nm3;
+    a->counter.total_m3 = a->meter.total_m3;
+    a->counter.ring_next_seq = ring->next_seq;
     evt_tail(a, saved);
     flash_on(a, false);
     a->boot_flags = REPORT_F_BOOT;
@@ -721,6 +728,7 @@ static void on_lte_line(void *ctx, const char *line)
     /* 명령 줄 "C,<hex>,<CRC-16 4 hex>" — CRC = ota_crc16(명령 바이트). 대답이 끊겨 읽힐 때 줄 토막이 명령으로 보이는 일을 막음.
      * LTE 로는 원격 갱신(07) · 셀 문턱(09)만 받음: 보고 연결 TLS 는 인증서를 확인하지 않아(seclevel 0) 길 중간에서 넣은 명령일 수 있음 —
      * 07 은 받은 파일을 서명으로 다시 검사하니 괜찮고, 교정값 등 다른 설정은 LoRa(망 키로 보호)로만 (12/1 검수).
+     * UDP 길(12/7)은 대답이 올림 패킷의 서명 · ctr 에 묶여 서명으로 확인되므로 길 중간에서 넣을 수 없지만, 두 길이 같은 줄 처리를 쓰므로 받는 명령도 같게 둠.
      * 09 는 12/3 유섭님이 LTE 전용 빌드에서도 페이지로 바꾸려고 허락 — 값 범위(2.9–4.1 V)로만 막음 */
     const char *comma = strchr(line + 2, ',');
     const size_t n = comma != NULL ? (size_t)(comma - (line + 2)) : 0u;
@@ -1099,6 +1107,7 @@ static void lte_work(app_t *a, bool report)
             say(a, "LTE: 켜져 있음 → 끔");
         }
     }
+    udp_ctr_work(a);                            /* UDP 순번 예약은 보내기(lte_step) 앞에서 — 연결이 열려 있고 보낼 줄이 있을 때만 */
     if (lte_busy(a->lte)) {
         (void)lte_step(a->lte, now);
     }
@@ -1146,10 +1155,106 @@ bool app_set_lte_link(app_t *a, const char *host, const char *path)
         return false;
     }
     a->lte_link_set = true;
+    a->lte_link_http = true;
     lte_set_line_cb(a->lte, on_lte_line, a);    /* 대답 본문의 받음 알림(A 줄) · 갱신 줄 (12/1) */
     a->live_paths = APP_PATH_LORA | APP_PATH_LTE;   /* 기본은 두 길 다 (빌드 옵션 LIVE_PATHS · 명령 06 으로 바꿈) */
     a->lte_link_next_s = a->up_s;
-    say(a, "LTE: 빠른 보고를 LTE 로도 보냄 (벤치 빌드)");
+    /* UDP 를 먼저 넣었으면 연결은 UDP 로 엶 (lte_link_cfg_udp) — 로그가 실제 길을 말하게 (12/7 검수 작은 것 8) */
+    say(a, a->lte->udp ? "LTE: HTTPS 주소도 넣음 — 보고는 UDP 로 보냄 (HTTPS 로 되돌리려면 다시 구움)"
+                       : "LTE: 빠른 보고를 LTE 로도 보냄 (HTTPS · 벤치 빌드)");
+    return true;
+}
+
+/* UDP 순번 ctr 예약 (12/7 검수 막1): 수신기는 기기마다 받은 가장 큰 ctr 이하를 버림 → 계량기 ctr 는 절대 안 되돌아가야 함.
+ * 계수 기록(counter.udp_ctr)에 "여기까지 쓸 수 있음"을 먼저 저장하고, 저장이 된 뒤에만 LTE 쪽 한도를 올림(lte_udp_ctr_allow).
+ * 다시 켜면 저장값 위에서 시작 → 그 사이 쓴 ctr 는 다 저장값 이하라 안 겹침. 묶음(APP_UDP_CTR_BLOCK)마다 한 번 저장.
+ * 예약은 보낼 때가 돼서야 함 (12/7 검수 2차 A2): 켤 때마다 묶음을 하나씩 태우면 껐다 켜기가 잦을 때 ctr 가 RTC 보다
+ * 한참 앞서 가서, 계수 기록을 잃은 뒤 RTC 로 시작하면 앞에 쓴 ctr 보다 작아질 수 있음.
+ * 계수 기록을 통째로 적으므로 누적 · 순번도 같이 적힘 — 켤 때 되살린 값은 app_init 이 이미 counter 에 맞춰 둠 (A1) */
+static bool udp_ctr_reserve(app_t *a)
+{
+    const uint32_t base = a->counter.udp_ctr > a->udp_ctr_ok ? a->counter.udp_ctr : a->udp_ctr_ok;
+    const uint32_t want = a->udp_ctr_ok > UINT32_MAX - APP_UDP_CTR_BLOCK ? UINT32_MAX : a->udp_ctr_ok + APP_UDP_CTR_BLOCK;
+    a->counter.udp_ctr = want > base ? want : base;   /* 저장값은 늘기만 (실패해 RAM 에 남은 값이 더 커도 그대로) */
+    if (a->counter.udp_ctr <= a->udp_ctr_ok) {
+        return false;                       /* 32비트를 다 씀 — 실제로는 안 옴 */
+    }
+    flash_on(a, true);
+    const bool saved = a->nv_ctr != NULL && counter_save(a->nv_ctr, &a->counter) == NVLOG_OK;
+    flash_on(a, false);
+    if (!saved) {
+        a->udp_ctr_save_fails++;
+        a->udp_ctr_retry_s = a->up_s + APP_UDP_CTR_RETRY_S;
+        if (!a->udp_ctr_failing) {
+            a->udp_ctr_failing = true;      /* 로그는 한 번만 — 다시 될 때까지 UDP 는 안 보냄(줄은 칸에 둠) */
+            say(a, "LTE: UDP 순번 저장 실패 — 저장될 때까지 UDP 안 보냄 (60 s 마다 다시)");
+        }
+        return false;
+    }
+    a->udp_ctr_ok = a->counter.udp_ctr;
+    a->udp_ctr_saves++;
+    lte_udp_ctr_allow(a->lte, a->udp_ctr_ok);
+    if (a->udp_ctr_failing) {
+        a->udp_ctr_failing = false;
+        say(a, "LTE: UDP 순번 저장 됨 — 다시 보냄");
+    }
+    return true;
+}
+
+/* 쓴 순번이 예약 끝에 APP_UDP_CTR_MARGIN 안으로 다가옴 → 다음 묶음을 저장할 때 */
+static bool udp_ctr_low(const app_t *a)
+{
+    return a->udp_ctr_ok - lte_udp_ctr_last(a->lte) <= APP_UDP_CTR_MARGIN;
+}
+
+/* 예약 저장이 안 되고 쓸 순번도 없음 — UDP 로 아무것도 못 보냄 (12/7 검수 2차 A3) */
+static bool udp_ctr_stuck(const app_t *a)
+{
+    return a->udp_ctr_on && a->lte->udp && a->udp_ctr_failing && lte_udp_ctr_last(a->lte) >= a->udp_ctr_ok;
+}
+
+/* 걸음마다: 패킷 하나가 곧 순번을 쓸 때만 — 보고 연결이 열려 있고(lte_link_up) 보낼 줄이 칸에 있고 쓴 순번이 예약 끝에
+ * 다가오면 다음 묶음을 먼저 저장. 연결이 꺼져 있으면 안 함 — 보내지도 않을 묶음을 켤 때마다 태우지 않게 (12/7 검수 2차 A2).
+ * 모듈을 켜기만 한 때(망 등록 전)도 안 함 (12/7 검수 3차 A2): 켤 때부터 연결을 켜 두는 빌드(LTE_MINUTE · app_set_lte_keep)는
+ * 켜자마자 lte_busy 라, 첫 패킷 전에 다시 켜지기를 되풀이하면 켤 때마다 묶음 하나씩 탔음.
+ * 연결이 이번 lte_step 안에서 열리면 그 걸음엔 안 보냄 (열린 걸음은 상태만 바뀜) → 다음 걸음 여기서 예약한 뒤 보냄 */
+static void udp_ctr_work(app_t *a)
+{
+    if (!a->udp_ctr_on || !a->lte->udp || !lte_link_up(a->lte) || a->lte->tx_len <= a->lte->tx_sent) {
+        return;
+    }
+    if (!udp_ctr_low(a)) {
+        return;
+    }
+    if (a->udp_ctr_failing && (int32_t)(a->up_s - a->udp_ctr_retry_s) < 0) {
+        return;                             /* 저장 실패 뒤엔 걸음마다 말고 APP_UDP_CTR_RETRY_S 뒤에 */
+    }
+    (void)udp_ctr_reserve(a);
+}
+
+bool app_set_lte_udp(app_t *a, const char *host, uint16_t port, const uint8_t key[32])
+{
+    /* 순번 시작값 = 저장한 예약 끝과 지금 RTC 시각 중 큰 쪽 (12/7 검수 막1).
+     * 저장값: 다시 켜도 · RTC 가 초기화 · 뒤로 가도 앞에 쓴 순번보다 뒤에서 시작. RTC: 계수 기록이 지워진 뒤에도 대개 앞보다 뒤 */
+    const uint32_t rtc = a->hw.now_s != NULL ? a->hw.now_s(a->hw.ctx) : 0u;
+    const uint32_t seed = a->counter.udp_ctr > rtc ? a->counter.udp_ctr : rtc;
+    if (a->lte == NULL || !lte_link_cfg_udp(a->lte, host, port, a->settings.dev_eui, key, seed)) {
+        say(a, "LTE: UDP 로 보낼 곳이 이상함 — 안 씀");
+        return false;
+    }
+    if (!a->lte_link_set) {
+        a->live_paths = APP_PATH_LORA | APP_PATH_LTE;   /* app_set_lte_link 와 같은 기본값 */
+        a->lte_link_next_s = a->up_s;
+    }
+    a->lte_link_set = true;
+    lte_set_line_cb(a->lte, on_lte_line, a);
+    a->udp_ctr_on = true;
+    a->udp_ctr_ok = seed;                   /* LTE 쪽 한도 = seed (아직 못 보냄) — 연결이 열리고 보낼 줄이 생기면 udp_ctr_work 가 예약을 저장해야 보냄 */
+    a->udp_ctr_failing = false;
+    a->udp_ctr_retry_s = a->up_s;
+    /* 여기서는 저장 안 함 (12/7 검수 2차 A2): 안 보내고 다시 켜지면 seed 를 또 max(저장값, RTC) 로 잡으면 되므로 순번은 안 되돌아감 */
+    say(a, a->lte_link_http ? "LTE: 보고를 UDP 로 보냄 (암호화 · 서명) — HTTPS 주소는 안 씀 (되돌리려면 다시 구움)"
+                            : "LTE: 보고를 UDP 로 보냄 (암호화 · 서명)");
     return true;
 }
 
@@ -1968,6 +2073,16 @@ static void hourly_work(app_t *a)
             say(a, "LTE 묶음: 보낼 것 없음 (다 받음) — 안 켬");
             return;
         }
+        /* UDP 길이면 켜기 전에 순번을 예약해 봄 (12/7 검수 2차 A3): 저장이 안 돼 쓸 순번이 없으면 LTE 를 8분 켜도 못 보냄 → 이번 시간 건너뜀.
+         * 기록은 링에 남아 다음 시간에 보냄. HTTPS 길은 그대로 */
+        if (a->udp_ctr_on && a->lte->udp && udp_ctr_low(a)) {
+            (void)udp_ctr_reserve(a);
+        }
+        if (udp_ctr_stuck(a)) {
+            a->hb_skips++;
+            say(a, "LTE 묶음: UDP 순번을 저장 못 해 보낼 수 없음 — 이번 시간 건너뜀");
+            return;
+        }
         a->hb_on = true;
         a->hb_started = false;
         a->hb_quiet = false;
@@ -1986,6 +2101,10 @@ static void hourly_work(app_t *a)
         hourly_end(a, false, a->batt_off ? "쉬러 감" : "빠른 보고 · LTE_MINUTE 로 바뀜");
         return;
     }
+    if (udp_ctr_stuck(a)) {
+        hourly_end(a, false, "UDP 순번 저장 실패 — 못 보냄");   /* 묶음 중에 순번을 다 쓰고 저장이 안 됨 → LTE 를 켜 둬도 헛일 */
+        return;
+    }
     if (lte_busy(a->lte) && a->lte->link_on) {
         a->hb_started = true;
     }
@@ -1997,7 +2116,7 @@ static void hourly_work(app_t *a)
         hourly_end(a, false, "시간 넘김");
         return;
     }
-    if (!lte_link_up(a->lte) || lte_link_room(a->lte) != LTE_LINK_BUF) {
+    if (!lte_link_up(a->lte) || lte_link_room(a->lte) != lte_link_cap(a->lte)) {
         return;                             /* 열리길 · 앞 묶음 대답을 기다림 (칸이 다 비어야 그 묶음이 다 200 인지 앎) */
     }
     flash_on(a, true);

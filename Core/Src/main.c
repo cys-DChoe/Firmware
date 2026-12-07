@@ -480,10 +480,24 @@ int main(void)
         app_ota_mark_dropped(&s_app, (uint8_t)(APP_OTA_E_MK_SWAP - 1u + (unsigned)ota_boot.drop), ota_boot.drop_mk, ota_boot.drop_ver,
                              ota_boot.drop_swapped);
     }
+#if defined(LTE_UDP_HOST) && !defined(SECRETS_HAVE_UDP_KEY)
+#error "LTE_UDP_HOST 를 쓰려면 secrets.h 에 SECRET_UDP_KEY 가 있어야 함 — python3 bench/server/gm_udp.py newkey <DevEUI>"
+#endif
+#if (defined(LTE_POST_HOST) && defined(LTE_POST_PATH)) || defined(LTE_UDP_HOST)
+#if defined(LTE_UDP_HOST)
+    /* -DLTE_UDP_HOST=… -DLTE_UDP_PORT=… (12/7): LTE 보고를 HTTPS 대신 암호화 · 서명한 UDP 패킷으로 (gmudp.h).
+     * HTTPS 주소(LTE_POST_*)가 같이 있어도 UDP 로 보냄 — HTTPS 는 코드에 그대로 남아 있음(되돌리려면 LTE_UDP_HOST 없이 다시 구움).
+     * HTTPS 보다 먼저 불러 둘 다 있을 때 로그가 실제 길(UDP)을 말하게 (12/7 검수 작은 것 8). 아래 1분 · 한 시간 묶음 옵션은 두 길 공통 */
+    (void)app_set_lte_udp(&s_app, LTE_UDP_HOST, (uint16_t)(LTE_UDP_PORT), SECRET_UDP_KEY);
+#endif
 #if defined(LTE_POST_HOST) && defined(LTE_POST_PATH)
     /* 벤치: -DLTE_POST_HOST=… -DLTE_POST_PATH=/lte/<토큰> 으로 빌드하면 빠른 보고를 LTE 로도 보냄 (LoRa 와 맞대 보기).
-     * LTE 모듈을 켜 둔 채라 배터리를 많이 씀 — 끝나면 두 값을 비워 다시 빌드. 길은 -DLIVE_PATHS=1(LoRa) · 2(LTE) · 3(둘 다, 기본) */
+     * LTE 모듈을 켜 둔 채라 배터리를 많이 씀 — 끝나면 두 값을 비워 다시 빌드. 길은 -DLIVE_PATHS=1(LoRa) · 2(LTE) · 3(둘 다, 기본)
+     * 평소 빌드로 돌아갈 땐 CMake 캐시에 남은 값을 다 비움 (12/7 검수 2차 A4): -DLTE_POST_HOST= -DLTE_POST_PATH= 에 UDP 를 썼으면
+     * -DLTE_UDP_HOST= -DLTE_UDP_PORT=0 도 (또는 cmake -U LTE_POST_HOST -U LTE_POST_PATH -U LTE_UDP_HOST -U LTE_UDP_PORT).
+     * 캐시 값은 다음 cmake 에도 남아 있어서, 안 비우면 LTE 길이 그대로 구워짐. 포트만 남기면 CMake 가 멈춤 (호스트 없는 포트) */
     (void)app_set_lte_link(&s_app, LTE_POST_HOST, LTE_POST_PATH);
+#endif
 #if defined(LTE_MINUTE)
     /* -DLTE_MINUTE=ON: 빠른 보고 없이도 LTE 보고 연결을 열어 두고 1분 보고를 LoRa · LTE 두 길로 (12/1 장시간 시험) */
     app_set_lte_keep(&s_app, true);

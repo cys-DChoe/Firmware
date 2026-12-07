@@ -29,7 +29,8 @@ REPO_TOKEN = os.path.join(HERE, "lte_token.txt")
 REPO_TOKEN_WAS = os.path.exists(REPO_TOKEN)
 
 os.makedirs(SRV)
-for src in (os.path.join(HERE, "lora_rx.py"), os.path.join(HERE, "ota_srv.py"), os.path.join(REPO, "tools", "report_decode.py")):
+for src in (os.path.join(HERE, "lora_rx.py"), os.path.join(HERE, "ota_srv.py"), os.path.join(HERE, "gm_udp.py"),
+            os.path.join(REPO, "tools", "report_decode.py")):
     shutil.copy(src, SRV)
 os.environ["BENCH_LOG_DIR"] = LOGS
 os.environ["BENCH_OTA_DIR"] = os.path.join(SRV, "ota")

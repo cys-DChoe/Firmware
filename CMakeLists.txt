@@ -84,6 +84,7 @@ set(GASMETER_SOURCES
   Core/Src/batt.c
   Core/Src/wdg_stm32.c
   Core/Src/lte.c
+  Core/Src/gmudp.c
   Core/Src/ota.c
   Core/Src/sha256.c
   Core/Src/ota_stm32.c
@@ -103,8 +104,17 @@ option(LORA_DIAG "켤 때 LoRa 모듈과 주고받은 날 글자를 로그에 �
 set(LIVE_REPORT_S 0 CACHE STRING "빠른 보고 간격 s (0 = 끔, 5 이상, 벤치용 — 늘 1 s 측정이라 배터리를 많이 씀, 끝나면 0 으로)")
 set(LTE_POST_HOST "" CACHE STRING "빠른 보고를 LTE 로도 보낼 서버 이름 (https, 비우면 안 보냄 — 벤치용, LTE 를 켜 둬서 배터리를 많이 씀)")
 set(LTE_POST_PATH "" CACHE STRING "그 서버의 경로 (예: /lte/<수신기 토큰> — 토큰은 저장소에 올리지 말 것)")
-option(LTE_MINUTE "1분 보고를 LTE 로도: 빠른 보고 없이도 LTE 보고 연결을 늘 열어 둠 (LTE_POST_HOST 필요, 셀을 많이 씀)" OFF)
-set(LIVE_PATHS 3 CACHE STRING "빠른 보고를 보내는 길: 1 = LoRa · 2 = LTE · 3 = 둘 다 (LTE_POST_HOST 가 있을 때만 뜻이 있음)")
+set(LTE_UDP_HOST "" CACHE STRING "LTE 보고를 HTTPS 대신 UDP 로 보낼 서버 이름 · IP (비우면 안 씀 — secrets.h 의 SECRET_UDP_KEY 필요, 12/7)")
+set(LTE_UDP_PORT 0 CACHE STRING "그 서버의 UDP 포트 (수신기 기본 8092)")
+option(LTE_MINUTE "1분 보고를 LTE 로도: 빠른 보고 없이도 LTE 보고 연결을 늘 열어 둠 (LTE_POST_HOST · LTE_UDP_HOST 필요, 셀을 많이 씀)" OFF)
+set(LIVE_PATHS 3 CACHE STRING "빠른 보고를 보내는 길: 1 = LoRa · 2 = LTE · 3 = 둘 다 (LTE_POST_HOST · LTE_UDP_HOST 가 있을 때만 뜻이 있음)")
+# UDP 주소만 주고 포트를 빼면(또는 범위 밖이면) 소리 없이 UDP 를 안 쓰던 것 → 설정 때 멈춤 (12/7 검수 작은 것 7)
+if(LTE_UDP_HOST AND NOT (LTE_UDP_PORT GREATER 0 AND LTE_UDP_PORT LESS 65536))
+  message(FATAL_ERROR "LTE_UDP_HOST 를 주면 LTE_UDP_PORT 도 1–65535 로 줘야 함 (지금 '${LTE_UDP_PORT}')")
+endif()
+if(LTE_UDP_PORT GREATER 0 AND NOT LTE_UDP_HOST)
+  message(FATAL_ERROR "LTE_UDP_PORT 만 있고 LTE_UDP_HOST 가 없음")
+endif()
 set(BATT_THR_INIT "" CACHE STRING "셀 문턱 처음 값 '멈춤,다시,LTE' mV (예: 3000,3200,3000) — 저장된 문턱이 없을 때만 넣음, 그 뒤는 명령 09 · 페이지로 (12/3)")
 set(BATT_CAL_ACTUAL_MV 0 CACHE STRING "셀 보정: 멀티미터로 잰 셀 전압 mV (0 = 안 함, 벤치용 — 끝나면 0 으로)")
 set(LDSCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/boards/STM32H563ZGTX_FLASH.ld)   # 두 판 같은 MCU · 같은 링커 스크립트
@@ -168,7 +178,13 @@ function(add_gasmeter BOARD BOARD_ID)
     target_compile_definitions(${T} PRIVATE BATT_CAL_ACTUAL_MV=${BATT_CAL_ACTUAL_MV})
   endif()
   if(LTE_POST_HOST AND LTE_POST_PATH)
-    target_compile_definitions(${T} PRIVATE "LTE_POST_HOST=\"${LTE_POST_HOST}\"" "LTE_POST_PATH=\"${LTE_POST_PATH}\"" LIVE_PATHS=${LIVE_PATHS})
+    target_compile_definitions(${T} PRIVATE "LTE_POST_HOST=\"${LTE_POST_HOST}\"" "LTE_POST_PATH=\"${LTE_POST_PATH}\"")
+  endif()
+  if(LTE_UDP_HOST AND LTE_UDP_PORT GREATER 0)
+    target_compile_definitions(${T} PRIVATE "LTE_UDP_HOST=\"${LTE_UDP_HOST}\"" LTE_UDP_PORT=${LTE_UDP_PORT})
+  endif()
+  if((LTE_POST_HOST AND LTE_POST_PATH) OR (LTE_UDP_HOST AND LTE_UDP_PORT GREATER 0))
+    target_compile_definitions(${T} PRIVATE LIVE_PATHS=${LIVE_PATHS})
     if(LTE_MINUTE)
       target_compile_definitions(${T} PRIVATE LTE_MINUTE)
     endif()

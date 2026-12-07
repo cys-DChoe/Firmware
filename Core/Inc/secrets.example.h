@@ -5,6 +5,8 @@
 
 #include <stdint.h>
 
+/* LTE UDP 보고 키 (12/7) 는 손으로 안 넣음: python3 bench/server/gm_udp.py newkey <DevEUI 16진>
+ * → 32 B 를 새로 만들어 수신기 쪽 udp_keys.json 과 secrets.h 끝(SECRETS_HAVE_UDP_KEY · SECRET_UDP_KEY)에 같이 넣음. 기기마다 다른 키 */
 #define SECRETS_HAVE_LORA_KEYS 1
 static const uint8_t SECRET_DEV_EUI[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 static const uint8_t SECRET_APP_EUI[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};

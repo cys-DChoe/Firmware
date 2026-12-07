@@ -53,6 +53,12 @@ bench/claude-page/web/fonts/
 
 # LTE 수신 토큰 (수신기가 만듦)
 bench/server/lte_token.txt
+bench/server/udp_keys.json
+bench/server/udp_ctr.json
+# gm_udp.py 가 키를 쓸 때 잠깐 만드는 임시 파일 (0600 · 바로 이름 바꿈)
+Core/Inc/.secrets.h.*
+bench/server/.udp_keys.json.*
+bench/server/.udp_ctr.json.*
 
 # 원격 갱신 서명 키 · 묶은 파일 (12/1)
 *.pem

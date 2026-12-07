@@ -38,8 +38,36 @@ cc $CFLAGS -o "$OUT/test_nvlog" Core/Src/w25q.c Core/Src/ring.c Core/Src/nvlog.c
    tests/host/fake_w25q.c tests/host/test_nvlog.c -lm
 "$OUT/test_nvlog"
 
+echo "\n== LTE UDP 보고 패킷 (암호화 · 서명, 12/7)"
+cc $CFLAGS -o "$OUT/test_gmudp" Core/Src/gmudp.c Core/Src/sha256.c tests/host/test_gmudp.c
+"$OUT/test_gmudp" "$OUT/udp_vectors.txt"
+# 서버 쪽 gm_udp.py 가 같은 평문 · 키로 바이트까지 같은 패킷을 만드는지, C 가 만든 것을 푸는지 대조
+PYTHONDONTWRITEBYTECODE=1 python3 - "$OUT/udp_vectors.txt" <<'PY'
+import sys
+sys.path.insert(0, "bench/server")
+import gm_udp as g
+n = 0
+for ln in open(sys.argv[1]):
+    d, km, b, part, ctr, p, k = ln.split()
+    keys, bind = g.derive(bytes.fromhex(km)), (b"" if b == "-" else bytes.fromhex(b))
+    plain, pkt = (b"" if p == "-" else bytes.fromhex(p)), bytes.fromhex(k)
+    assert g.seal(keys, d == "D", int(part), pkt[4:12], int(ctr), plain, bind) == pkt, "만든 패킷이 다름"
+    assert g.open_(keys, d == "D", pkt, bind) == plain, "풀기가 다름"
+    assert g.open_(keys, d == "D", pkt[:-1] + bytes([pkt[-1] ^ 1]), bind) is None, "변조를 못 거름"
+    # 머리 서명 (12/7 3차): C 가 만든 머리를 파이썬 head_ok 가 받음 · 머리 24 B 중 어느 바이트를 바꿔도 거름 · 몸만 바꾸면 머리는 지남
+    assert g.HDR == 24 and g.PLAIN_MAX == 1164 and g.head_ok(keys, d == "D", pkt, bind), "머리 확인이 다름"
+    assert not any(g.head_ok(keys, d == "D", pkt[:i] + bytes([pkt[i] ^ 0x10]) + pkt[i + 1:], bind) for i in range(g.HDR)), "머리 변조를 못 거름"
+    assert g.head_ok(keys, d == "D", pkt[:-1] + bytes([pkt[-1] ^ 1]), bind), "몸 변조를 머리에서 거름"
+    assert not g.head_ok(keys, d != "D", pkt, bind) and not g.head_ok(keys, d == "D", pkt[:-1], bind), "종류 · 길이"
+    if d == "D":
+        assert not g.head_ok(keys, True, pkt) and not g.head_ok(keys, True, pkt, bytes(12)), "내림 묶음"
+    n += 1
+print(f"  파이썬 대조: {n}개 — 만든 패킷 · 풀기 · 머리 확인 같음")
+PY
+python3 bench/server/test_udp.py
+
 echo "\n== LTE 켜기 · 망 확인 · 끄기 (EG915U)"
-cc $CFLAGS -Itests/host -o "$OUT/test_lte" Core/Src/lte.c tests/host/fake_lte.c tests/host/test_lte.c
+cc $CFLAGS -Itests/host -o "$OUT/test_lte" Core/Src/lte.c Core/Src/gmudp.c Core/Src/sha256.c tests/host/fake_lte.c tests/host/test_lte.c
 "$OUT/test_lte"
 
 echo "\n== 원격 갱신 받기 · 검사 (OTA)"
@@ -59,7 +87,7 @@ PY
 echo "\n== 전체 흐름 (센서 → 계산 → 저장 → LoRa)"
 cc $CFLAGS -Itests/host -o "$OUT/test_app" Core/Src/app.c Core/Src/meter.c Core/Src/report.c Core/Src/ring.c Core/Src/w25q.c \
    Core/Src/nvlog.c Core/Src/persist.c Core/Src/nv_w25q.c Core/Src/rak3172.c Core/Src/lowpower.c Core/Src/lte.c \
-   Core/Src/ota.c Core/Src/sha256.c Core/Src/batt.c \
+   Core/Src/ota.c Core/Src/sha256.c Core/Src/batt.c Core/Src/gmudp.c \
    tests/host/fake_w25q.c tests/host/fake_rak.c tests/host/fake_lte.c tests/host/test_app.c -lm
 "$OUT/test_app" "$OUT/cal_vectors.txt"
 python3 tools/report_decode.py --selftest "$OUT/cal_vectors.txt"

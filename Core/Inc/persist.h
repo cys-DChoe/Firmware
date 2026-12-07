@@ -11,7 +11,7 @@
 #include "nvlog.h"
 
 #define PERSIST_SETTINGS_LEN  54u   /* 옛 50 · 52 B 판도 읽힘: 빠진 칸은 0 */
-#define PERSIST_COUNTER_LEN   49u   /* 옛 38 · 42 · 43 B 판도 읽힘: 빠진 칸은 0 (11/18, 12/1 이벤트 순번 · 누설 시작 +6 B) */
+#define PERSIST_COUNTER_LEN   53u   /* 옛 38 · 42 · 43 · 49 B 판도 읽힘: 빠진 칸은 0 (11/18, 12/1 이벤트 순번 · 누설 시작 +6 B, 12/7 UDP 순번 +4 B) */
 #define PERSIST_CAL_LEN       40u   /* 교정값: 형식 1 · 칸 표시 1 · float 8개 (11/24) + 셀 문턱 mV 3개 (12/3, 옛 34 B 판은 0 = 기본값) */
 #define CAL_N                 8u
 
@@ -43,6 +43,9 @@ typedef struct {
     bool leak_active;        /* 지금 누설 판정 중 — 다시 켠 뒤 같은 누설을 또 세지 않게 */
     uint16_t evt_seq;        /* 다음 이벤트 기록(포트 9) 순번 (12/1) */
     uint32_t leak_start_s;   /* 누설 판정 중이면 그 누설 시작 Unix 초 — 다시 켜도 이벤트 기록 시작을 이음. 0 = 없음 · 모름 (12/1) */
+    uint32_t udp_ctr;        /* LTE UDP 순번 ctr 의 예약 끝 — 계량기가 이미 썼을 수 있는 가장 큰 값. 이 값까지만 쓰고,
+                              * 넘기 전에 다음 묶음을 먼저 저장 → 다시 켜도 · RTC 가 뒤로 가도 ctr 가 안 되돌아감.
+                              * 0 = 아직 없음(옛 판) — 그때는 RTC 초부터 (12/7 검수 막1) */
 } counter_t;
 
 /* 계량기 한 대의 교정값 (11/24 검수 2번 — 설계서 2번 "설정값" · 대당 교정). 설정 명령 05 로 넣음.

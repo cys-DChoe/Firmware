@@ -153,6 +153,33 @@ cmake --build build.nosync
 
 빌드 폴더 이름을 `build.nosync` 로 두면 iCloud 가 동기화하지 않음. 한 번에 두 판이 다 나옴: `build.nosync/gasmeter_pcb3_2.elf` · `gasmeter_pcb3_3.elf` (+ `.hex` · `.bin` · `.map`). 한 판만은 `--target gasmeter_pcb3_3.elf`.
 
+### LTE 보고 길: HTTPS · UDP (12/7)
+
+LTE 보고는 두 길이 같이 들어 있고 빌드 옵션으로 고름. 보내는 줄(1분 보고 · 이벤트 · 갱신 요청)과 수신기 처리는 같음.
+
+| 길 | 빌드 옵션 | 받는 곳 | 보안 |
+| --- | --- | --- | --- |
+| HTTPS | `-DLTE_POST_HOST=… -DLTE_POST_PATH=/lte/<토큰>` | Cloudflare 터널 → 수신기 8091 | TLS + 경로 토큰 |
+| UDP | `-DLTE_UDP_HOST=… -DLTE_UDP_PORT=8092` (둘 다 주면 UDP) | 공인 IP 의 수신기 UDP 8092 | 패킷마다 ChaCha20 암호화 + HMAC-SHA256 서명 (`Core/Inc/gmudp.h`) |
+
+UDP 길은 TLS 를 맺지 않아 한 시간 묶음이 작음: 한 시간 치(60줄 남짓)를 다 보낼 때 약 2.5 KB, 받음 알림만 묻는 평소 묶음은 약 160 B (맥 시험 값, HTTPS 는 약 17 KB 추정). 기기 키는 `python3 bench/server/gm_udp.py newkey <DevEUI>` 로 만들어
+`Core/Inc/secrets.h`(SECRET_UDP_KEY)와 수신기 옆 `udp_keys.json` 에 같이 넣음 — 둘 다 저장소에 안 올라감.
+UDP 패킷 (원본 설명 `Core/Inc/gmudp.h`):
+- 머리 24 B = 종류(0xA1 올림 · 0xA2 내림) · 조각 번호 · 전체 길이 · DevEUI · 순번 ctr · **머리 서명 8 B**, 그 뒤 암호문(평문 최대 1164 B) · 서명 12 B. 한 패킷 최대 1200 B.
+- 머리 서명은 HMAC 한 번이라 수신기가 풀기 전에 값싸게 거름 — 위조 패킷이 쏟아져도 수신기 CPU 를 거의 안 씀 (12/7 3차 검수).
+- 내림(대답)은 `[상태][조각 수 1–8]` + 글 줄, 서명이 방금 보낸 올림 서명에 묶임 → 옛 대답 · 명령을 다시 보내도 안 먹음.
+
+순번 ctr (다시 보내기 막기):
+- 수신기는 기기마다 받은 가장 큰 ctr 를 `udp_ctr.json`(0600, 저장소 밖)에 적고 그 이하는 버림.
+- 계량기는 쓸 ctr 를 플래시(`counter_t.udp_ctr`)에 256개씩 먼저 적어 두고 씀. 시작값 = max(저장값, RTC 초). 저장이 안 되면 그 시간 묶음은 건너뜀.
+- 보드를 새로 굽거나 플래시를 지워 ctr 가 뒤로 가면 수신기가 다 버림 → `python3 bench/server/gm_udp.py setctr <DevEUI> <값>` (낮추기는 `--force`).
+
+키 도구 (`bench/server/gm_udp.py`): `newkey <DevEUI>`(있으면 거절, 바꿀 땐 `--rotate`) · `export <DevEUI>`(secrets.h 줄만 다시 뽑기) · `setctr`.
+
+결과 칸: `link_err` 3 = 이번 연결에서 서명 맞는 UDP 대답을 하나도 못 받음 · 4 = 연결 다시 열기(pdpdeact)가 한도를 넘음. 수신기 통계는 `lora/udp_stat.json`(받음 · 머리 틀림 `bad_head` · 서명 틀림 · 겹침).
+
+**UDP 길은 맥 시험만 통과했고 보드에서는 아직 안 돌려 봄** (EG915U 의 `AT+QIOPEN` · `AT+QISEND` · `AT+QIRD` · `AT+QISDE`, 닫는 중 `AT+QIACT?` 모양, 구분 명령 `AT+CGMI` → "Quectel" · 긴 명령 중 온 명령을 줄 세워 기다리는지는 처음 구울 때 확인. 망이 데이터 연결을 끊으면(pdpdeact) 대답 안 한 명령 수를 세고 판단 직전마다 구분 명령을 보내 늦은 OK · ERROR 를 가려 다시 엶 — 12/7 6차).
+
 ## 판별 폴더 (`boards/`)
 
 | 폴더 | 판 | 상태 | 다른 점 |

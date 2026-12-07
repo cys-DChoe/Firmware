@@ -113,7 +113,9 @@ def decode_lte(buf: bytes) -> dict:
     형식 1 = 7 B: 형식 · 결과 · 끈 방법 · 등록 상태 · CSQ · 걸린 초 2.
     형식 2 = 11 B (11/30): 형식 1 + 데이터 결과 · ping 보냄 · ping 받음 · 평균 왕복(10 ms 단위).
     데이터 결과가 0(안 함)이면 뒤 3 B 는 망 거절 사유 2(EMM 사유, 0 = 없음) · 표시(비트 0 = 1번 연결 APN 을 비움, 비트 1 = 망 검색을 LTE 만으로 바꿈 12/3).
-    데이터 결과가 7 이상(보고 연결)이면 뒤 3 B 는 오류 번호 2(+QSSLOPEN 오류 · HTTP 상태 · 1 명령 거절 · 2 대답 없음) · 다시 연 횟수."""
+    데이터 결과가 7 이상(보고 연결)이면 뒤 3 B 는 오류 번호 2(+QSSLOPEN 오류 · HTTP 상태 · 1 명령 거절 · 2 대답 없음 ·
+    3 이번 연결에서 서명 맞는 UDP 대답을 한 번도 못 받음 (키 · 주소 · 수신기 확인)) · 다시 연 횟수.
+    UDP 길(12/7, 빌드 옵션 LTE_UDP_HOST)이면 연결 열기 오류 번호는 +QSSLOPEN 대신 +QIOPEN 오류 번호. 푸는 방법은 두 길이 같음."""
     if (len(buf), buf[0] if buf else None) not in ((7, 1), (11, 2)):
         raise ValueError(f"길이 {len(buf)} · 형식 {buf[0] if buf else '-'} 가 안 맞음 (7 B 형식 1 · 11 B 형식 2)")
     code, off, reg, csq = buf[1], buf[2], buf[3], buf[4]

@@ -79,6 +79,7 @@ size_t counter_pack(const counter_t *c, uint8_t *o)
     o[43] = (uint8_t)c->evt_seq;
     o[44] = (uint8_t)(c->evt_seq >> 8);
     put_u32(o + 45, c->leak_start_s);
+    put_u32(o + 49, c->udp_ctr);
     return PERSIST_COUNTER_LEN;
 }
 
@@ -96,6 +97,7 @@ void counter_unpack(const uint8_t *in, counter_t *c)
     c->leak_active = (in[42] & 1u) != 0u;
     c->evt_seq = (uint16_t)(in[43] | in[44] << 8);   /* 옛 판은 0 */
     c->leak_start_s = get_u32(in + 45);
+    c->udp_ctr = get_u32(in + 49);                   /* 옛 판(49 B 이하)은 0 */
 }
 
 nvlog_err_t settings_load(const nvlog_t *l, settings_t *s)

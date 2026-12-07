@@ -28,7 +28,28 @@ ChirpStack 쪽 설정: Applications → gasmeter → Integrations → HTTP
   LTE 로 보고가 온 기기에 올려 둔 갱신이 있으면 대답 본문에 명령 줄 "C,<hex>,<CRC>" 를 실음 (1분에 한 번, 받는 중이면 안 실음).
   계량기가 포트 7 로 줄을 달라고 하면 같은 대답 본문에 "F,…" 줄을 실어 줌. 올려 둔 갱신이 없는 기기엔 아무것도 안 보냄(LTE 데이터 아낌).
 
-환경변수: LORA_RX_PORT(8091) · LORA_RX_BIND(0.0.0.0) · BENCH_LOG_DIR · BENCH_OTA_DIR
+LTE UDP 길 (12/7, 패킷 형식 · 암호화 · 서명은 gm_udp.py · 저장소 Core/Inc/gmudp.h): 계량기가 HTTPS POST 대신 UDP 패킷으로 같은 줄을 보냄.
+    UDP 포트(LORA_RX_UDP_PORT, 기본 8092, 0 = 끔)로 받아 서명을 확인하고 풀어 "<DevEUI>,<포트>,<16진>" 줄로 되돌린 뒤 handle_lte 에 그대로 넘김
+    → 기록 · 받음 알림 · 명령 · 갱신 줄이 HTTPS 길과 똑같이 돎 (via 칸도 "lte"). 대답 줄은 다시 암호화 · 서명한 패킷으로 보낸 주소에 돌려줌.
+    기기 키 = 이 파일 옆 udp_keys.json {"<DevEUI>": "<64 hex>"} (git 에 안 올림 — python3 gm_udp.py newkey <DevEUI> 가 만들고 secrets.h 에도 넣음).
+    모르는 기기 · 머리 서명 · 서명이 틀린 패킷 · 순번 ctr 가 기기별 마지막 값 이하인 패킷(다시 보낸 옛 패킷)은 아무 대답 없이 버림. Cloudflare 터널은 UDP 를 못 실으므로 이 포트는
+    공인 IP 로 직접 닿아야 함 (공유기 포트 넘기기 · 클라우드 서버) — HTTPS 길(/lte/<토큰>)은 그대로 같이 열려 있음.
+    udp_ctr.json (키 파일 옆, 0600, 기기 하나에 한 줄): 기기별 마지막으로 받은 ctr — 수신기를 다시 켜도 옛 패킷을 다시 못 씀 (12/7 검수 막1).
+      계량기 플래시를 지워 ctr 가 처음부터 다시 시작하면 '낡은 ctr' 로 버려짐 — 로그(1분에 한 번)에 계량기 ctr · 마지막 값이 찍힘.
+      → python3 gm_udp.py setctr <DevEUI> <로그의 계량기 ctr − 1> --force (낮추는 것이라 --force). 손으로 줄을 지우지 않음 (2차 검수 S3:
+      지우면 그 기기의 옛 패킷을 다시 받게 되고, 파일 전체가 한 덩어리였을 때는 파일이 통째로 비었음). 다시 안 켜도 다음 패킷에 반영.
+      켤 때 파일이 없으면 빈 표 (모든 기기가 아무 ctr 나 받음 — 처음 켤 때를 위해) · 키는 있는데 파일이 없으면 켤 때 경고.
+      켜져 있는 동안 파일이 깨지거나 없어지면 마지막으로 잘 읽은 메모리 표를 그대로 쓰고(로그) 다음 받은 패킷 때 그 표로 다시 씀.
+      켤 때부터 깨져 있으면(메모리 표 없음) 고칠 때까지 UDP 패킷을 모두 버림 (로그 · udp_stat.json 의 ctr_err).
+    대답 평문 = [상태 1 B][조각 수 1 B] + 줄들, 줄 차례 C → A → F (C · A 는 늘 조각 0). 형식은 gm_udp.py 머리 설명.
+    막기 (12/7 3차 검수): 패킷 머리에 머리 서명 8 B (HMAC 한 번, gm_udp.head_ok) — 풀기(ChaCha20) 전에 값싸게 거름.
+      차례: 머리 읽기 → 키(모르는 기기 버림) → ctr ≤ 마지막 버림 → 머리 서명 틀림 버림(bad_head, 풀지 않음) → 풀기 일 한도 → 풀고 서명 확인 → ctr 저장 → 처리.
+      머리 서명이 맞고 ctr 가 새것인 패킷은 키를 가진 쪽(진짜 계량기)만 만들 수 있으므로 위조를 아무리 보내도 진짜 계량기는 안 밀림 —
+      풀기 일 한도(초당 UDP_RATE 단위, 넉넉히)는 진짜 계량기들의 CPU 만 묶음. 2차 때의 IP 별 무시 · 최근 기기 몫은 없앰 (그것 자체가 악용될 수 있었음).
+      길 가운데서 진짜 패킷을 가로채 몸만 바꿔 되풀어 보내는 것은 그 기기 ctr 하나에 한 번만 풀어 봄 (bad_again, 메모리만).
+    lora/udp_stat.json: 받음 · 모르는 기기 · 머리 틀림 · 서명 틀림 · 겹침 · 낡은 ctr · 한도 넘음 · 틀린 기록 셈 (1분에 한 번 다시 씀).
+
+환경변수: LORA_RX_PORT(8091) · LORA_RX_BIND(0.0.0.0) · LORA_RX_UDP_PORT(8092) · BENCH_LOG_DIR · BENCH_OTA_DIR
 보고 풀기는 저장소 tools/report_decode.py 를 그대로 씀(deploy_mac.sh 가 이 파일 옆으로 복사). 갱신 쪽은 이 파일 옆 ota_srv.py.
 외부 패키지 없이 파이썬 기본 모듈만 씀.
 """
@@ -36,6 +57,7 @@ import base64
 import csv
 import hmac
 import secrets
+import socket
 import struct
 import ipaddress
 import json
@@ -51,6 +73,7 @@ sys.path.insert(0, _HERE)
 sys.path.insert(1, os.path.join(_HERE, "..", "..", "tools"))  # 저장소에서 바로 돌릴 때
 import report_decode  # noqa: E402
 import ota_srv  # noqa: E402
+import gm_udp  # noqa: E402
 
 PORT = int(os.environ.get("LORA_RX_PORT", "8091"))
 BIND = os.environ.get("LORA_RX_BIND", "0.0.0.0")
@@ -113,7 +136,7 @@ CSV_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "seq", "unix_s", "total_nm3", 
             "box_c", "total_m3"]
 
 _lock = threading.Lock()
-_lte_src = {}  # LTE 요청이 어디서 왔나: 바깥 IP → [처음 ms, 마지막 ms, 수, 나라] (터널이 붙이는 CF-Connecting-IP · CF-IPCountry)
+_lte_src = {}  # LTE 요청이 어디서 왔나: 바깥 IP → [처음 ms, 마지막 ms, 수, 나라] (터널이 붙이는 CF-Connecting-IP · CF-IPCountry) — 최근 LTE_SRC_MAX 개
 _devices = {}  # dev_eui → {name, last, recent[], counts, cal, joined_ms, rx_total}
 _ota_offers = {"key": None, "map": {}}   # offer.json 을 읽어 둔 것 (key = 파일 시각 · 크기 — 바뀌면 다시 읽음)
 _ota_files = {}   # 파일 이름 → (파일 시각 · 크기, 내용 또는 None, 꼬리를 푼 것)
@@ -1038,24 +1061,32 @@ def lte_reply_body(lines):
     return "".join(r + "\n" for r in lines if len(r) <= OTA_LINE_MAX).encode("ascii")
 
 
-def handle_lte(text, now_ms=None):
+def handle_lte(text, now_ms=None, bad=None):
     """LTE 로 온 본문: 한 줄에 '<DevEUI 16진>,<포트>,<보고 16진>' (여러 줄 가능 — 나중에 묶어 보낼 때). 이벤트 기록은 '<DevEUI>,9,<40 hex>'.
-    (받은 줄 수, 대답 본문에 실을 줄들)을 돌려줌 — 실을 줄은 원격 갱신 명령 "C,…" · 갱신 줄 "F,…" · 받은 순번 "A,…" (없으면 빈 목록)."""
+    (받은 줄 수, 대답 본문에 실을 줄들)을 돌려줌 — 실을 줄 차례는 원격 갱신 · 문턱 명령 "C,…" → 받은 순번 "A,…" → 갱신 줄 "F,…" (없으면 빈 목록).
+    bad = None(HTTPS 길): 틀린 줄 하나면 예외 — 본문 전체를 400 으로.
+    bad = 목록(UDP 길, 12/7 검수 고7): 줄마다 따로 처리하고 틀린 줄만 건너뜀 — (줄 번호, 까닭)을 bad 에 보탬."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     n = 0
     replies, euis = [], []
     acks = []    # 1분 보고가 실린 기기 (받은 순번 알림)
-    for line in text.splitlines():
+    for i, line in enumerate(text.splitlines()):
         line = line.strip()
         if not line:
             continue
-        parts = line.split(",")
-        if len(parts) != 3 or not _eui_ok(parts[0]):
-            raise ValueError("줄 형식이 '<DevEUI>,<포트>,<16진>' 이 아님")
-        eui, port, hx = parts[0].lower(), int(parts[1]), bytes.fromhex(parts[2])
-        name = (_devices.get(eui) or {}).get("name") or eui
-        handle_event("up", {"deviceInfo": {"devEui": eui, "deviceName": name}, "fPort": port,
-                            "data": base64.b64encode(hx).decode()}, now_ms=now_ms, via="lte", replies=replies)
+        try:
+            parts = line.split(",")
+            if len(parts) != 3 or not _eui_ok(parts[0]):
+                raise ValueError("줄 형식이 '<DevEUI>,<포트>,<16진>' 이 아님")
+            eui, port, hx = parts[0].lower(), int(parts[1]), bytes.fromhex(parts[2])
+            name = (_devices.get(eui) or {}).get("name") or eui
+            handle_event("up", {"deviceInfo": {"devEui": eui, "deviceName": name}, "fPort": port,
+                                "data": base64.b64encode(hx).decode()}, now_ms=now_ms, via="lte", replies=replies)
+        except Exception as e:
+            if bad is None:
+                raise
+            bad.append((i, f"{type(e).__name__}: {e}"))
+            continue
         n += 1
         if eui not in euis:
             euis.append(eui)
@@ -1074,6 +1105,321 @@ def handle_lte(text, now_ms=None):
                 replies.insert(0, c)   # 명령 줄을 맨 앞에 (대답 첫 토막에 들어가게)
     _ack_lte_reply(acks, replies, now_ms)   # 받은 순번 "A,…" (12/1 유섭님)
     return n, replies
+
+
+# ---------- LTE UDP 길 (12/7) ----------
+UDP_PORT = int(os.environ.get("LORA_RX_UDP_PORT", "8092"))   # 0 = 끔
+UDP_KEYS_FILE = os.path.join(_HERE, "udp_keys.json")
+# 기기별 마지막으로 받은 순번 ctr (12/7 검수 막1) — {"<DevEUI 16진>": ctr}, 기기 하나에 한 줄. 키 파일 옆 · 0600 · git · 배포에 안 들어감.
+#   서명이 맞고 ctr > 마지막 인 패킷만 받고, 처리 전에 새 마지막 값을 디스크에 씀 → 수신기를 다시 켜도 옛 패킷을 다시 못 씀.
+#   계량기 ctr 는 절대 안 되돌아감(플래시에 예약한 값 · RTC 초 중 큰 것에서 시작, 다시 보낼 때도 새 ctr).
+#   계량기 플래시를 지워 ctr 가 처음부터 다시 시작하면: python3 gm_udp.py setctr <DevEUI> <계량기 ctr − 1> --force
+#   (계량기 ctr 는 '낡은 ctr' 로그에 찍힘 · 수신기는 파일이 바뀐 것을 보고 다시 읽음 — 다시 안 켜도 됨). 손으로 줄을 지우지 않음 (2차 검수 S3).
+#   줄이 없는 기기 · 켤 때 파일이 없으면 아무 ctr 나 받음 (빈 표 — 키는 있는데 파일이 없으면 켤 때 경고).
+#   켜져 있는 동안 다시 읽기가 실패하면(깨짐 · 없어짐) 마지막으로 잘 읽은 메모리 표를 그대로 씀 · 켤 때부터 깨져 있으면 고칠 때까지 모든 UDP 패킷을 버림.
+UDP_CTR_FILE = os.path.join(os.path.dirname(UDP_KEYS_FILE), "udp_ctr.json")
+# 풀고 서명 확인하는 일 한도 (12/7 검수 고5 · 2차 S1 · 3차) — 단위 = 패킷 하나 1 + 암호문 64 B 블록 수 (36 B 빈 패킷 1 · 1200 B 패킷 20).
+#   머리 서명이 맞는 패킷만 이 한도까지 옴 (3차 — 키 없는 위조는 머리에서 버려 한도를 못 깎음). 그래서 이 한도는 진짜 계량기들의 풀기 일만 묶음 —
+#   넉넉히: 초당 2000 단위 = 1200 B 패킷 100개 (1분 보고 하나는 20 단위 이하).
+UDP_RATE = 2000.0          # 초당 단위
+UDP_BURST = 2000.0
+UDP_STALE_LOG_S = 60.0     # 낡은 ctr 로그는 기기마다 이만큼에 한 번
+UDP_STAT_S = 60.0          # udp_stat.json 쓰는 간격
+LTE_SRC_MAX = 200          # lte_src.json 에 두는 출발지 수 (가장 최근에 본 것)
+_udp_lock = threading.Lock()
+_udp_keys = {}             # DevEUI 8 B → (K_mac, K_올림, K_내림)
+_udp_keys_mtime = None     # 마지막으로 잘 읽은 키 파일의 (시각, 크기, inode)
+_udp_keys_retry = 0.0      # 키 파일을 못 읽었을 때 다음에 다시 읽을 때 (monotonic)
+_udp_ctr = None            # {"<DevEUI 16진>": 마지막 ctr} — None 이면 아직 안 읽음 · 파일이 깨졌으면 _udp_ctr_err
+_udp_ctr_key = None        # 읽은 ctr 파일의 (시각, 크기, inode) — 바뀌면 다시 읽음
+_udp_ctr_err = None
+_udp_last_tag = {}         # DevEUI 8 B → 마지막으로 받은 패킷 서명 (같은 패킷 겹침 · 낡은 ctr 를 셈에서 가르는 데만 씀)
+_udp_bucket = [UDP_BURST, None]   # 풀기 일 한도 [남은 단위, 마지막 monotonic]
+_udp_bad_ctr = {}          # DevEUI 8 B → 머리는 맞는데 서명이 틀린 가장 큰 ctr (메모리만) — 그 이하는 다시 안 풂 (키 있는 기기만 생김)
+_udp_stale_said = {}       # DevEUI 8 B → 마지막으로 낡은 ctr 를 찍은 monotonic
+_udp_stat = {"ok": 0, "unknown": 0, "bad_head": 0, "bad": 0, "bad_again": 0, "dup": 0, "stale": 0, "rate": 0, "ctr_err": 0,
+             "store_err": 0, "bad_rec": 0}
+_udp_stat_last = {}        # 셈 이름 → 마지막 DevEUI · 출발지 (키 틀린 계량기 찾기용)
+_udp_stat_said = {}        # 셈 이름 → 이번 1분에 이미 찍었나
+_udp_stat_next = 0.0       # 다음에 udp_stat.json 을 쓸 때 (monotonic)
+_lte_src_next = 0.0
+
+
+def _mono():
+    return time.monotonic()
+
+
+def _say(*a):
+    """로그 한 줄. stdout 이 끊기거나 디스크가 차도 예외를 안 냄 (12/7 검수 고4)"""
+    try:
+        print(time.strftime("%H:%M:%S"), *a, flush=True)
+    except Exception:
+        pass
+
+
+def _lte_src_note(src, country, now_ms):
+    """LTE 출발지 기록 (HTTPS · UDP 공통) — 가장 최근 LTE_SRC_MAX 개만, 파일은 새 출발지거나 10초 지났을 때만 씀. _lock 안에서 부름"""
+    global _lte_src_next
+    rec = _lte_src.pop(src, None)
+    new = rec is None
+    if new:
+        rec = [now_ms, now_ms, 0, country]
+        _say("LTE 새 출발지:", src, country or "")
+    _lte_src[src] = rec                          # 맨 뒤로 (최근에 본 차례)
+    rec[1] = now_ms
+    rec[2] += 1
+    while len(_lte_src) > LTE_SRC_MAX:
+        del _lte_src[next(iter(_lte_src))]
+    t = _mono()
+    if new or t >= _lte_src_next:
+        _lte_src_next = t + 10
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            tmp = os.path.join(LOG_DIR, "lte_src.json.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(_lte_src, f)
+            os.replace(tmp, os.path.join(LOG_DIR, "lte_src.json"))
+        except OSError:
+            pass
+
+
+def _udp_load_keys():
+    """키 파일이 바뀌었으면 다시 읽음 (기기를 더해도 수신기를 다시 안 켜도 되게).
+    못 읽으면(쓰는 중 · 깨짐) 옛 키를 그대로 쓰고 바뀐 시각을 안 적음 → 1초 뒤 다음 패킷에서 다시 읽음 (12/7 검수 작10)"""
+    global _udp_keys, _udp_keys_mtime, _udp_keys_retry
+    try:
+        st = os.stat(UDP_KEYS_FILE)
+        m = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        m = None
+    if m == _udp_keys_mtime:
+        return _udp_keys
+    if m is None:
+        _udp_keys, _udp_keys_mtime = {}, None
+        return _udp_keys
+    if _mono() < _udp_keys_retry:
+        return _udp_keys
+    try:
+        keys = gm_udp.load_keys(UDP_KEYS_FILE, strict=True)
+    except Exception as e:
+        _udp_keys_retry = _mono() + 1.0
+        _say("UDP 키 파일을 못 읽음 — 옛 키를 그대로 씀:", type(e).__name__, e)
+        return _udp_keys
+    _udp_keys, _udp_keys_mtime = keys, m
+    return _udp_keys
+
+
+def _udp_ctr_table():
+    """ctr 표 (파일이 바뀌었으면 다시 읽음). _udp_lock 안에서 부름.
+    켤 때 파일이 없으면 빈 표. 다시 읽기가 실패하면(깨짐 · 없어짐) 마지막으로 잘 읽은 메모리 표를 그대로 돌려줌 (로그, 2차 검수 S3) —
+    다음 받은 패킷 때 그 표로 파일을 다시 씀. 켤 때부터 못 읽으면(메모리 표 없음) None — 고칠 때까지 UDP 패킷은 모두 버림."""
+    global _udp_ctr, _udp_ctr_key, _udp_ctr_err
+    try:
+        st = os.stat(UDP_CTR_FILE)
+        k = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        k = "none"
+    except OSError as e:
+        k = "err " + str(e)
+    if k == _udp_ctr_key and (_udp_ctr is not None or _udp_ctr_err):
+        return _udp_ctr
+    _udp_ctr_key = k
+    try:
+        if k == "none":
+            if _udp_ctr is None:                       # 켤 때 파일 없음 = 빈 표 (처음 켤 때)
+                _udp_ctr, _udp_ctr_err = {}, None
+                return _udp_ctr
+            raise FileNotFoundError("파일이 없어짐")
+        with open(UDP_CTR_FILE, encoding="utf-8") as f:
+            table = gm_udp.parse_ctr(json.load(f))
+        _udp_ctr, _udp_ctr_err = table, None
+        _udp_bad_ctr.clear()                           # setctr 로 낮춘 ctr 가 옛 '서명 틀린 ctr' 에 막히지 않게 (메모리 거름이라 지워도 됨)
+    except Exception as e:
+        _udp_ctr_err = f"{type(e).__name__}: {e}"
+        if _udp_ctr is None:
+            _say("UDP ctr 파일을 못 읽음 — 고칠 때까지 UDP 패킷을 모두 버림:", UDP_CTR_FILE, _udp_ctr_err)
+        else:
+            _say(f"UDP ctr 파일을 다시 못 읽음 — 마지막으로 잘 읽은 표(기기 {len(_udp_ctr)}개)를 그대로 씀 · 다음 받은 패킷 때 그 표로 다시 씀:",
+                 UDP_CTR_FILE, _udp_ctr_err)
+    return _udp_ctr
+
+
+def _udp_ctr_store(table):
+    """ctr 표를 디스크에 씀 (0600 임시 파일 → os.replace, 기기 하나에 한 줄) · 다음에 내 쓰기를 다시 안 읽게 파일 상태를 적음. _udp_lock 안에서 부름"""
+    global _udp_ctr_key, _udp_ctr_err
+    d = os.path.dirname(UDP_CTR_FILE)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    gm_udp.write_private(UDP_CTR_FILE, gm_udp.dump_ctr(table))
+    st = os.stat(UDP_CTR_FILE)
+    _udp_ctr_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    _udp_ctr_err = None
+
+
+def _udp_ctr_start_check():
+    """켤 때: 키는 있는데 ctr 파일이 없으면 경고 (빈 표로 시작 — 모든 기기가 아무 ctr 나 받음, 옛 패킷을 다시 받을 수 있음). 경고했으면 True"""
+    if _udp_load_keys() and not os.path.exists(UDP_CTR_FILE):
+        _say(f"경고: UDP 기기 키 {len(_udp_keys)}개가 있는데 ctr 파일이 없음 ({UDP_CTR_FILE}) — 빈 표로 시작 (기기마다 처음 받는 패킷은 "
+             "아무 ctr 나 받음). 옮기다 빠뜨렸으면 옛 파일을 되살리거나 gm_udp.py setctr 로 기기마다 마지막 ctr 를 넣음")
+        return True
+    return False
+
+
+def _udp_count(kind, eui=None, src=None, ctr=None, last=None):
+    """셈 하나 올림. 모르는 기기 · 머리 틀림 · 서명 틀림 · 한도 넘음 · ctr 파일 문제는 셈마다 1분에 한 번 로그 (키가 틀린 계량기를 수신기에서 보게).
+    _udp_lock 안에서 부름.
+    udp_stat.json 의 last 에 패킷 ctr · 그 기기 마지막 ctr(겹침 · 낡은 ctr) 도 적음 (2차 검수 S3)"""
+    _udp_stat[kind] = _udp_stat.get(kind, 0) + 1
+    _udp_stat_last[kind] = {"eui": eui.hex() if eui else None, "src": src, "ms": int(time.time() * 1000), "ctr": ctr, "last": last}
+    if kind in ("unknown", "bad_head", "bad", "rate", "ctr_err", "store_err") and not _udp_stat_said.get(kind):
+        _udp_stat_said[kind] = True
+        _say(f"UDP {kind} 셈 올라감 ({_udp_stat[kind]}) — 기기 {eui.hex() if eui else '-'} · 출발지 {src or '-'}")
+
+
+def _udp_stat_flush(force=False):
+    """udp_stat.json (기록 폴더 lora/) — 1분에 한 번만 씀. _udp_lock 안에서 부름"""
+    global _udp_stat_next
+    t = _mono()
+    if not force and t < _udp_stat_next:
+        return
+    _udp_stat_next = t + UDP_STAT_S
+    _udp_stat_said.clear()
+    for e in [e for e, v in _udp_stale_said.items() if t - v >= UDP_STALE_LOG_S]:
+        del _udp_stale_said[e]
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        tmp = os.path.join(LOG_DIR, "udp_stat.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"updated_ms": int(time.time() * 1000), "stat": _udp_stat, "last": _udp_stat_last,
+                       "ctr_err": _udp_ctr_err, "ctr_blocked": _udp_ctr is None and _udp_ctr_err is not None},
+                      f, ensure_ascii=False)
+        os.replace(tmp, os.path.join(LOG_DIR, "udp_stat.json"))
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _bucket_take(b, rate, burst, cost, t):
+    """토큰 통 b = [남은 단위, 마지막 monotonic] 에서 cost 를 씀. 모자라면 안 쓰고 False"""
+    tok = burst if b[1] is None else min(burst, b[0] + (t - b[1]) * rate)
+    b[1] = t
+    if tok < cost:
+        b[0] = tok
+        return False
+    b[0] = tok - cost
+    return True
+
+
+def _udp_cost(pkt):
+    """풀기 · 서명 확인 일 = 1 + 암호문 64 B 블록 수 (2차 검수 S1 — 큰 패킷은 그만큼 더 셈)"""
+    return 1 + (len(pkt) - gm_udp.HDR - gm_udp.TAG + 63) // 64
+
+
+def _udp_take(cost):
+    """풀기 일 한도에서 cost 를 씀 → 썼으면 True (머리 서명이 맞는 패킷만 부름)"""
+    return _bucket_take(_udp_bucket, UDP_RATE, UDP_BURST, cost, _mono())
+
+
+def handle_udp(pkt, now_ms=None, keys=None, src=None):
+    """UDP 패킷 하나 → 돌려줄 대답 패킷들. 버리는 것(대답 없음 — 포트를 훑는 쪽에 단서를 안 줌, 셈은 _udp_stat), 값싼 것부터 (12/7 3차):
+    머리 모양 아님 · 모르는 기기(unknown) · ctr 파일 깨짐(ctr_err) · ctr ≤ 마지막(같은 패킷이면 dup, 아니면 stale — 기기마다 1분에 한 번 로그) ·
+    머리 서명 틀림(bad_head — 풀지 않음, 키 없는 위조는 다 여기서 끝남) · 머리는 맞는데 전에 서명이 틀린 ctr 이하(bad_again — 다시 안 풂) ·
+    풀기 일 한도 넘음(rate) · 서명 틀림(bad) · ctr 저장 실패(store_err). src = 출발지 IP (로그 · 셈 기록에만 씀).
+    받으면 ctr 를 먼저 디스크에 적고, 기록들을 '<DevEUI>,<포트>,<16진>' 줄로 되돌려 handle_lte 에 넘기고, 그 대답 줄을 조각(패킷 하나 1200 B)으로 나눠 암호화 · 서명.
+    상태: 기록 모양 자체를 못 풀면 1, 아니면 0 — 틀린 기록은 그것만 건너뜀 (12/7 검수 고7, 셈 bad_rec)."""
+    h = gm_udp.head(pkt)
+    if h is None or h[0] != gm_udp.T_UP:
+        return []
+    eui, ctr = h[3], h[4]
+    tag = pkt[-gm_udp.TAG:]
+    with _udp_lock:
+        try:
+            t = _mono()
+            k = (_udp_load_keys() if keys is None else keys).get(eui)
+            if k is None:
+                _udp_count("unknown", eui, src)
+                return []
+            table = _udp_ctr_table()
+            if table is None:
+                _udp_count("ctr_err", eui, src)
+                return []
+            last = table.get(eui.hex())
+            if last is not None and ctr <= last:          # 머리 서명 확인 전 값싼 거름 — 낡은 ctr 는 풀지도 않음
+                kind = "dup" if ctr == last and hmac.compare_digest(tag, _udp_last_tag.get(eui, b"")) else "stale"
+                _udp_count(kind, eui, src, ctr, last)
+                if kind == "stale" and t - _udp_stale_said.get(eui, t - UDP_STALE_LOG_S) >= UDP_STALE_LOG_S:
+                    _udp_stale_said[eui] = t
+                    _say(f"UDP {eui.hex()} 낡은 ctr {ctr} ≤ 마지막 {last} — 버림 (출발지 {src or '-'} · 머리 서명 확인 전 값 · 이 기기는 1분에 한 번만 찍음)."
+                         f" 계량기 플래시를 지워 ctr 가 처음부터 다시 시작한 것이면: python3 gm_udp.py setctr {eui.hex()} {max(ctr - 1, 0)} --force"
+                         " · 아니면 옛 패킷을 누가 다시 보낸 것 (그대로 둠)")
+                return []
+            if not gm_udp.head_ok(k, False, pkt):          # HMAC 한 번 — 키 없는 위조는 여기서 끝 (풀지 않음 · 한도도 안 깎음)
+                _udp_count("bad_head", eui, src, ctr, last)
+                return []
+            if ctr <= _udp_bad_ctr.get(eui, -1):           # 가로챈 진짜 패킷의 몸만 바꿔 되풀어 보내는 것 — 그 ctr 는 한 번만 풀어 봄
+                _udp_count("bad_again", eui, src, ctr, last)
+                return []
+            if not _udp_take(_udp_cost(pkt)):
+                _udp_count("rate", eui, src, ctr, last)
+                return []
+            plain = gm_udp.open_(k, False, pkt)
+            if plain is None:
+                _udp_count("bad", eui, src, ctr, last)
+                _udp_bad_ctr[eui] = max(ctr, _udp_bad_ctr.get(eui, -1))   # 계량기는 다시 보낼 때 새 ctr 를 쓰므로 진짜 패킷은 안 막힘
+                return []
+            new = dict(table)
+            new[eui.hex()] = ctr
+            try:
+                _udp_ctr_store(new)                         # 처리 전에 디스크에 — 이 뒤로 같은 패킷은 영영 못 씀
+            except Exception as e:
+                _udp_count("store_err", eui, src)
+                _say("UDP ctr 저장 실패 — 패킷 버림 (계량기가 새 ctr 로 다시 보냄):", type(e).__name__, e)
+                return []
+            table[eui.hex()] = ctr
+            _udp_last_tag[eui] = tag
+            _udp_stat["ok"] += 1
+        finally:
+            _udp_stat_flush()
+    status, lines, bad = 0, [], []
+    try:
+        items = gm_udp.unpack_items(plain)
+    except ValueError as e:   # 서명은 맞는데 기록 모양이 틀림 → 거절 대답 (계량기는 그 줄을 다시 안 보냄 — HTTPS 의 400 과 같음)
+        _say("UDP 버림:", eui.hex(), type(e).__name__, e)
+        items, status = [], 1
+    if items:
+        try:
+            _, lines = handle_lte("".join(f"{eui.hex()},{p},{b.hex()}\n" for p, b in items), now_ms, bad=bad)   # 잠금은 handle_event 안에서 잡음
+        except Exception as e:   # 기록은 이미 저장됨 (줄마다 따로 처리) — 대답 줄만 못 만듦
+            _say("UDP 대답 줄 실패:", eui.hex(), type(e).__name__, e)
+            lines = []
+    if bad:
+        with _udp_lock:
+            _udp_stat["bad_rec"] += len(bad)
+        _say(f"UDP {eui.hex()} ctr {ctr}: 기록 {len(items)}개 중 {len(bad)}개 건너뜀 —", "; ".join(f"#{i} {why}" for i, why in bad[:3]))
+    return [gm_udp.seal(k, True, i, eui, ctr, part, tag) for i, part in enumerate(gm_udp.reply_parts(lines, status, OTA_LINE_MAX))]
+
+
+def _udp_once(sock):
+    try:
+        pkt, addr = sock.recvfrom(2048)
+    except OSError as e:
+        _say("UDP 받기 실패:", e)
+        time.sleep(1)
+        return
+    out = handle_udp(pkt, src=addr[0])
+    for o in out:
+        sock.sendto(o, addr)
+    if out:                 # 서명이 맞은 것만 출발지로 적음
+        with _lock:
+            _lte_src_note("UDP " + addr[0], None, int(time.time() * 1000))
+
+
+def _udp_serve(sock):
+    """UDP 받기 스레드 — 무슨 예외든 삼키고 계속 돎 (12/7 검수 고4: print 실패 하나로 스레드가 죽어 UDP 길만 소리 없이 멈추던 것)"""
+    while True:
+        try:
+            _udp_once(sock)
+        except Exception as e:
+            _say("UDP 처리 실패:", type(e).__name__, e)
 
 
 def handle_event(event, body, now_ms=None, via="lora", replies=None):
@@ -1276,18 +1622,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/lte/"):
             src = self.headers.get("CF-Connecting-IP") or ("LAN " + self.client_address[0])
             with _lock:
-                now_ms = int(time.time() * 1000)
-                rec = _lte_src.get(src)
-                if rec is None:
-                    _lte_src[src] = rec = [now_ms, now_ms, 0, self.headers.get("CF-IPCountry")]
-                    print(time.strftime("%H:%M:%S"), "LTE 새 출발지:", src, rec[3] or "", flush=True)
-                rec[1] = now_ms
-                rec[2] += 1
-                try:
-                    with open(os.path.join(LOG_DIR, "lte_src.json"), "w", encoding="utf-8") as f:
-                        json.dump(_lte_src, f)
-                except OSError:
-                    pass
+                _lte_src_note(src, self.headers.get("CF-IPCountry"), int(time.time() * 1000))
             try:
                 cnt, lines = handle_lte(raw.decode("ascii"))   # 잠금은 handle_event 안에서 잡음
             except Exception as e:
@@ -1319,6 +1654,15 @@ def main():
     _load()
     srv = ThreadingHTTPServer((BIND, PORT), Handler)
     print(f"LoRa 보고 수신 대기 {BIND}:{PORT} → {LOG_DIR}", flush=True)
+    if UDP_PORT > 0:
+        try:
+            us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            us.bind((BIND, UDP_PORT))
+            threading.Thread(target=_udp_serve, args=(us,), daemon=True).start()
+            print(f"LTE UDP 수신 대기 {BIND}:{UDP_PORT} · 기기 키 {len(_udp_load_keys())}개 ({UDP_KEYS_FILE})", flush=True)
+            _udp_ctr_start_check()
+        except OSError as e:   # 포트를 못 열어도 LoRa · HTTPS 길은 그대로 돎
+            print("LTE UDP 포트를 못 엶:", e, flush=True)
     srv.serve_forever()
 
 

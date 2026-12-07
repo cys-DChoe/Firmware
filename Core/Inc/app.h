@@ -86,6 +86,17 @@
 #define APP_PATH_LORA        0x01u
 #define APP_PATH_LTE         0x02u
 #define APP_LTE_LINK_RETRY_S 300u
+/* LTE UDP 순번 ctr 예약 (12/7 검수 막1, app_set_lte_udp): 수신기는 기기마다 받은 가장 큰 ctr 이하를 버리므로 ctr 는 절대 안 되돌아감.
+ * 계수 기록(counter_t.udp_ctr)에 예약 끝을 먼저 저장하고 그 뒤에만 그만큼 보냄. 남은 순번이 MARGIN 이하면 다음 BLOCK 을 저장.
+ * 1분 보고면 묶음 하나 ≈ 4시간 → 저장이 1분 저장(하루 1440번)에 비해 하루 6번 남짓 더함. 원격 갱신은 패킷이 잦아 더 자주.
+ * 예약은 패킷이 곧 순번을 쓸 때만: 보고 연결이 열려 있고(lte_link_up) 보낼 줄이 칸에 있을 때 (한 시간 묶음은 켜기 직전에도) —
+ * 켜기만 하고 안 보내면 묶음을 안 태움 (12/7 검수 2차 A2). 켤 때부터 연결을 켜 두는 빌드(LTE_MINUTE · keep)가 망 등록 전에
+ * 다시 켜지기를 되풀이해도 안 태움 (3차 A2).
+ * 저장이 안 되면 그동안 UDP 는 안 보냄(줄은 칸에 둠) · RETRY_S 마다 다시 · 로그는 한 번.
+ * 그때 쓸 순번이 없으면 한 시간 묶음은 LTE 를 안 켜고 건너뜀(hb_skips — 8분 헛 켜기 막음, 12/7 검수 2차 A3) · HTTPS 길은 그대로 */
+#define APP_UDP_CTR_BLOCK    256u
+#define APP_UDP_CTR_MARGIN   32u
+#define APP_UDP_CTR_RETRY_S  60u
 /* 망 검색을 LTE 만으로 못 맞춰(LTE 결과 10) 끈 뒤 다시 켜기까지 (12/3 검수 b-1): 켤 때마다 모듈은 저장된 값(자동 = 2G 포함)으로
  * 스스로 망을 찾기 시작하므로 실패가 이어지면 2G 틈을 되풀이해 줌 → 30분부터 두 배씩, 하루까지. 맞추면 처음으로.
  * 그동안 보고 연결 · 한 시간 묶음 모두 안 켬 (명령 02 LTE 시험은 사람이 시킨 것이라 받음). LED 는 빨강 1번(통신) */
@@ -178,9 +189,9 @@
 /* LTE 한 시간 묶음 (12/1 유섭님, app_set_lte_hourly — LTE 주소가 있고 LTE_MINUTE · 빠른 보고 빌드가 아닐 때 main 이 켬):
  *   켠 뒤 5분, 그 뒤 60분마다 LTE 를 켜 보고 연결을 열고 안 받은 기록을 오래된 것부터 "<DevEUI>,<포트>,<16진>" 줄로 보냄
  *   (1분 보고는 포트 1, 링에 든 바이트 그대로 — 1분 줄과 같음). 첫 묶음은 한 줄만: 그 대답의 A 줄로 서버가 어디까지 받았는지 보고 건너뜀.
- *   그 뒤 칸(LTE_LINK_BUF)이 비면 APP_LTE_HOUR_ROOM 만 남기고 채워 다음 묶음 — 칸이 넘쳐 버리는 줄 없음. 묶음 대답이 다 200 이면 그 기록에 '보냄' 표시.
+ *   그 뒤 칸(lte_link_cap — 길에 따라 HTTPS LTE_LINK_BUF 640 B · UDP LTE_LINK_BUF_UDP 2880 B)이 비면 APP_LTE_HOUR_ROOM 만 남기고 채워 다음 묶음 — 칸이 넘쳐 버리는 줄 없음. 묶음 대답이 다 200 이면 그 기록에 '보냄' 표시.
  *   다 보내고 대답까지 받으면 닫고 끔(LoRa 로 결과 안 올림 — 실패 · 시간 넘김만). 8분 넘으면 그만두고 다음 시간에.
- *   셀이 APP_LTE_MIN_MV 아래 · 쉬는 중(batt_off)이면 그 시간은 건너뜀. 받음 있음인데 안 받은 기록이 없으면 안 켬.
+ *   셀이 APP_LTE_MIN_MV 아래 · 쉬는 중(batt_off) · UDP 순번 예약 저장 실패(위 APP_UDP_CTR_*)면 그 시간은 건너뜀. 받음 있음인데 안 받은 기록이 없으면 안 켬.
  *   받음 없음이면 '보냄' 표시가 없는 기록만, 없으면 가장 새 1분 보고 하나(서버가 S 를 알려 주게). 빠른 보고 · LTE_MINUTE 동안은 쉼 */
 #define APP_LTE_HOUR_S       3600u
 #define APP_LTE_HOUR_FIRST_S 300u
@@ -361,7 +372,13 @@ typedef struct {
     bool live_miss;             /* 이 사이 센서를 못 읽은 때가 있음 */
     uint32_t live_sent;         /* 보낸 빠른 보고 수 (시험용) */
     uint8_t live_paths;         /* 빠른 보고를 보내는 길 (APP_PATH_*) */
-    bool lte_link_set;          /* LTE 로 보낼 곳이 정해져 있음 (app_set_lte_link) */
+    bool lte_link_set;          /* LTE 로 보낼 곳이 정해져 있음 (app_set_lte_link · app_set_lte_udp) */
+    bool lte_link_http;         /* HTTPS 주소를 넣었음 (app_set_lte_link) — UDP 도 있으면 UDP 로 엶, 로그용 */
+    bool udp_ctr_on;            /* UDP 순번 예약을 챙김 (app_set_lte_udp 뒤) */
+    bool udp_ctr_failing;       /* 예약 저장이 실패한 채 — 그동안 UDP 안 보냄 · 로그는 한 번 */
+    uint32_t udp_ctr_ok;        /* 저장이 된 예약 끝 = LTE 쪽에 허락한 한도 (lte_udp_ctr_allow) */
+    uint32_t udp_ctr_retry_s;   /* 저장 실패 뒤 이때 다시 (up_s 기준) */
+    uint32_t udp_ctr_saves, udp_ctr_save_fails;   /* 예약 저장 셈 (로그 · 시험용) */
     bool lte_keep;              /* 빠른 보고가 꺼져 있어도 LTE 보고 연결을 열어 두고 1분 보고를 LTE 로도 보냄 (app_set_lte_keep) */
     uint32_t lte_link_next_s;   /* 이때부터 연결을 (다시) 켬 — up_s 기준 */
     uint32_t lte_link_starts;   /* 연결을 켠 횟수 */
@@ -442,6 +459,14 @@ uint32_t app_step(app_t *a);
 void app_set_live(app_t *a, uint32_t secs);
 /* 빠른 보고를 LTE 로도 보냄: https://host/path 로 POST (위 설명). 주소가 이상하거나 LTE 가 없으면 false. app_set_lte 뒤에 부름 */
 bool app_set_lte_link(app_t *a, const char *host, const char *path);
+/* LTE 보고를 HTTPS 대신 UDP 로 (12/7, 빌드 옵션 LTE_UDP_HOST · LTE_UDP_PORT + secrets.h 의 SECRET_UDP_KEY — lte.h · gmudp.h):
+ * 같은 줄(1분 보고 · 이벤트 · 갱신)을 암호화 · 서명한 UDP 패킷으로 보내고, 대답 패킷의 A · C · F 줄도 HTTPS 와 똑같이 받음.
+ * app_set_keys(DevEUI) · app_set_lte 뒤에 부름. app_set_lte_link 와 같이 불러도 됨 — 그러면 UDP 로 엶.
+ * lte_link_use_udp 를 부르는 곳(명령)이 없어서 HTTPS 로 되돌리려면 LTE_UDP_HOST 없이 다시 구워야 함.
+ * 순번 ctr 시작값 = 계수 기록의 예약 끝(counter_t.udp_ctr)과 RTC 초 중 큰 쪽. 여기선 저장 안 함 — 보고 연결이 열려 보낼 줄이
+ * 생기면 그 위 APP_UDP_CTR_BLOCK 을 저장한 뒤에야 보냄 (위 APP_UDP_CTR_*).
+ * 한 시간 묶음 · 1분 보고 켜 두기(app_set_lte_hourly · app_set_lte_keep)는 길과 상관없이 그대로 */
+bool app_set_lte_udp(app_t *a, const char *host, uint16_t port, const uint8_t key[32]);
 /* 빠른 보고를 보내는 길 (APP_PATH_* 를 더한 값). LTE 를 빼면 열려 있는 연결을 닫음 */
 void app_set_live_paths(app_t *a, uint8_t paths);
 /* 1분 보고를 LTE 로도 (12/1, 빌드 옵션 LTE_MINUTE): 빠른 보고 없이도 보고 연결을 늘 열어 둠. app_set_lte_link 가 먼저 있어야 뜻이 있음.

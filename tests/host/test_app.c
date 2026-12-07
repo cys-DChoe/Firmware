@@ -44,6 +44,7 @@ typedef struct {
     char probe_log[160];
     char minute_log[420];
     int mode_set_logs, mode_fail_logs;   /* "LTE: 망 검색을 LTE 만으로 바꿔 씀" · "… 못 맞춤" 로그 수 (12/3) */
+    int udp_ctr_fail_logs;      /* "UDP 순번 저장 실패" 로그 수 (12/7) */
 } board_t;
 
 static board_t B;
@@ -88,6 +89,9 @@ static void b_log(void *ctx, const char *m)
     }
     if (strstr(m, "LTE 만으로 못 맞춤") != NULL) {
         b->mode_fail_logs++;
+    }
+    if (strstr(m, "UDP 순번 저장 실패") != NULL) {
+        b->udp_ctr_fail_logs++;
     }
     if (strncmp(m, "DS18B20:", strlen("DS18B20:")) == 0) {
         b->probe_logs++;
@@ -1650,6 +1654,441 @@ static void test_ota_c(void)
     ota_run(90);
     ok("(LTE 닫고 끔)", !lte_busy(&LT) && !FL.on);
     FL.body_cb = NULL;
+}
+
+/* ---------- LTE 한 시간 묶음을 UDP 길로 (12/7) ---------- */
+static void test_udp_hourly(void)
+{
+    printf("LTE 한 시간 묶음을 UDP 로 (12/7): 같은 묶음 · 받음 알림이 암호화 · 서명한 패킷으로\n");
+    uint8_t key[32];
+    for (int i = 0; i < 32; i++) {
+        key[i] = (uint8_t)(0x5A ^ (i * 11));
+    }
+    sq_boot();
+    memset(&S2, 0, sizeof(S2));
+    S2.base = S2.next = A.counter.report_seq;
+    S2.ack_on = true;
+    s2_active = true;
+    gmudp_derive(key, &FL.udp_keys);
+    ok("UDP 보낼 곳 넣기 (HTTPS 주소 없이) · 기본은 두 길", app_set_lte_udp(&A, "udp.example.com", 8092, key) && A.lte_link_set && LT.udp &&
+       A.live_paths == 3u && memcmp(LT.udp_eui, DEV_EUI, 8) == 0);
+    ok("이상한 값은 거절", !app_set_lte_udp(&A, "", 8092, key) && !app_set_lte_udp(&A, "udp.example.com", 0, key));
+    app_set_lte_hourly(&A, true);
+    FL.body_cb = s2_reply;
+    FL.body_ctx = &S2;
+    sq_run(8 * 60);
+    ok("켠 뒤 5분에 첫 묶음: 한 줄 · UDP 소켓으로 (TLS 명령 없음) · 대답 받고 닫고 끔", A.hb_sessions == 1u && A.hb_sent == 1u && S2.lte_n == 1 &&
+       FL.udpopen_cmds == 1 && FL.sslopen_cmds == 0 && FL.sslcfg_cmds == 0 && A.hb_ok == 1u && !A.hb_on && !FL.on && !lte_busy(&LT) && SQ.port2 == 0);
+    printf("       (첫 묶음: 올림 %ld B · 내림 %ld B — IP · UDP 머리 빼고)\n", FL.udp_up_bytes, FL.udp_dn_bytes);
+    sq_run(60 * 60);
+    ok("다음 시간: 대답 패킷의 A 줄로 받음 있음 · 다 받았으니 한 줄로 끝 · 끔", A.hb_sessions == 2u && A.ack_ok &&
+       (uint16_t)(S2.next - 1u - A.ack_seq) <= 3u && A.hb_ok == 2u && A.hb_sent == 2u && !FL.on);
+
+    /* LoRa 는 송신 끝인데 서버엔 안 닿음 → 한 시간 쌓인 것을 다음 묶음이 UDP 로 */
+    S2.lora_lost = true;
+    const uint16_t s_before = A.ack_seq;
+    const int l0 = S2.lte_n, p0 = S2.posts, sends0 = FL.udp_sends;
+    const long up0 = FL.udp_up_bytes, dn0 = FL.udp_dn_bytes;
+    S2.max_lines = 0;
+    for (int g = 0; g < 2000 && A.hb_sessions == 2u; g++) {
+        sq_tick();
+    }
+    for (int g = 0; g < 600 && A.hb_on; g++) {
+        sq_tick();
+    }
+    const uint16_t top = (uint16_t)(A.counter.report_seq - 1u);
+    sq_run(60);
+    bool inorder = S2.lte_n > l0 + 2 && S2.lte_seq[l0] == (uint16_t)(s_before + 1u);
+    for (int i = l0 + 1; i < S2.lte_n; i++) {
+        const uint16_t d = (uint16_t)(S2.lte_seq[i] - S2.lte_seq[i - 1]);
+        inorder = inorder && d >= 1u && d < 0x8000u && (i == l0 + 1 || d == 1u);
+    }
+    printf("       (셋째 묶음: 줄 %d (#%u → #%u) · 패킷 %d · 한 패킷 최대 %d 줄 · 버린 줄 %lu · 걸린 %lu s)\n", S2.lte_n - l0, (unsigned)S2.lte_seq[l0],
+           (unsigned)S2.lte_seq[S2.lte_n - 1], S2.posts - p0, S2.max_lines, (unsigned long)LT.link_dropped, (unsigned long)(A.hb_end_s - A.hb_start_s));
+    printf("       (셋째 묶음 데이터: 올림 %ld B · 내림 %ld B · 패킷마다 IP · UDP 머리 28 B 를 더하면 %ld B)\n", FL.udp_up_bytes - up0, FL.udp_dn_bytes - dn0,
+           FL.udp_up_bytes - up0 + FL.udp_dn_bytes - dn0 + 56L * (S2.posts - p0));
+    ok("안 받은 것을 오래된 것부터 빠짐없이 차례로", inorder && S2.lte_seq[S2.lte_n - 1] == top);
+    ok("2880 B 칸: 한 패킷에 31줄 · 60줄 남짓이 패킷 서너 개 (HTTPS 는 6줄씩 POST 열한 번) · 버린 줄 없음", S2.max_lines == 31 && S2.posts - p0 <= 4 &&
+       FL.udp_sends - sends0 == S2.posts - p0 && LT.link_dropped == 0u && LT.udp_bad == 0u);
+    ok("한 시간 치가 3 KB 안 (IP · UDP 머리 포함)", FL.udp_up_bytes - up0 + FL.udp_dn_bytes - dn0 + 56L * (S2.posts - p0) < 3000L);
+    ok("서버가 다 받음 → A 줄로 받음 알림이 끝까지 · '보냄' 표시", A.ack_seq == top && (uint16_t)(S2.next - 1u) == top);
+    ok("다 보내고 닫고 끔 · LoRa 로 안 올림", A.hb_ok == 3u && !FL.on && !lte_busy(&LT) && SQ.port2 == 0);
+
+    /* 대답 패킷이 한 번 사라짐 → 그 묶음 안에서 다시 보내 끝냄 */
+    FL.udp_lose = 1;
+    const uint32_t ok0 = A.hb_ok;
+    for (int g = 0; g < 2000 && A.hb_sessions == 3u; g++) {
+        sq_tick();
+    }
+    for (int g = 0; g < 600 && A.hb_on; g++) {
+        sq_tick();
+    }
+    const uint16_t top2 = (uint16_t)(A.counter.report_seq - 1u);
+    sq_run(60);
+    ok("대답 패킷이 한 번 사라져도: 다시 열어 보내 그 묶음 안에서 끝 · 받음 알림 끝까지", A.hb_sessions == 4u && A.hb_ok == ok0 + 1u && LT.link_reopens >= 1u &&
+       (uint16_t)(top2 - A.ack_seq) <= 1u && !FL.on);
+    s2_off();
+}
+
+/* ---------- UDP 순번 ctr 예약 (12/7 검수 막1) ---------- */
+static uint32_t uc_max;         /* 지금까지 쓴 가장 큰 ctr */
+static bool uc_unsaved;         /* 플래시의 예약 끝보다 큰 ctr 를 쓴 걸음이 있었음 */
+static void uc_tick(void)
+{
+    sq_tick();
+    const uint32_t c = lte_udp_ctr_last(&LT);
+    if (c > uc_max) {
+        uc_max = c;
+    }
+    if (c == A.udp_ctr_ok && A.udp_ctr_saves == 0u && LT.udp_ctr_max == c) {
+        return;                 /* 시작값 그대로 (아직 한 번도 안 씀 · 예약 전 — 2차 A2) */
+    }
+    counter_t k;
+    wake();
+    if (counter_load(&NC, &k) != NVLOG_OK || k.udp_ctr < c) {
+        uc_unsaved = true;
+    }
+    (void)w25q_sleep(&DEV);
+}
+static void uc_run(uint32_t secs)
+{
+    const uint32_t end = B.now + secs;
+    while (B.now < end) {
+        uc_tick();
+    }
+}
+static uint32_t uc_saved(void)
+{
+    counter_t k;
+    wake();
+    const bool got = counter_load(&NC, &k) == NVLOG_OK;
+    (void)w25q_sleep(&DEV);
+    return got ? k.udp_ctr : 0u;
+}
+/* 플래시는 그대로 두고 MCU · LTE 모듈만 다시 켬 */
+static void uc_reboot(const uint8_t key[32])
+{
+    fake_lte_new(&FL, &B.now);
+    lte_io_t lio;
+    fake_lte_io(&FL, &lio);
+    lte_init(&LT, &lio);
+    gmudp_derive(key, &FL.udp_keys);
+    fresh();
+    boot();
+    (void)app_set_keys(&A, DEV_EUI, APP_EUI, APP_KEY);
+    (void)app_lora_start(&A);
+    push(&F, "+EVT:JOINED\r\n");
+    F.joined = true;
+}
+
+static void test_udp_ctr(void)
+{
+    printf("UDP 순번 ctr 예약 (12/7 검수 막1): 플래시에 먼저 적은 데까지만 씀 · 다시 켜도 · RTC 가 뒤로 가도 안 되돌아감\n");
+    uint8_t key[32];
+    for (int i = 0; i < 32; i++) {
+        key[i] = (uint8_t)(0x3C ^ (i * 7));
+    }
+    sq_boot();
+    gmudp_derive(key, &FL.udp_keys);
+    uc_max = 0u;
+    uc_unsaved = false;
+    B.udp_ctr_fail_logs = 0;
+    const uint32_t t0 = B.now;
+    ok("새 칩: 계수 기록의 예약 끝 0", A.counter.udp_ctr == 0u);
+    ok("UDP 보낼 곳 넣기", app_set_lte_udp(&A, "udp.example.com", 8092, key));
+    ok("시작값 = RTC 초 · 넣기만으론 저장 · 허락 안 함 (2차 A2: 보낼 때 예약)",
+       lte_udp_ctr_last(&LT) == t0 && uc_saved() == 0u && LT.udp_ctr_max == t0 && A.udp_ctr_ok == t0 && A.udp_ctr_saves == 0u &&
+           !A.udp_ctr_failing);
+    (void)app_set_lte_link(&A, "h.example.com", "/lte/tok");
+    ok("HTTPS 주소를 뒤에 넣어도 로그가 UDP 길이라고 말함 (작은 것 8) · 길은 UDP 그대로", strstr(B.last_log, "UDP 로 보냄") != NULL && LT.udp);
+
+    /* 2차 A2: 켜기만 하고 안 보내며 여러 번 다시 켬 → 묶음을 안 태움 (ctr 가 RTC 보다 앞서 가지 않음) */
+    uc_run(3 * 60);
+    ok("보고 연결이 꺼져 있으면 예약 안 함 (3분 돌려도 저장 0 · 한도 그대로)", A.udp_ctr_saves == 0u && LT.udp_ctr_max == t0 && !FL.on);
+    for (int i = 0; i < 5; i++) {
+        uc_reboot(key);
+        (void)app_set_lte_udp(&A, "udp.example.com", 8092, key);
+        uc_run(30);
+    }
+    const uint32_t t1 = B.now;
+    uc_reboot(key);
+    ok("5번 다시 켜도 (보낸 것 없음) 예약 끝은 저장 안 됨 · 시작값 = 지금 RTC", A.counter.udp_ctr == 0u &&
+       app_set_lte_udp(&A, "udp.example.com", 8092, key) && lte_udp_ctr_last(&LT) == t1 && A.udp_ctr_saves == 0u);
+    (void)app_set_lte_link(&A, "h.example.com", "/lte/tok");
+
+    /* 빠른 보고 5 s 를 LTE 로만 → 패킷이 잦음 */
+    app_set_live_paths(&A, APP_PATH_LTE);
+    app_set_live(&A, 5u);
+    uc_tick();
+    ok("보고 연결을 켜는 걸음엔 예약 안 함 (모듈만 켬 · 망 등록 전 — 3차 A2)",
+       lte_busy(&LT) && LT.link_on && !lte_link_up(&LT) && uc_saved() == 0u && LT.udp_ctr_max == t1 && A.udp_ctr_saves == 0u);
+    bool pre_ok = true, at_up = false;
+    for (int g = 0; g < 120 && A.udp_ctr_saves == 0u; g++) {
+        const bool up = lte_link_up(&LT), queued = LT.tx_len > LT.tx_sent;
+        uc_tick();
+        if (A.udp_ctr_saves != 0u) {
+            at_up = up && (queued || FL.udp_sends == 1);   /* 예약한 걸음 앞에 연결이 열려 있었고 그 걸음에 보낼 줄이 있어 바로 보냄 */
+        } else if (FL.udp_sends != 0 || uc_saved() != 0u) {
+            pre_ok = false;
+        }
+    }
+    ok("연결이 열리고 보낼 줄이 생긴 걸음에 한 묶음(256)을 플래시에 먼저 적고 그만큼만 허락 · 그 전엔 패킷 · 저장 없음",
+       pre_ok && at_up && uc_saved() == t1 + APP_UDP_CTR_BLOCK && LT.udp_ctr_max == t1 + APP_UDP_CTR_BLOCK &&
+           A.udp_ctr_ok == t1 + APP_UDP_CTR_BLOCK && A.udp_ctr_saves == 1u && lte_udp_ctr_last(&LT) <= t1 + 1u && LT.udp_ctr_blocked == 0u);
+    uc_run(5 * 60);
+    const int got5 = FL.udp_got;
+    ok("보냄: 서버가 서명 맞는 패킷을 받음 · 한도에 막힌 걸음 없음", got5 > 30 && LT.udp_ctr_blocked == 0u && FL.udp_bad == 0);
+    ok("첫 패킷 순번 = 시작값 + 1 · 쓴 순번은 늘 플래시 예약 안", uc_max > t1 && !uc_unsaved);
+
+    /* 한 묶음(256)보다 많이 보냄 → 예약이 앞서 감 */
+    for (int g = 0; g < 4 * 3600 && FL.udp_got < 2 * (int)APP_UDP_CTR_BLOCK + 50; g++) {
+        uc_tick();
+    }
+    const uint32_t res = uc_saved();
+    printf("       (패킷 %d · 쓴 ctr 시작+%lu · 예약 저장 %lu번 · 예약 끝 시작+%lu)\n", FL.udp_got, (unsigned long)(uc_max - t1),
+           (unsigned long)A.udp_ctr_saves, (unsigned long)(res - t1));
+    ok("묶음 두 개 넘게 보냄 · 예약 저장 3번 이상 (묶음마다 한 번)", FL.udp_got > 2 * (int)APP_UDP_CTR_BLOCK && A.udp_ctr_saves >= 3u &&
+       A.udp_ctr_saves <= 4u);
+    ok("쓰기 전에 늘 저장 (플래시 예약보다 큰 순번을 쓴 걸음 없음) · 한도에 막힌 걸음 없음 (틈 없이 보냄)",
+       !uc_unsaved && LT.udp_ctr_blocked == 0u && FL.udp_bad == 0 && res == A.udp_ctr_ok && res >= uc_max &&
+           res - uc_max <= APP_UDP_CTR_BLOCK);
+    uc_run(60);   /* 1분 보고 저장(계수 통째)도 예약 끝을 그대로 남김 */
+    ok("1분 누적 저장 뒤에도 예약 끝 그대로", uc_saved() == A.udp_ctr_ok && A.counter.udp_ctr == A.udp_ctr_ok);
+
+    /* 다시 켬 + RTC 가 사흘 뒤로 (초기화 · 잘못 맞춤 흉내) */
+    const uint32_t before = uc_max, res0 = uc_saved();
+    B.now -= 3u * 86400u;
+    uc_reboot(key);
+    ok("다시 켜면 계수 기록에서 예약 끝을 읽음", A.counter.udp_ctr == res0);
+    ok("UDP 보낼 곳 넣기 (다시 켠 뒤)", app_set_lte_udp(&A, "udp.example.com", 8092, key));
+    ok("RTC 가 사흘 뒤로 가도 시작값 = 저장한 예약 끝 (RTC 보다 큼) → 다시 켜기 전 순번보다 뒤 · 아직 저장 안 함",
+       B.now < before && lte_udp_ctr_last(&LT) == res0 && res0 >= before && uc_saved() == res0 && A.udp_ctr_saves == 0u);
+    app_set_live_paths(&A, APP_PATH_LTE);
+    app_set_live(&A, 5u);
+    for (int g = 0; g < 120 && A.udp_ctr_saves == 0u; g++) {
+        uc_tick();
+    }
+    ok("연결이 열려 보낼 때 그 위 한 묶음을 저장", uc_saved() == res0 + APP_UDP_CTR_BLOCK && LT.udp_ctr_max == res0 + APP_UDP_CTR_BLOCK &&
+       A.udp_ctr_saves == 1u && LT.udp_ctr_blocked == 0u);
+    const uint32_t floor_ctr = before;
+    uc_max = 0u;
+    uc_run(3 * 60);
+    ok("다시 켠 뒤 보냄 · 쓴 순번은 모두 전 것보다 큼 · 예약 안", FL.udp_got > 10 && uc_max > floor_ctr && lte_udp_ctr_last(&LT) > res0 &&
+       !uc_unsaved && LT.udp_ctr_blocked == 0u);
+
+    /* 저장이 안 됨 → UDP 안 보냄 → 저장이 되면 다시 */
+    printf("UDP 순번 예약 저장 실패: 그동안 안 보냄 · 로그 한 번 · 60 s 마다 다시 · 되면 이어서\n");
+    const uint32_t res1 = uc_saved();
+    uc_reboot(key);
+    C.stuck_program = 1000000;
+    ok("UDP 보낼 곳 넣기 (저장 실패해도 넣기는 됨 · 아직 예약 시도 안 함)", app_set_lte_udp(&A, "udp.example.com", 8092, key) &&
+       !A.udp_ctr_failing && A.udp_ctr_save_fails == 0u && B.udp_ctr_fail_logs == 0);
+    app_set_live_paths(&A, APP_PATH_LTE);
+    app_set_live(&A, 5u);
+    for (int g = 0; g < 120 && A.udp_ctr_save_fails == 0u; g++) {
+        uc_tick();
+    }
+    ok("연결이 열려 보낼 때 예약 저장 실패 → LTE 쪽 한도 = 시작값 (아무것도 못 보냄) · 로그 한 번", lte_link_up(&LT) &&
+       A.udp_ctr_failing && A.udp_ctr_saves == 0u && LT.udp_ctr_max == res1 && lte_udp_ctr_last(&LT) == res1 && B.udp_ctr_fail_logs == 1);
+    const int g0 = FL.udp_got;
+    uc_run(3 * 60 + 10);
+    printf("       (3분: 막힌 걸음 %lu · 저장 시도 %lu번 · 연결 열림 %d)\n", (unsigned long)LT.udp_ctr_blocked,
+           (unsigned long)A.udp_ctr_save_fails, FL.udp_open ? 1 : 0);
+    ok("저장이 안 되는 동안 UDP 패킷 0 · 순번 안 씀 · 막힌 걸음 셈", FL.udp_got == g0 && FL.udp_sends == 0 && lte_udp_ctr_last(&LT) == res1 &&
+       LT.udp_ctr_blocked > 0u);
+    ok("다시 저장은 걸음마다 말고 60 s 마다 (3분 남짓에 4–5번) · 로그는 한 번", A.udp_ctr_save_fails >= 4u && A.udp_ctr_save_fails <= 5u &&
+       B.udp_ctr_fail_logs == 1);
+    C.stuck_program = 0;
+    const uint32_t lines0 = A.live_lte_sent;
+    uc_run(90);
+    ok("저장이 되면 예약 · 허락 → 다시 보냄 (기다린 줄 포함) · 쓴 순번은 예약 안", !A.udp_ctr_failing && A.udp_ctr_saves == 1u &&
+       uc_saved() == res1 + APP_UDP_CTR_BLOCK && FL.udp_got > g0 && lte_udp_ctr_last(&LT) > res1 && !uc_unsaved &&
+       strstr(B.last_log, "저장 실패") == NULL);
+    printf("       (되고 90 s: 패킷 %d · 빠른 보고 줄 %lu · 버린 줄 %lu)\n", FL.udp_got - g0, (unsigned long)(A.live_lte_sent - lines0),
+           (unsigned long)LT.link_dropped);
+    app_set_live(&A, 0u);
+
+    /* 3차 A2: 켤 때부터 연결을 켜 두는 빌드(LTE_MINUTE · app_set_lte_keep) — 첫 패킷 전에 다시 켜지기를 되풀이해도 묶음을 안 태움 */
+    printf("UDP 순번 예약: 켤 때부터 연결을 켜 두는 빌드가 첫 패킷 전에 다시 켜지기를 되풀이 (12/7 검수 3차 A2)\n");
+    uc_run(60);
+    const uint32_t res2 = uc_saved(), used2 = uc_max;
+    bool keep_on = true, keep_q = true, keep_nosave = true;
+    for (int i = 0; i < 6; i++) {
+        uc_reboot(key);
+        FL.reg_after = 1000000u;                /* 망 등록이 안 됨 (안테나 · 망 문제 흉내) */
+        (void)app_set_lte_udp(&A, "udp.example.com", 8092, key);
+        app_set_lte_keep(&A, true);             /* 켜자마자 보고 연결 켜기 → lte_busy (2차 판은 여기서 예약했음) */
+        if (i % 2 == 1) {
+            app_set_live_paths(&A, APP_PATH_LTE);
+            app_set_live(&A, 5u);               /* 빠른 보고 줄도 쌓임 */
+        }
+        uc_run(i < 2 ? 3 * 60 : 70);            /* 1분 보고 줄이 칸에 쌓임 (연결을 여는 중에도 쌓임) */
+        keep_on = keep_on && FL.on && LT.link_on && lte_busy(&LT) && !lte_link_up(&LT);
+        keep_q = keep_q && LT.tx_len > LT.tx_sent;
+        keep_nosave = keep_nosave && A.udp_ctr_saves == 0u && A.udp_ctr_save_fails == 0u && LT.udp_ctr_max == res2 &&
+                      lte_udp_ctr_last(&LT) == res2 && FL.udp_sends == 0;
+    }
+    ok("6번 다 모듈 켜짐 · 보고 연결 켜는 중 · 망 등록 안 됨 · 보낼 줄은 쌓임", keep_on && keep_q);
+    ok("등록 전엔 예약 저장 0 · 한도 · 쓴 순번 그대로 · 패킷 0 (켤 때마다 묶음을 안 태움)", keep_nosave && uc_saved() == res2);
+    /* 등록 · 연결은 되는데 첫 줄(1분 보고)이 쌓이기 전에 다시 켜짐 — 1분 보고는 RTC 분 경계라 분이 막 바뀐 뒤 켬 */
+    bool up_nosave = true;
+    int ups = 0, idle = 0;
+    for (int i = 0; i < 3; i++) {
+        B.now += 60u - B.now % 60u + 1u;        /* 꺼진 동안 시간이 감 · 분 경계 1 s 뒤에 켬 */
+        uc_reboot(key);
+        (void)app_set_lte_udp(&A, "udp.example.com", 8092, key);
+        app_set_lte_keep(&A, true);
+        for (int g = 0; g < 50 && !lte_link_up(&LT); g++) {
+            uc_tick();
+        }
+        ups += lte_link_up(&LT) ? 1 : 0;
+        while (lte_link_up(&LT) && LT.tx_len == LT.tx_sent && B.now % 60u < 55u) {
+            uc_tick();                          /* 열려 있고 보낼 줄 없음 */
+            idle++;
+        }
+        up_nosave = up_nosave && LT.tx_len == LT.tx_sent && A.udp_ctr_saves == 0u && uc_saved() == res2 && LT.udp_ctr_max == res2 &&
+                    FL.udp_sends == 0;
+    }
+    printf("       (연결 열림 %d번 · 열린 채 보낼 줄 없던 걸음 %d)\n", ups, idle);
+    ok("연결이 열려도 보낼 줄이 없으면 예약 안 함 (3번 다 1분 보고 전에 열림)", ups == 3 && idle > 30 && up_nosave);
+    /* 이번엔 그대로 둠 → 1분 보고가 쌓이고 연결이 열려 있음 → 그때 한 묶음 예약 · 보냄 */
+    const uint32_t seed2 = lte_udp_ctr_last(&LT);
+    for (int g = 0; g < 3 * 60 && FL.udp_got == 0; g++) {
+        uc_tick();
+    }
+    uc_run(5);
+    ok("첫 1분 보고 때 한 묶음만 저장 · 보냄 · 시작값 = 전 예약 끝 (켤 때마다 안 태움)", seed2 == res2 && A.udp_ctr_saves == 1u &&
+       uc_saved() == res2 + APP_UDP_CTR_BLOCK && FL.udp_got >= 1 && lte_udp_ctr_last(&LT) > used2 && !uc_unsaved && LT.udp_ctr_blocked == 0u);
+    app_set_lte_keep(&A, false);
+    uc_run(60);
+}
+
+
+/* ---------- 켤 때 되살린 누적 + UDP 순번 예약 저장 (12/7 검수 2차 A1) ---------- */
+/* 다시 켜고 UDP 를 넣고 보고 연결을 켜 예약을 저장(계수 기록 통째)하되, 첫 1분 저장 전에 또 끊김 */
+static void ub_boot_reserve(const uint8_t key[32])
+{
+    /* 예약은 연결이 열리고 줄이 생길 때(켠 뒤 30 s 남짓 — 3차 A2) · 1분 보고는 RTC 분 경계 → 분이 막 바뀐 뒤 켜야 예약이 첫 1분 저장보다 앞섬 */
+    B.now += 60u - B.now % 60u + 1u;
+    uc_reboot(key);
+    (void)app_set_lte_udp(&A, "udp.example.com", 8092, key);
+    app_set_live_paths(&A, APP_PATH_LTE);
+    app_set_live(&A, 5u);
+    for (int g = 0; g < 55 && A.udp_ctr_saves == 0u; g++) {
+        uc_tick();                              /* 예약은 연결이 열리고 빠른 보고 줄이 생길 때 (3차 A2) — 첫 1분 저장 전 */
+    }
+}
+
+static void test_udp_boot_totals(void)
+{
+    printf("켤 때 되살린 누적이 UDP 순번 예약 저장에 덮이지 않음 (12/7 검수 2차 A1)\n");
+    uint8_t key[32];
+    for (int i = 0; i < 32; i++) {
+        key[i] = (uint8_t)(0x71 ^ (i * 5));
+    }
+    sq_boot();
+    gmudp_derive(key, &FL.udp_keys);
+    B.s.dp_raw_pa = 40.0;                           /* 조리 몇 분 → 누적이 생김 */
+    sq_run(5 * 60);
+    idle_gas();
+    sq_run(2 * 60);
+    const double total = A.counter.total_nm3, total_m3 = A.counter.total_m3;
+    const uint16_t next_report = A.counter.report_seq;
+    printf("       (누적 %.4f Nm3 · 실제 %.4f m3 · 다음 보고 #%u)\n", total, total_m3, (unsigned)next_report);
+
+    /* (A) 계수 기록을 잃음 → 링 마지막 보고로 되살림 → 첫 1분 저장 전에 예약 저장 → 그 사이 끊김, 두 번 */
+    t_erase(PERSIST_COUNTER_BASE);
+    t_erase(PERSIST_COUNTER_BASE + W25Q_SECTOR);
+    ub_boot_reserve(key);
+    ok("(A) 기록 잃고 켬: 링에서 되살린 누적을 계수 기록(RAM)에도 맞춤", total > 0.0 && fabs(A.meter.total_nm3 - total) < 0.0001 + 1e-9 &&
+       A.counter.total_nm3 == A.meter.total_nm3 && A.counter.total_m3 == A.meter.total_m3 && A.counter.report_seq == next_report);
+    ok("(A) 첫 1분 저장 전에 UDP 순번 예약이 계수 기록을 저장함", A.udp_ctr_saves == 1u && A.reports == 0u);
+    ub_boot_reserve(key);
+    ok("(A) 그 사이 끊기고 다시 켜도 누적 · 순번 그대로 (0 이 아님)", fabs(A.meter.total_nm3 - total) < 0.0001 + 1e-9 &&
+       A.counter.report_seq == next_report && A.udp_ctr_saves == 1u && A.reports == 0u);
+    ub_boot_reserve(key);
+    ok("(A) 한 번 더 끊기고 켜도 그대로", fabs(A.meter.total_nm3 - total) < 0.0001 + 1e-9 && A.counter.report_seq == next_report);
+    app_set_live(&A, 0u);
+    uc_run(3 * 60);                                 /* 1분 저장이 다시 돌게 */
+
+    /* (B) 링엔 썼는데 누적 저장 전에 끊김 (링이 한 분 앞섬) → 되살림 → 예약 저장 → 또 끊김, 두 번 */
+    {
+        const double t0 = A.counter.total_nm3, m0 = A.counter.total_m3;
+        const uint16_t rs0 = A.counter.report_seq;
+        report_t rr;
+        memset(&rr, 0, sizeof(rr));
+        rr.seq = rs0;
+        rr.total_nm3 = t0 + 0.0123;
+        rr.total_m3 = m0 + 0.0125;
+        uint8_t bytes[REPORT_LEN];
+        report_encode(&rr, bytes);
+        uint32_t rseq;
+        t_ring_append(bytes, &rseq);
+        ub_boot_reserve(key);
+        ok("(B) 링이 한 분 앞섬: 링 값으로 이음 · 계수 기록(RAM)도 같은 값", fabs(A.meter.total_nm3 - (t0 + 0.0123)) < 0.0001 + 1e-9 &&
+           A.counter.total_nm3 == A.meter.total_nm3 && A.counter.total_m3 == A.meter.total_m3 && A.counter.report_seq == (uint16_t)(rs0 + 1u));
+        ok("(B) 첫 1분 저장 전에 예약 저장", A.udp_ctr_saves == 1u && A.reports == 0u);
+        ub_boot_reserve(key);
+        ok("(B) 그 사이 끊기고 다시 켜도 그 분이 안 사라짐", fabs(A.meter.total_nm3 - (t0 + 0.0123)) < 0.0001 + 1e-9 &&
+           fabs(A.meter.total_m3 - (m0 + 0.0125)) < 0.0001 + 1e-9 && A.counter.report_seq == (uint16_t)(rs0 + 1u) && A.reports == 0u);
+        ub_boot_reserve(key);
+        ok("(B) 한 번 더 끊기고 켜도 그대로", fabs(A.meter.total_nm3 - (t0 + 0.0123)) < 0.0001 + 1e-9 &&
+           A.counter.report_seq == (uint16_t)(rs0 + 1u));
+        app_set_live(&A, 0u);
+        uc_run(70);
+        report_t r2;
+        ok("(B) 1분 보고가 그 다음 순번부터 이어짐 · 누적은 이어서", A.reports >= 1u && last_report(&r2) &&
+           r2.seq == (uint16_t)(rs0 + A.reports) &&
+           r2.total_nm3 >= t0 + 0.0123 - 0.0001);
+    }
+}
+
+/* ---------- UDP 순번 저장 실패 동안 한 시간 묶음 (12/7 검수 2차 A3) ---------- */
+static void test_udp_hourly_ctr_fail(void)
+{
+    printf("UDP 순번 예약 저장이 안 되면 한 시간 묶음은 LTE 를 안 켜고 건너뜀 (12/7 검수 2차 A3)\n");
+    uint8_t key[32];
+    for (int i = 0; i < 32; i++) {
+        key[i] = (uint8_t)(0x2D ^ (i * 3));
+    }
+    sq_boot();
+    memset(&S2, 0, sizeof(S2));
+    S2.base = S2.next = A.counter.report_seq;
+    S2.ack_on = true;
+    s2_active = true;
+    gmudp_derive(key, &FL.udp_keys);
+    (void)app_set_lte_udp(&A, "udp.example.com", 8092, key);
+    app_set_lte_hourly(&A, true);
+    FL.body_cb = s2_reply;
+    FL.body_ctx = &S2;
+    B.udp_ctr_fail_logs = 0;
+    sq_run(4 * 60);                                 /* 링에 기록이 쌓임 · 첫 묶음(5분) 전 */
+    const uint32_t starts0 = A.lte_link_starts;
+    const int presses0 = FL.presses;
+    C.stuck_program = 1000000;                      /* 플래시에 안 써짐 */
+    sq_run(3 * 60);
+    ok("예약 저장 실패 · 쓸 순번 없음 → 이번 묶음 건너뜀 (셈) · LTE 안 켬", A.hb_skips == 1u && A.hb_sessions == 0u &&
+       A.lte_link_starts == starts0 && FL.presses == presses0 && !FL.on && !lte_busy(&LT) && A.udp_ctr_failing &&
+       A.udp_ctr_save_fails == 1u && B.udp_ctr_fail_logs == 1);
+    sq_run(60 * 60);
+    ok("다음 시간도 저장이 안 되면 또 건너뜀 (시간에 한 번만 저장해 봄) · 실패 로그는 한 번", A.hb_skips == 2u && A.hb_sessions == 0u &&
+       A.lte_link_starts == starts0 && A.udp_ctr_save_fails == 2u && !FL.on && B.udp_ctr_fail_logs == 1);
+    C.stuck_program = 0;
+    sq_run(60 * 60);
+    ok("저장이 되면 다음 시간에 예약 · 켜서 보냄 · 닫고 끔", A.hb_sessions == 1u && A.hb_ok == 1u && A.hb_skips == 2u && !A.udp_ctr_failing &&
+       A.udp_ctr_saves == 1u && S2.lte_n >= 1 && !FL.on && !lte_busy(&LT));
+    s2_off();
+
+    printf("HTTPS 길은 그대로: 플래시가 안 써져도 한 시간 묶음은 켬\n");
+    sq_boot();
+    s2_hourly();
+    sq_run(4 * 60);
+    C.stuck_program = 1000000;
+    sq_run(4 * 60);
+    ok("HTTPS: 건너뛰지 않고 켬", A.hb_sessions == 1u && A.hb_skips == 0u && A.lte_link_starts >= 1u);
+    C.stuck_program = 0;
+    sq_run(5 * 60);
+    s2_off();
 }
 
 int main(int argc, char **argv)
@@ -3913,6 +4352,35 @@ int main(int argc, char **argv)
             ok("LTE 닫고 끔 · 10 s 간격", !lte_busy(&LT) && !FL.on && ota_ms == 10000u);
         }
         (void)took;
+
+        printf("원격 갱신을 UDP 길로 (12/7): 같은 320줄 — 대답이 조각 2개(16줄)씩 암호화 · 서명한 패킷으로\n");
+        ota_fresh(320, NEW, RUN);
+        {
+            uint8_t ukey[32];
+            for (int i = 0; i < 32; i++) {
+                ukey[i] = (uint8_t)(0xA7 ^ (i * 29));
+            }
+            gmudp_derive(ukey, &FL.udp_keys);
+            ok("UDP 보낼 곳 넣기", app_set_lte_udp(&A, "udp.example.com", 8092, ukey) && LT.udp);
+            ota_offer(cmd, NEW, SV.size, 2);
+            ok("시작", app_downlink(&A, APP_CFG_PORT, cmd, 9));
+            for (int g = 0; g < 200 && !lte_link_up(&LT); g++) {
+                ota_tick(true);
+            }
+            const uint32_t t0 = B.now;
+            took = ota_until(OTA_VERIFY, 3000);
+            printf("       (%u s · 달라고 %lu번 · 깨진 줄 %lu · 패킷 올림 %d개 %ld B · 내림 %ld B · 버린 패킷 %lu)\n", (unsigned)(B.now - t0),
+                   (unsigned long)OT.reqs, (unsigned long)OT.bad_lines, FL.udp_got, FL.udp_up_bytes, FL.udp_dn_bytes, (unsigned long)LT.udp_bad);
+            ok("다 받음 · 깨진 줄 없음 (패킷째 오므로 줄이 안 끊김) · TLS 안 씀", OT.state == OTA_VERIFY && OT.bad_lines == 0u && FL.sslopen_cmds == 0 &&
+               FL.udpopen_cmds >= 1 && LT.udp_bad == 0u);
+            ok("HTTPS 보다 안 느림 (16줄 묶음 하나에 12 s 안쪽)", B.now - t0 <= 20u * 12u);
+            took = ota_until(OTA_READY, 60);
+            ota_run(20);
+            ok("검사 · 은행 바꾸기 · 받은 파일이 같음", OF.activates == 1 && memcmp(OF.mem, SV.file, SV.size) == 0);
+            ota_run(90);
+            ok("LTE 닫고 끔", !lte_busy(&LT) && !FL.on);
+            (void)took;
+        }
     }
 
     printf("받은 순번 알림 없이 (받음 없음 동작, 12/1): 송신 끝 = 보냄 · 7일 안에서 다시 보냄 · 시간당 120개\n");
@@ -4139,6 +4607,10 @@ int main(int argc, char **argv)
     test_ota_c();
     test_rejoin_timesync();
     test_lte_mode_fail();
+    test_udp_hourly();
+    test_udp_ctr();
+    test_udp_boot_totals();
+    test_udp_hourly_ctr_fail();
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
     if (g_vec != NULL) {

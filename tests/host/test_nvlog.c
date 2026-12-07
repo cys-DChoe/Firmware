@@ -33,6 +33,7 @@ static counter_t ctr(uint32_t i)
     c.unix_s = 1794819600u + 60u * i;
     c.evt_seq = (uint16_t)(65534u + i);      /* 12/1 이벤트 순번 */
     c.leak_start_s = 1794810000u + i;
+    c.udp_ctr = 0xFFFFFF00u + i;             /* 12/7 UDP 순번 예약 끝 */
     return c;
 }
 
@@ -41,7 +42,7 @@ static bool same_ctr(const counter_t *a, const counter_t *b)
     return a->total_nm3 == b->total_nm3 && a->total_m3 == b->total_m3 && a->ring_next_seq == b->ring_next_seq &&
            a->report_seq == b->report_seq && a->vent_minutes == b->vent_minutes && a->depletions == b->depletions &&
            a->events == b->events && a->unix_s == b->unix_s && a->evt_seq == b->evt_seq &&
-           a->leak_start_s == b->leak_start_s;
+           a->leak_start_s == b->leak_start_s && a->udp_ctr == b->udp_ctr;
 }
 
 /* ---------- 가짜 내장 EDATA: 섹터 6 KB, 16비트 단위, 안 쓴 칸 읽으면 ECC 오류(NMI) 수를 셈, 덮어쓰기 감시 ---------- */
@@ -191,15 +192,34 @@ int main(void)
     {
         counter_t x = ctr(5), o;
         uint8_t full[PERSIST_COUNTER_LEN];
-        ok("49 B", counter_pack(&x, full) == 49u);
+        ok("53 B", counter_pack(&x, full) == 53u);
         nvlog_t lo;
         nvlog_mount(&lo, &OPS, PERSIST_COUNTER_BASE);
         nvlog_save(&lo, full, 43);
         ok("이벤트 순번 · 누설 시작은 0, 나머지는 그대로", counter_load(&lo, &o) == NVLOG_OK && o.evt_seq == 0u &&
                                                            o.leak_start_s == 0u && o.total_nm3 == x.total_nm3 &&
-                                                           o.events == x.events && o.unix_s == x.unix_s);
+                                                           o.events == x.events && o.unix_s == x.unix_s && o.udp_ctr == 0u);
         counter_save(&lo, &x);
         ok("새 판으로 저장하면 이어짐", counter_load(&lo, &o) == NVLOG_OK && same_ctr(&o, &x));
+    }
+
+    printf("옛 판(49 B, UDP 순번 없음) 계수도 읽힘 (12/7)\n");
+    {
+        counter_t x = ctr(7), o;
+        uint8_t full[PERSIST_COUNTER_LEN];
+        counter_pack(&x, full);
+        ok("UDP 순번은 49번째 바이트부터 (작은 쪽 먼저)",
+           full[49] == (uint8_t)x.udp_ctr && full[52] == (uint8_t)(x.udp_ctr >> 24));
+        nvlog_t lo;
+        nvlog_mount(&lo, &OPS, PERSIST_COUNTER_BASE);
+        nvlog_save(&lo, full, 49);
+        ok("UDP 순번은 0, 이벤트 순번 · 누설 시작은 그대로", counter_load(&lo, &o) == NVLOG_OK && o.udp_ctr == 0u &&
+                                                               o.evt_seq == x.evt_seq && o.leak_start_s == x.leak_start_s &&
+                                                               o.total_nm3 == x.total_nm3);
+        counter_save(&lo, &x);
+        ok("새 판으로 저장하면 UDP 순번도 남음", counter_load(&lo, &o) == NVLOG_OK && same_ctr(&o, &x) &&
+                                                  o.udp_ctr == x.udp_ctr);
+        ok("53 B 는 한 칸(54 B)에 들어감", PERSIST_COUNTER_LEN <= NVLOG_MAX_DATA);
     }
 
     printf("교정값 칸 (11/24) — 40 B(12/3 셀 문턱 +6 B) · 형식 1 · 외부 플래시 자리\n");
