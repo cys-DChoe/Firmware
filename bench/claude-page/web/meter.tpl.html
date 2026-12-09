@@ -634,7 +634,13 @@ function meterApp(P, cfg) {
   const state = { mcp: null, db: null, viewer: false, canWrite: true, recvAge: null,
     dev: null,                 /* {eui, name, min[], live[], lte, lte_hist[]} — 가장 최근에 보고한 계량기 하나 */
     liveMode: null, series: emptySeries(), last: null, sel: savedSel, view: { follow: true, span: 180000 }, hover: null, drag: null, geo: null, bgeo: null,
-    pubAt: 0, pubT: 0, pubOff: false, shared: null };
+    pubAt: 0, pubT: 0, pubOff: false, shared: null,
+    srcAt: 0, srcWarn: false }; /* srcAt: 마지막으로 새 값을 받은 때 — 주인 화면은 서버 읽기 성공, 공유 화면은 맥 화면이 올린 때(pub) */
+
+  /* 값줄기가 멈췄으면(맥 화면이 닫힘 · 서버 못 읽음) 끊김 · 멈춤은 '지금' 말고 마지막으로 받은 때 기준으로 셈 (12/9) */
+  const SRC_STALE_MS = 180000;
+  const srcStale = () => state.srcAt > 0 && Date.now() - state.srcAt > SRC_STALE_MS;
+  const refNow = () => (srcStale() ? state.srcAt : Date.now());
 
   const z2 = (v, n = 2) => String(v).padStart(n, "0");
   const fmtTime = (ms) => new Date(ms).toLocaleTimeString("ko-KR", { hour12: false });
@@ -1135,7 +1141,7 @@ function meterApp(P, cfg) {
     const v = state.dev, conn = $("lo-conn");
     const Lm = v && v.min.length ? v.min[v.min.length - 1] : null;
     if (!Lm) { conn.dataset.state = "offline"; conn.textContent = "1분 보고 없음"; return; }
-    const age = Date.now() - Lm.rx_ms, stale = age > 150000;
+    const age = refNow() - Lm.rx_ms, stale = age > 150000;
     $("lo-name").textContent = v.name;
     conn.dataset.state = stale ? "stale" : "live";
     conn.textContent = (stale ? "멈춤 · 마지막 " : "받는 중 · ") + fmtTime(Lm.rx_ms);
@@ -1367,7 +1373,7 @@ function meterApp(P, cfg) {
       }
     }
     if (!nLt) { conn.dataset.state = "offline"; conn.textContent = "LTE 로 온 보고 없음"; }
-    else if (Date.now() - lastLt.lte_ms > 30000) { conn.dataset.state = "stale"; conn.textContent = "LTE 멈춤 · 마지막 " + fmtTime(lastLt.lte_ms); }
+    else if (refNow() - lastLt.lte_ms > 30000) { conn.dataset.state = "stale"; conn.textContent = "LTE 멈춤 · 마지막 " + fmtTime(lastLt.lte_ms); }
     else { conn.dataset.state = "live"; conn.textContent = "두 길로 받는 중"; }
   }
 
@@ -1442,7 +1448,7 @@ function meterApp(P, cfg) {
   function renderEndu() {
     const x = enTrack(), conn = $("en-conn");
     if (!x) return;
-    const { tr, full } = x, now = Date.now(), start = tr.start_ms || now, P = tr.paths || {};
+    const { tr, full } = x, now = refNow(), start = tr.start_ms || now, P = tr.paths || {};
     $("en-start").textContent = fmtDT(start).slice(0, -3);
     $("en-elapsed").textContent = dur(now - start) + " 지남" + (full ? "" : " (최근 4시간만)");
     const b = Array.isArray(tr.batt) ? tr.batt : [];
@@ -1481,6 +1487,7 @@ function meterApp(P, cfg) {
     /* 읽는 법: 무엇이 먼저 끊겼고 그때 셀이 몇 V 였는지 */
     const rd = $("en-read"), msg = [];
     const mvAt = (k) => P[k] && typeof P[k].mv === "number" ? (P[k].mv / 1000).toFixed(2) + " V" : "셀 모름";
+    if (srcStale()) msg.push("<b>이 화면 값이 " + fmtTime(state.srcAt) + " 에 멈춤</b> — " + (state.viewer ? "맥 화면이 공유 값을 안 올림" : "맥 서버를 못 읽음") + ". 아래는 그때 기준이고, 그 뒤 계량기 상태는 모름.");
     if (deadOf.mcu) msg.push("<b>모든 길이 끊김</b> — 마지막 셀 " + mvAt("mcu") + ". 3.25 V 아래면 펌웨어가 쉬러 간 것일 수 있음(3.45 V 위로 오르면 다시 보고). 그보다 높은데 끊겼으면 MCU 나 전원 쪽을 볼 것.");
     else {
       if (deadOf.lte) msg.push("<b>LTE 만 끊김</b> — 마지막 셀 " + mvAt("lte") + ". 3.30 V 아래면 펌웨어가 LTE 를 안 켬 · EG915U 최저 3.3 V.");
@@ -1500,7 +1507,8 @@ function meterApp(P, cfg) {
         et.append(row);
       }
     } else if (!full) { et.innerHTML = '<tr><td class="empty" colspan="3">사건 기록은 맥 페이지 서버를 다시 켠 뒤부터 보임 (Claude 앱 다시 켜기)</td></tr>'; }
-    if (deadOf.mcu) { conn.dataset.state = "error"; conn.textContent = "모두 끊김"; }
+    if (srcStale()) { conn.dataset.state = "stale"; conn.textContent = (state.viewer ? "맥 화면 멈춤 · " : "서버 못 읽음 · ") + fmtTime(state.srcAt); }
+    else if (deadOf.mcu) { conn.dataset.state = "error"; conn.textContent = "모두 끊김"; }
     else if (deadOf.lte || deadOf.lora) { conn.dataset.state = "stale"; conn.textContent = (deadOf.lte ? "LTE" : "LoRa") + " 끊김"; }
     else { conn.dataset.state = "live"; conn.textContent = "시험 중 · " + dur(now - start); }
   }
@@ -1510,9 +1518,18 @@ function meterApp(P, cfg) {
     const v = state.dev, t = newestT();
     if (!v) { $("src-sub").textContent = cfg.label + " · " + (state.viewer ? "공유 값을 기다리는 중" : "이 판의 계량기 보고가 아직 없음 (기기 이름에 " + cfg.key.replace("_", "-") + " 이 들어가야 함)"); return; }
     $("src-sub").textContent = cfg.label + " · 계량기 " + v.name + (state.liveMode ? " · 5초 빠른 보고 (시험 빌드)" : " · 1분 보고") + (state.viewer ? " · 공유 값" : "");
-    const age = Date.now() - t, lim = state.liveMode ? 30000 : 150000;
-    if (age > lim) setConn("stale", "멈춤 · 마지막 " + fmtTime(t));
-    else setConn("live", (state.liveMode ? "5초 보고 " : "1분 보고 ") + fmtTime(t));
+    const age = refNow() - t, lim = state.liveMode ? 30000 : 150000;
+    if (srcStale()) {
+      setConn("stale", (state.viewer ? "맥 화면 멈춤" : "서버 못 읽음") + " · " + fmtTime(state.srcAt));
+      banner(state.viewer
+        ? { tone: "warn", title: "맥 화면이 공유 값을 안 올림 · " + fmtTime(state.srcAt) + " 에 멈춤", hint: "이 화면의 값은 맥 Claude 앱에 열린 이 페이지가 올려 줌. 맥 앱에서 이 페이지가 닫히면 여기서 멈춤 — 계량기가 끊긴 게 아님. 끊김 · 멈춤 표시는 " + fmtTime(state.srcAt) + " 기준. 맥 Claude 앱에서 이 페이지를 열면 다시 올라옴." }
+        : { tone: "warn", title: "계량기 서버를 " + dur(Date.now() - state.srcAt) + "째 못 읽음", hint: "맥 서버(gasmeter-lora)에 닿지 않음. 끊김 · 멈춤 표시는 마지막으로 읽은 " + fmtTime(state.srcAt) + " 기준. Claude 앱을 다시 켜 볼 것." });
+      state.srcWarn = true;
+    } else {
+      if (state.srcWarn) { state.srcWarn = false; banner(null); }
+      if (age > lim) setConn("stale", "멈춤 · 마지막 " + fmtTime(t));
+      else setConn("live", (state.liveMode ? "5초 보고 " : "1분 보고 ") + fmtTime(t));
+    }
     if (!state.viewer && state.recvAge !== null && state.recvAge > 600 && age > 600000)
       banner({ tone: "warn", title: "맥 수신기에 새 보고가 안 옴", hint: "수신기(lora_rx.py)가 " + Math.round(state.recvAge / 60) + "분째 새 보고를 못 받음. 계량기 전원 · 게이트웨이(172.30.1.95) · ChirpStack HTTP 연동을 확인." });
   }
@@ -1740,7 +1757,7 @@ function meterApp(P, cfg) {
     const v = state.dev;
     if (!v || !state.db || !state.canWrite || state.pubOff) return;
     const t = newestT(), now = Date.now();
-    if (t === state.pubT || now - state.pubAt < 10000) return;
+    if ((t === state.pubT && now - state.pubAt < 60000) || now - state.pubAt < 10000) return;   /* 새 값 없어도 1분마다 올림 — 공유 화면이 맥 화면이 살아 있는지 알게 (12/9) */
     state.pubT = t; state.pubAt = now;
     state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist, cal: v.cal, track: v.track || null, events: (v.events || []).slice(-30),
       batt_thr: v.batt_thr || null, batt_thr_want: v.batt_thr_want || null, batt_thr_done: v.batt_thr_done || null, batt_thr_file: v.batt_thr_file || null } } })
@@ -1750,6 +1767,7 @@ function meterApp(P, cfg) {
     state.db.doc(SHARED_DOC).onSnapshot((snap) => {
       if (!state.viewer || !snap.exists) return;
       const d = snap.data();
+      if (d && typeof d.pub === "number") state.srcAt = d.pub;
       if (d && takeDevices(d.devices)) { renderAll(); }
     }, () => { /* 무시 */ });
   }
@@ -1764,6 +1782,7 @@ function meterApp(P, cfg) {
   /* 껍데기가 get_meter 를 읽을 때마다 */
   function onPayload(p) {
     if (state.viewer) return;
+    state.srcAt = Date.now();
     state.recvAge = p.receiver && typeof p.receiver.age_s === "number" ? p.receiver.age_s : null;
     takeDevices(p.devices);
     if (!p.receiver || !p.receiver.ok) banner({ tone: "warn", title: "맥 수신기 기록이 없음", hint: "수신기(lora_rx.py, launchd com.samton.bench.lora)가 안 돌거나 아직 받은 보고가 없음." });
