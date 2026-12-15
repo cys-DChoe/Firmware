@@ -8,5 +8,6 @@
 #define BOARD_HAS_DS18B20   1   /* PB13 오픈 드레인, 존재 펄스 없으면 "없음" */
 #define BOARD_HAS_BARO      1   /* J_BME 에 BMP280 · BME280 모듈 — 못 재면 LED 빨강 2번 */
 #define BOARD_PA9_GND       1   /* PA9 를 출력으로 쓰면 단락 — 펌웨어는 켤 때 풀업 입력으로 한 번 읽어 판 확인만 함(board_check.h, 읽은 뒤 아날로그) */
+#define BOARD_NEEDS_OWN_SECRETS 1 /* 기기 키는 boards/pcb3_3/secrets.h (12/15, DevEUI 5f6d85a430cfc92a) — 없으면 빌드 멈춤(main.c) */
 
 #include "pins.h"

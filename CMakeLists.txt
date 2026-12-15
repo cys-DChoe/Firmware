@@ -152,6 +152,11 @@ function(add_gasmeter BOARD BOARD_ID)
   set(B gasmeter_${BOARD})
   add_executable(${T} ${GASMETER_SOURCES})
   target_compile_definitions(${T} PRIVATE STM32H563xx USE_HAL_DRIVER OTA_BOARD_ID=${BOARD_ID})
+  # 판마다 다른 기기 키 (12/15): boards/<판>/secrets.h 가 있으면 그 판은 그걸 씀(include 경로가 Core/Inc 보다 앞) — 저장소엔 안 올라감.
+  # 정의가 바뀌어 그 판 오브젝트가 다시 컴파일되므로, 옛 Core/Inc/secrets.h 로 만든 오브젝트가 남지 않음
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD}/secrets.h)
+    target_compile_definitions(${T} PRIVATE BOARD_OWN_SECRETS=1)
+  endif()
   if(OTA_ENABLE)
     target_compile_definitions(${T} PRIVATE OTA_ENABLE)
     target_sources(${T} PRIVATE ${HAL_OTA_SOURCES})

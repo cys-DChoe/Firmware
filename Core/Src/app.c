@@ -704,6 +704,35 @@ static void on_lte_line(void *ctx, const char *line)
         }
         return;
     }
+    if (line[0] == 'T') {
+        /* 서버 시각 "T,<Unix 초 8 hex>,<CRC-16 4 hex>" — CRC = ota_crc16(4 B 큰 쪽 먼저). LoRa 가 없어도 시계를 맞추려고 (12/15).
+         * 서버는 기기 시각이 2분 넘게 어긋났을 때만 실음. 2026 년 앞 값은 버림. 여기선 적어만 두고 app_step 첫머리에서 맞춤 */
+        if (strlen(line) != 15u || line[10] != ',') {
+            return;
+        }
+        uint32_t v = 0u, c = 0u;
+        for (int i = 0; i < 8; i++) {
+            const int h = hexv(line[2 + i]);
+            if (h < 0) {
+                return;
+            }
+            v = v << 4 | (uint32_t)h;
+        }
+        for (int i = 0; i < 4; i++) {
+            const int h = hexv(line[11 + i]);
+            if (h < 0) {
+                return;
+            }
+            c = c << 4 | (uint32_t)h;
+        }
+        const uint8_t b[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
+        if (c == ota_crc16(b, 4u) && v >= APP_TIME_SANE_S) {
+            a->lte_time_t = v;
+            a->lte_time_up = a->up_s;
+            a->lte_time_pending = true;
+        }
+        return;
+    }
     if (line[0] == 'A') {
         /* 받은 순번 알림 "A,<SSSS>,<CRC-16 4 hex>" — CRC = ota_crc16(순번 2 B 큰 쪽 먼저). 끊긴 줄 토막 · 틀린 CRC 는 버림 (12/1) */
         if (strlen(line) != 11u || line[6] != ',') {
@@ -1748,27 +1777,14 @@ static bool evt_work(app_t *a, uint32_t now)
     return false;
 }
 
-/* 망 시각으로 RTC 맞추기. 맞추면 true (그때 now 가 바뀜) */
-static void time_sync(app_t *a, uint32_t now)
+/* 시각 t 로 RTC 를 맞추고 기다림 기준을 같이 옮김 — LoRa(망 시각) · LTE(서버 대답 "T," 줄, 12/15) 둘 다 이걸 씀. 맞춘 것으로 치면 true */
+static bool time_apply(app_t *a, uint32_t now, uint32_t t, const char *src)
 {
-    if (a->hw.set_time == NULL || (a->time_synced && (int32_t)(now - a->next_timesync_s) < 0)) {
-        return;
-    }
-    if (!a->timereq_on) {
-        if (rak_time_request(a->rak, true) == RAK_OK) {
-            a->timereq_on = true;           /* 다음 송신에 실려 나감 */
-        }
-        return;
-    }
-    uint32_t t;
-    if (rak_get_time(a->rak, &t) != RAK_OK) {
-        return;                             /* 아직 답이 안 옴 — 다음 송신 뒤 다시 */
-    }
     const int32_t diff = (int32_t)(t - now);
     const bool step = diff > APP_TIME_STEP_S || diff < -APP_TIME_STEP_S;
     if (step && !a->hw.set_time(a->hw.ctx, t)) {
         say(a, "시계 맞춤: RTC 쓰기 실패 — 다음 송신 뒤 다시");
-        return;                             /* 맞춘 것으로 안 침 — 전엔 '맞춤'으로 쳐 하루 뒤까지 안 맞춤 (12/3 검수 4번) */
+        return false;                             /* 맞춘 것으로 안 침 — 전엔 '맞춤'으로 쳐 하루 뒤까지 안 맞춤 (12/3 검수 4번) */
     }
     if (step) {
         /* 시계가 뛴 만큼 기준도 옮겨서 큰 간격을 적산하지 않게.
@@ -1798,12 +1814,34 @@ static void time_sync(app_t *a, uint32_t now)
             a->live_seq = (uint16_t)(t / APP_LIVE_MIN_S);
         }
         char m[48];
-        snprintf(m, sizeof(m), "시계 맞춤: %ld 초", (long)diff);
+        snprintf(m, sizeof(m), "시계 맞춤(%s): %ld 초", src, (long)diff);
         say(a, m);
     }
     a->time_synced = true;
     a->time_syncs++;
     a->next_timesync_s = t + APP_TIMESYNC_S;
+    return true;
+}
+
+/* 망 시각으로 RTC 맞추기. 맞추면 true (그때 now 가 바뀜) */
+static void time_sync(app_t *a, uint32_t now)
+{
+    if (a->hw.set_time == NULL || (a->time_synced && (int32_t)(now - a->next_timesync_s) < 0)) {
+        return;
+    }
+    if (!a->timereq_on) {
+        if (rak_time_request(a->rak, true) == RAK_OK) {
+            a->timereq_on = true;           /* 다음 송신에 실려 나감 */
+        }
+        return;
+    }
+    uint32_t t;
+    if (rak_get_time(a->rak, &t) != RAK_OK) {
+        return;                             /* 아직 답이 안 옴 — 다음 송신 뒤 다시 */
+    }
+    if (!time_apply(a, now, t, "LoRa")) {
+        return;
+    }
     if (rak_time_request(a->rak, false) == RAK_OK) {
         a->timereq_on = false;              /* 매 송신마다 물어 보지 않게 */
     }
@@ -2471,6 +2509,13 @@ static void probe_watch(app_t *a, bool ok)
 
 uint32_t app_step(app_t *a)
 {
+    if (a->lte_time_pending) {
+        /* 서버 대답으로 받은 시각 (on_lte_line) — 받은 뒤 흐른 초를 더해 맞춤. 맞추면 last_s 등도 같이 옮겨져 아래 dt 가 안 뜀 */
+        a->lte_time_pending = false;
+        if (a->hw.set_time != NULL && a->started) {
+            (void)time_apply(a, a->hw.now_s(a->hw.ctx), a->lte_time_t + (a->up_s - a->lte_time_up), "LTE");
+        }
+    }
     const uint32_t now = a->hw.now_s(a->hw.ctx);
     if (!a->started) {
         a->started = true;

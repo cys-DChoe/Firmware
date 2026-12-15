@@ -138,6 +138,8 @@ CSV_HEAD = ["rx_time", "dev_eui", "name", "fcnt", "seq", "unix_s", "total_nm3", 
 _lock = threading.Lock()
 _lte_src = {}  # LTE 요청이 어디서 왔나: 바깥 IP → [처음 ms, 마지막 ms, 수, 나라] (터널이 붙이는 CF-Connecting-IP · CF-IPCountry) — 최근 LTE_SRC_MAX 개
 _devices = {}  # dev_eui → {name, last, recent[], counts, cal, joined_ms, rx_total}
+# ChirpStack 에 없는 기기(LTE 로만 보고)의 이름 (12/15) — ChirpStack deviceName 이 오면 그게 우선. 페이지 탭은 이름으로 고름(pcb3-3 → PCB3_3 탭)
+LOCAL_NAMES = {"5f6d85a430cfc92a": "gasmeter-pcb3-3-01"}
 _ota_offers = {"key": None, "map": {}}   # offer.json 을 읽어 둔 것 (key = 파일 시각 · 크기 — 바뀌면 다시 읽음)
 _ota_files = {}   # 파일 이름 → (파일 시각 · 크기, 내용 또는 None, 꼬리를 푼 것)
 _ota_dev = {}     # 기기 → {offer_ms, req_ms, hold: [판, ms], fails: {판: 수}, st: 마지막 상태 보고, say: {…}, pct10}
@@ -1061,6 +1063,30 @@ def lte_reply_body(lines):
     return "".join(r + "\n" for r in lines if len(r) <= OTA_LINE_MAX).encode("ascii")
 
 
+# 서버 시각 "T,<Unix 초 8 hex>,<CRC-16>" (12/15): LoRa 가 없으면 계량기가 시계를 못 맞춰 기록 시각이 2000 년으로 찍힘(TIME_UNSYNCED).
+# 대답에 이 줄을 실어 LTE 로도 맞추게 함 — 1분 보고에 TIME_UNSYNCED 가 있으면 10분에 한 번, 아니어도 하루에 한 번(시계 밀림).
+# 계량기는 2초 넘게 어긋날 때만 RTC 를 고침. 줄에 기기 표시가 없어 POST 에 기기가 하나일 때만 실음 (A 줄과 같음)
+TIME_LINE_GAP_MS = 10 * 60 * 1000
+TIME_LINE_DAY_MS = 24 * 3600 * 1000
+_time_sent = {}   # dev_eui → 마지막으로 T 줄을 실은 ms
+
+
+def time_line(now_ms):
+    s = int(now_ms // 1000) & 0xFFFFFFFF
+    return "T,%08X,%04X" % (s, ota_srv.crc16(s.to_bytes(4, "big")))
+
+
+def _time_lte_reply(euis, unsynced, replies, now_ms):
+    """대답에 T 줄을 실을지 정하고 실음 (C 줄 바로 뒤, 없으면 맨 앞 — 뒤에 오는 A 줄이 그 앞에 끼어듦). 잠금 밖에서 불러도 됨(딕셔너리 한 칸)."""
+    if len(euis) != 1:
+        return
+    eui = euis[0]
+    last = _time_sent.get(eui, 0)
+    if (eui in unsynced and now_ms - last >= TIME_LINE_GAP_MS) or now_ms - last >= TIME_LINE_DAY_MS:
+        replies.insert(1 if replies and replies[0].startswith("C,") else 0, time_line(now_ms))
+        _time_sent[eui] = now_ms
+
+
 def handle_lte(text, now_ms=None, bad=None):
     """LTE 로 온 본문: 한 줄에 '<DevEUI 16진>,<포트>,<보고 16진>' (여러 줄 가능 — 나중에 묶어 보낼 때). 이벤트 기록은 '<DevEUI>,9,<40 hex>'.
     (받은 줄 수, 대답 본문에 실을 줄들)을 돌려줌 — 실을 줄 차례는 원격 갱신 · 문턱 명령 "C,…" → 받은 순번 "A,…" → 갱신 줄 "F,…" (없으면 빈 목록).
@@ -1070,6 +1096,7 @@ def handle_lte(text, now_ms=None, bad=None):
     n = 0
     replies, euis = [], []
     acks = []    # 1분 보고가 실린 기기 (받은 순번 알림)
+    unsynced = set()   # 시계 안 맞음 표시가 있는 1분 보고를 보낸 기기 (T 줄, 12/15)
     for i, line in enumerate(text.splitlines()):
         line = line.strip()
         if not line:
@@ -1079,7 +1106,7 @@ def handle_lte(text, now_ms=None, bad=None):
             if len(parts) != 3 or not _eui_ok(parts[0]):
                 raise ValueError("줄 형식이 '<DevEUI>,<포트>,<16진>' 이 아님")
             eui, port, hx = parts[0].lower(), int(parts[1]), bytes.fromhex(parts[2])
-            name = (_devices.get(eui) or {}).get("name") or eui
+            name = (_devices.get(eui) or {}).get("name") or LOCAL_NAMES.get(eui) or eui
             handle_event("up", {"deviceInfo": {"devEui": eui, "deviceName": name}, "fPort": port,
                                 "data": base64.b64encode(hx).decode()}, now_ms=now_ms, via="lte", replies=replies)
         except Exception as e:
@@ -1092,6 +1119,12 @@ def handle_lte(text, now_ms=None, bad=None):
             euis.append(eui)
         if port == 1 and eui not in acks:
             acks.append(eui)
+        if port == 1 and eui not in unsynced:
+            try:
+                if "TIME_UNSYNCED" in (report_decode.decode(hx).get("flag_names") or []):
+                    unsynced.add(eui)
+            except Exception:
+                pass
     with _lock:
         for eui in euis:
             try:
@@ -1103,6 +1136,7 @@ def handle_lte(text, now_ms=None, bad=None):
                 c = _thr_line(eui, now_ms)   # 셀 문턱 (12/3) — 계량기는 명령 줄을 한 번에 하나만 받음, 갱신이 먼저
             if c:
                 replies.insert(0, c)   # 명령 줄을 맨 앞에 (대답 첫 토막에 들어가게)
+    _time_lte_reply(euis, unsynced, replies, now_ms)   # 서버 시각 "T,…" (12/15)
     _ack_lte_reply(acks, replies, now_ms)   # 받은 순번 "A,…" (12/1 유섭님)
     return n, replies
 
@@ -1431,7 +1465,7 @@ def handle_event(event, body, now_ms=None, via="lora", replies=None):
     if not _eui_ok(eui):
         raise ValueError("devEui 가 없음")
     eui = eui.lower()
-    name = str(_pick(info, "deviceName", "device_name") or eui)[:64]
+    name = str(_pick(info, "deviceName", "device_name") or LOCAL_NAMES.get(eui) or eui)[:64]
     with _lock:
         dev = _devices.setdefault(eui, {"name": name, "last": None, "recent": [], "counts": None, "cal": None, "joined_ms": None, "rx_total": 0})
         dev["name"] = name

@@ -27,6 +27,9 @@
 #if __has_include("secrets.h")
 #include "secrets.h"
 #endif
+#if defined(BOARD_NEEDS_OWN_SECRETS) && BOARD_NEEDS_OWN_SECRETS && !defined(BOARD_OWN_SECRETS)
+#error "이 판은 boards/<판>/secrets.h 가 있어야 함 — 없으면 다른 판(PCB3_2)의 DevEUI · UDP 키로 구워져 서버에서 두 판이 섞임 (12/15)"
+#endif
 
 #define FW_NAME "0.4.0"              /* 11/24: 보고 v2(28 B) · 링 칸 64 B · SDP810 · DS18B20 */
 /* 판 번호 FW_VERSION (32비트) — CMakeLists.txt 가 넘김: 기본은 cmake 를 돌린 때의 UTC Unix 초, -DFW_VERSION=0x… 로 정할 수 있음.

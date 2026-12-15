@@ -1066,6 +1066,8 @@ typedef struct {
     uint16_t lte_seq[SQ_MAX];   /* LTE 로 받은 순번 (온 차례) */
     int lte_n, posts, max_lines, other;
     int p9;                     /* LTE 로 받은 포트 9(이벤트) 줄 */
+    uint32_t t_line;            /* 0 이 아니면 대답에 서버 시각 "T,…" 도 실음 (12/15) */
+    bool t_bad;                 /* T 줄 CRC 를 틀리게 */
 } srv2_t;
 static srv2_t S2;
 static bool s2_active;
@@ -1107,12 +1109,20 @@ static int s2_reply(void *ctx, const char *req, char *out, int cap)
     if (lines > S2.max_lines) {
         S2.max_lines = lines;
     }
+    int n;
     if (!S2.ack_on || S2.next == S2.base) {
-        return snprintf(out, (size_t)cap, "ok\n");
+        n = snprintf(out, (size_t)cap, "ok\n");
+    } else {
+        const uint16_t a = (uint16_t)(S2.next - 1u);
+        const uint8_t b[2] = {(uint8_t)(a >> 8), (uint8_t)a};
+        n = snprintf(out, (size_t)cap, "A,%04X,%04X\n", (unsigned)a, (unsigned)(ota_crc16(b, 2) ^ (S2.bad_crc ? 1u : 0u)));
     }
-    const uint16_t a = (uint16_t)(S2.next - 1u);
-    const uint8_t b[2] = {(uint8_t)(a >> 8), (uint8_t)a};
-    return snprintf(out, (size_t)cap, "A,%04X,%04X\n", (unsigned)a, (unsigned)(ota_crc16(b, 2) ^ (S2.bad_crc ? 1u : 0u)));
+    if (S2.t_line != 0u && n > 0 && n < cap) {
+        const uint32_t t = S2.t_line;
+        const uint8_t b[4] = {(uint8_t)(t >> 24), (uint8_t)(t >> 16), (uint8_t)(t >> 8), (uint8_t)t};
+        n += snprintf(out + n, (size_t)(cap - n), "T,%08X,%04X\n", (unsigned)t, (unsigned)(ota_crc16(b, 4) ^ (S2.t_bad ? 1u : 0u)));
+    }
+    return n;
 }
 
 static void sq_tick(void)
@@ -1522,6 +1532,34 @@ static void test_rejoin_timesync(void)
         sq_run(5 * 60);
         ok("쓰기가 되면 다음 송신 뒤 맞춤", A.time_synced && B.now >= real);
     }
+}
+
+/* 서버 대답의 "T," 줄로 시계 맞춤 — LoRa 시각 없이 (12/15) */
+static void test_lte_timesync(void)
+{
+    printf("LTE 대답 T 줄로 시계 맞춤 (12/15)\n");
+    sq_boot();
+    s2_hourly();
+    A.time_synced = false;
+    S2.t_line = B.now + 7200u;
+    S2.t_bad = true;
+    sq_run(8 * 60);
+    ok("CRC 틀린 T 줄은 버림 · 시계 그대로", A.hb_sessions == 1u && !A.time_synced && B.now < S2.t_line);
+    S2.t_bad = false;
+    S2.t_line = B.now + 3600u;
+    const uint32_t want = S2.t_line;
+    for (int g = 0; g < 4000 && !A.time_synced; g++) {
+        sq_tick();
+    }
+    ok("다음 묶음 대답의 T 줄로 맞춤 (2시간 안 기다리고 바로 · 받은 뒤 흐른 초 더함)", A.time_synced && B.now >= want && B.now < want + 120u &&
+       A.last_minute == B.now / 60u);
+    S2.t_line = 1700000000u;   /* 2023 — 2026 앞 값 */
+    A.time_synced = false;
+    const uint32_t before = B.now;
+    sq_run(61 * 60);
+    ok("2026 년 앞 시각은 안 받음", !A.time_synced && B.now >= before);
+    S2.t_line = 0u;
+    s2_off();
 }
 
 /* ---------- 원격 갱신 상태: OTA 끈 판 · 닿을 때까지 다시 올림 · 되돌린 판 거절 · 버린 표식 (12/1 검수 c-6 · 7 · 9 · 진단) ---------- */
@@ -4606,6 +4644,7 @@ int main(int argc, char **argv)
     test_ack_fix();
     test_ota_c();
     test_rejoin_timesync();
+    test_lte_timesync();
     test_lte_mode_fail();
     test_udp_hourly();
     test_udp_ctr();

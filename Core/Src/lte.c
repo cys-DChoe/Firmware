@@ -82,7 +82,7 @@ static void link_note(lte_t *l)
         l->pdp_lost = true;
     } else {
         char *h = strstr(l->line, "HTTP/1.");
-        if ((s[0] == 'F' || s[0] == 'C' || s[0] == 'A') && s[1] == ',' && l->on_line != NULL) {
+        if ((s[0] == 'F' || s[0] == 'C' || s[0] == 'A' || s[0] == 'T') && s[1] == ',' && l->on_line != NULL) {
             /* 서버가 본문에 실어 준 줄 (원격 갱신 줄 · 명령 · 받은 순번 알림 12/1). 본문 끝 줄에 줄바꿈이 없으면 다음 대답의 상태 줄이 그 줄 끝에
              * 붙어 옴 → 상태 줄은 떼고 넘김 (떼지 않으면 줄이 길이 틀림으로 버려지고, 아래에서 상태도 못 세어 30 s 뒤 다시 엶 — 12/1 검수) */
             const char keep = h != NULL ? *h : '\0';
@@ -1256,7 +1256,7 @@ static bool udp_packet(lte_t *l, const uint8_t *p, size_t len)
         for (size_t i = 2; i <= n; i++) {       /* 글 줄 (A · C · F) — HTTPS 길과 같이 넘김, 긴 줄은 칸만큼 잘림 */
             const char c = i < n ? (char)l->udp_pkt[i] : '\n';
             if (c == '\n') {
-                if (k >= 2u && (ln[0] == 'F' || ln[0] == 'C' || ln[0] == 'A') && ln[1] == ',') {
+                if (k >= 2u && (ln[0] == 'F' || ln[0] == 'C' || ln[0] == 'A' || ln[0] == 'T') && ln[1] == ',') {
                     ln[k] = '\0';
                     l->on_line(l->on_line_ctx, ln);
                 }

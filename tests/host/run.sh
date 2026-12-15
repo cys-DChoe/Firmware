@@ -130,3 +130,6 @@ fi
 echo "\n== 셀 전압 계산 · 배터리 없음 의심 판정"
 cc $CFLAGS -o "$OUT/test_batt" Core/Src/batt.c tests/host/test_batt.c
 "$OUT/test_batt"
+
+echo "\n== SUM (화덕 온도 기록계, sum/)"
+./sum/tests/host/run.sh

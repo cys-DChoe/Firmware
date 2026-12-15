@@ -60,6 +60,7 @@ def _load(name):
 
 ota_srv = _load("ota_srv")
 lora_rx = _load("lora_rx")
+lora_rx.TIME_LINE_DAY_MS = 10 ** 15   # 시각 줄 "T,…"(12/15)은 test_time.py 에서 — 여기 대답 비교엔 안 끼게
 assert os.path.dirname(os.path.abspath(lora_rx.__file__)) == SRV and lora_rx.ota_srv is ota_srv
 assert lora_rx.OTA_DIR == OTA_DIR and os.path.dirname(lora_rx.TOKEN_FILE) == SRV
 lora_rx.ACK_HOLD_MS = 0   # 처음 보는 기기에도 A 를 바로 (12/1 검수 c-1 의 3시간 기다림은 test_ack.py 에서 봄)

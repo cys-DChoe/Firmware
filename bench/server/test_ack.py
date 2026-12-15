@@ -53,6 +53,7 @@ def _load(name):
 ota_srv = _load("ota_srv")
 report_decode = _load("report_decode")
 lora_rx = _load("lora_rx")
+lora_rx.TIME_LINE_DAY_MS = 10 ** 15   # 시각 줄 "T,…"(12/15)은 test_time.py 에서 — 여기 대답 비교엔 안 끼게
 assert os.path.dirname(os.path.abspath(lora_rx.__file__)) == SRV and lora_rx.OTA_DIR == OTA_DIR
 HOLD_MS = getattr(lora_rx, "ACK_HOLD_MS", 3 * 3600 * 1000)
 lora_rx.ACK_HOLD_MS = 0   # 아래 옛 시험은 처음 보는 기기에도 A 를 바로 — 3시간 기다림(12/1 검수 c-1)은 test_hold_* 에서 되살려 봄

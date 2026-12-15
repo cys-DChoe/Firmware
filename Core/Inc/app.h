@@ -442,6 +442,9 @@ typedef struct {
     uint32_t rejoins, lc_fails; /* 망 답이 없어 다시 가입한 횟수 · 링크 확인 실패 (로그용) */
     bool time_synced;           /* 이번 켜짐 뒤 망 시각으로 맞춘 적 있음 */
     uint32_t next_timesync_s;
+    bool lte_time_pending;      /* 서버 대답 "T," 줄로 받은 시각이 있음 — 다음 app_step 첫머리에서 맞춤 (12/15, LoRa 없이도 시계 맞춤) */
+    uint32_t lte_time_t;        /* 그 시각 (Unix 초) */
+    uint32_t lte_time_up;       /* 받은 때의 up_s — 맞출 때까지 흐른 초를 더함 */
     uint32_t time_syncs;
     double dp_hist[APP_ZERO_SAMPLES];
     uint16_t dp_n, dp_head;
