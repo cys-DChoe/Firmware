@@ -48,7 +48,11 @@
 
 - 빌드 · 굽기: `./sum/build_sum.sh flash [기록 간격 초, 기본 60]` — DK Debug out(P20) ↔ SUM J1, 건전지 빼고 DK 전원.
 - 로그: `python3 sum/tools/rtt_dump.py` (RTT, 굽는 선 그대로. `all` 이면 고리 전체).
+- 전류 재기용: `./sum/build_sum.sh flash 60 nolog` (로그 · RTT 끔). 광고 간격은 `CONFIG_SUM_ADV_INTERVAL_MS`(실제 보드 1000 ms).
+- SWD 가 안 붙을 때: `./sum/tools/swd_wake.sh [reset]` — 잠든 보드를 두드려 깨움(5번까지 다시 시도). DK 자기 칩(…DEE0)에 붙으면 VTG 에 전압이 없는 것. 읽기 · 굽기 직전마다 돌림.
+- DK USB 는 맥 본체 포트에 바로(허브에 꽂으면 SUM 전원까지 대다가 끊김). VTG 는 DK 아래 헤더 VDD 나 위쪽 VDD_nRF 어느 쪽으로 이어도 됨.
 - 보드마다 다른 부분은 `app/src/sum_hw.h` 뒤: `hw_dk.c`(DK 시제품) · `hw_sum.c`(실제 보드, `sum_v01.conf` + `sum_v01.overlay`).
 - 12/15 실측: 전원 3.06 V · ADS1118 응답 · 칩 온도 26.5 °C · 광고 SUM-275F · 기록이 껐다 켜도 남음.
   - **V_SW(TC_PWR_EN) 를 끄면 플래시 JEDEC 이 80 00 02 로 깨짐, 켜면 85 60 17** → 플래시 쓸 때 V_SW 를 잠깐 켜게 처리. 회로 확인 필요(U3 전원이 V_SW 인지, 꺼진 U2 가 MISO 를 끌어내리는지).
+  - 열전대(Geocene 에서 뺀 K형, 빨강 = +): 촛불 42 → 52 °C, 끈 뒤 내려감. 실온에서 보드보다 약 +2 °C(70–78 µV), 흔들림 ±0.2 °C. 원인 미확인(선을 구멍에 걸쳐만 둔 상태).
   - 열전대를 안 꽂으면 꽉 찬 값이 아니라 +140 mV 로 뜸 → K형 범위 밖 전압도 끊김으로 판정.

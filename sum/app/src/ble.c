@@ -150,7 +150,10 @@ static struct bt_data sd[1];
 
 static void adv_start(void)
 {
-    const int e = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
+    /* 광고 간격 = CONFIG_SUM_ADV_INTERVAL_MS (0.625 ms 단위로 바꿈). 길수록 전지는 오래가고 폰이 찾는 데 오래 걸림 */
+    const uint32_t iv = (uint32_t)CONFIG_SUM_ADV_INTERVAL_MS * 8u / 5u;
+    const struct bt_le_adv_param p = BT_LE_ADV_PARAM_INIT(BT_LE_ADV_OPT_CONN, iv, iv + iv / 10u, NULL);
+    const int e = bt_le_adv_start(&p, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
     if (e != 0 && e != -EALREADY) {
         LOG_ERR("광고 시작 실패 %d", e);
     }

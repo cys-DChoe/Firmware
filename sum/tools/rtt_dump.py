@@ -8,7 +8,15 @@ FW = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ELF = os.path.join(FW, "build.nosync/sum_v01/app/zephyr/zephyr.elf")
 NRF, SN = os.path.expanduser("~/toolchains/nrf.sh"), "1050317088"
 
-def rd(a, n):
+def rd(a, n, tries=5):
+    """USB · 접촉이 불안해서 읽기 실패면 최대 5번 다시 읽음"""
+    for _ in range(tries):
+        d = rd1(a, n)
+        if len(d) == n:
+            return d
+    raise SystemExit("메모리 읽기 5번 실패 — SWD 가 안 붙음(./sum/tools/swd_wake.sh 먼저)")
+
+def rd1(a, n):
     o = subprocess.run([NRF, "device", "read", "--address", hex(a), "--bytes", str(n), "--direct", "--serial-number", SN],
                        capture_output=True, text=True).stdout
     d = b""

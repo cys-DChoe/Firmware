@@ -7,4 +7,11 @@ config SUM_PERIOD_S
 	default 60 if SUM_HW_V01
 	default 1
 
+config SUM_ADV_INTERVAL_MS
+	int "블루투스 광고 간격(ms)"
+	default 1000 if SUM_HW_V01
+	default 100
+	help
+	  실제 보드는 전지 예산(평균 약 23 µA) 때문에 길게. 폰이 찾는 시간은 대략 이 간격의 몇 배.
+
 source "Kconfig.zephyr"
