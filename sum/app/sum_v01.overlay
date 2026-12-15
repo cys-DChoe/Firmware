@@ -1,0 +1,83 @@
+/* SUM v0.1 핀 (12/10 EasyEDA PCB1 에서 읽음) — nrf52dk/nrf52832 보드 정의 위에 얹음
+ *   SPI SCK P0.11 · MOSI P0.12 · MISO P0.13 (U2 ADS1118 + U3 P25Q64SH 가 같이 씀)
+ *   FLASH_CS P0.14 · ADC_CS P0.15 · TC_PWR_EN P0.16 (Low = Q2 켜짐 = V_SW = ADS1118 전원)
+ *   BUZZ P0.25 (압전 부저 4 kHz) · RESET P0.21 · 전원 전압은 칩 안 VDD 입력으로 잼
+ */
+#include <zephyr/dt-bindings/adc/nrf-saadc.h>
+
+/ {
+	zephyr,user {
+		flash-cs-gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
+		adc-cs-gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
+		tc-pwr-gpios = <&gpio0 16 GPIO_ACTIVE_LOW>;
+		pwms = <&pwm0 0 PWM_USEC(250) PWM_POLARITY_NORMAL>;
+		io-channels = <&adc 0>;
+	};
+};
+
+/* DK 에만 있는 것: UART(P0.06/08) · I2C(P0.26/27) · 아두이노 SPI(SCK 가 P0.25 = 우리 부저) */
+&uart0 { status = "disabled"; };
+&i2c0 { status = "disabled"; };
+&spi2 { status = "disabled"; };
+
+&spi1 {
+	compatible = "nordic,nrf-spim";
+	status = "okay";
+	pinctrl-0 = <&spi1_sum>;
+	pinctrl-1 = <&spi1_sum_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&pwm0 {
+	status = "okay";
+	pinctrl-0 = <&pwm0_sum>;
+	pinctrl-1 = <&pwm0_sum_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&adc {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	channel@0 {
+		reg = <0>;
+		zephyr,gain = "ADC_GAIN_1_6";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,input-positive = <NRF_SAADC_VDD>;
+		zephyr,resolution = <12>;
+	};
+};
+
+&pinctrl {
+	spi1_sum: spi1_sum {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 0, 11)>,
+				<NRF_PSEL(SPIM_MOSI, 0, 12)>,
+				<NRF_PSEL(SPIM_MISO, 0, 13)>;
+		};
+	};
+
+	spi1_sum_sleep: spi1_sum_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 0, 11)>,
+				<NRF_PSEL(SPIM_MOSI, 0, 12)>,
+				<NRF_PSEL(SPIM_MISO, 0, 13)>;
+			low-power-enable;
+		};
+	};
+
+	pwm0_sum: pwm0_sum {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 0, 25)>;
+		};
+	};
+
+	pwm0_sum_sleep: pwm0_sum_sleep {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 0, 25)>;
+			low-power-enable;
+		};
+	};
+};

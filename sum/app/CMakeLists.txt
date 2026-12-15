@@ -1,5 +1,6 @@
-# SUM 펌웨어 (nRF Connect SDK v3.4.3). 지금은 nRF52 DK 시제품: 가짜 온도 + RAM 플래시로 블루투스 규약을 시험함
-#   ~/toolchains/nrf.sh -- west build -b nrf52dk/nrf52832 sum/app -d build.nosync/sum_dk
+# SUM 펌웨어 (nRF Connect SDK v3.4.3)
+#   DK 시제품(가짜 온도 + RAM 플래시): ./sum/build_dk.sh
+#   SUM v0.1 실제 보드(sum_v01.conf + sum_v01.overlay): ./sum/build_sum.sh
 cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(sum_app)
@@ -10,7 +11,6 @@ set(GM_CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../Core)   # 가스 계량기와 같�
 target_sources(app PRIVATE
   src/main.c
   src/ble.c
-  src/ram_flash.c
   ${SUM_CORE}/sumrec.c
   ${SUM_CORE}/sumlog.c
   ${SUM_CORE}/sumproto.c
@@ -25,3 +25,8 @@ set(GM_INC ${CMAKE_CURRENT_BINARY_DIR}/gm_inc)
 file(MAKE_DIRECTORY ${GM_INC})
 configure_file(${GM_CORE}/Inc/w25q.h ${GM_INC}/w25q.h COPYONLY)
 target_include_directories(app PRIVATE ${GM_INC})
+if(CONFIG_SUM_HW_V01)
+  target_sources(app PRIVATE src/hw_sum.c)
+else()
+  target_sources(app PRIVATE src/hw_dk.c src/ram_flash.c)
+endif()

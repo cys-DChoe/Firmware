@@ -150,6 +150,9 @@ static void test_ads(void)
     m.tc_raw = 0x7FFF;
     summeas_to_rec(&m, 1000, false, &r);
     ok("꽉 찬 값 → 열전대 끊김 · 실패 값", r.tc_open && r.tc_dc == SUMREC_TC_FAIL);
+    m.tc_raw = 17934;                                    /* SUM v0.1 실측: 안 꽂으면 +140 mV */
+    summeas_to_rec(&m, 1000, false, &r);
+    ok("K형 범위 밖 전압(+140 mV) → 끊김", r.tc_open && r.tc_dc == SUMREC_TC_FAIL);
     m.cj_ok = false;
     m.tc_raw = 100;
     summeas_to_rec(&m, 1000, false, &r);

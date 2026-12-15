@@ -13,5 +13,8 @@ typedef struct {
     uint16_t batt_mv;      /* MCU 가 잰 전원 전압 */
 } summeas_raw_t;
 
+#define SUMMEAS_OPEN_UV_HI 60000.0    /* K형 최대 54.886 mV(1372 °C) + 여유 */
+#define SUMMEAS_OPEN_UV_LO (-7000.0)  /* K형 최소 −6.458 mV(−270 °C) − 여유 */
+
 /* time_s · time_unset 은 부르는 쪽이 넣음 */
 void summeas_to_rec(const summeas_raw_t *m, uint32_t time_s, bool time_unset, sumrec_t *out);

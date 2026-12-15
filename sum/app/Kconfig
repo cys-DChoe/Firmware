@@ -1,0 +1,10 @@
+# SUM 펌웨어 설정
+config SUM_HW_V01
+	bool "SUM v0.1 실제 보드 (끄면 nRF52 DK 시제품: 가짜 온도 + RAM 플래시)"
+
+config SUM_PERIOD_S
+	int "기록 간격(초)"
+	default 60 if SUM_HW_V01
+	default 1
+
+source "Kconfig.zephyr"
