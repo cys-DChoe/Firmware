@@ -111,16 +111,22 @@ static int adc_xfer(void *ctx, const uint8_t *t, uint8_t *r, size_t n)
 
 static const ads1118_bus_t adc_bus = {adc_xfer, hw_delay, NULL};
 
+/* V_SW 켬 · 끔은 bus_lock 안에서만 바꿈. 12/16: 블루투스로 기록을 내려받는 동안(fl_io 가 V_SW 를 잠깐 켰다 끔)
+ * 재기가 겹치면, 재는 중에 fl_io 가 V_SW 를 꺼 버려 엉뚱한 값(953 °C · 보드 38 °C)이 기록됐음 */
 static void tc_power(bool on)
 {
+    k_mutex_lock(&bus_lock, K_FOREVER);
     vsw_on = on;
     if (on) {
         gpio_pin_set_dt(&cs_adc, 0);   /* CS High(쉬는 상태) 먼저 */
         gpio_pin_set_dt(&tc_pwr, 1);
-        k_msleep(TC_SETTLE_MS);
     } else {
         gpio_pin_set_dt(&tc_pwr, 0);
         gpio_pin_set_dt(&cs_adc, 1);   /* 꺼진 칩 쪽 핀은 Low */
+    }
+    k_mutex_unlock(&bus_lock);
+    if (on) {
+        k_msleep(TC_SETTLE_MS);
     }
 }
 

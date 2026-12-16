@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SUM 모니터</title>
+<meta name="claude:search" content="화덕 온도 기록계 SUM 의 실시간 모니터. 열전대 온도와 보드 온도를 그래프로 보고, 부저 · 시각 맞춤 · 확인 같은 시험 명령을 보내고, 받은 기록 원본과 사건 기록을 표로 봄. 블루투스 온도 로거 대시보드.">
+<style>
+  @font-face { font-family: "Pretendard GOV"; src: url("data:font/woff2;base64,__FONT__") format("woff2"); font-weight: 300 700; font-style: normal; font-display: swap; }
+  /* SUM 모니터 — 샘튼 브랜드(네이비 · Pretendard GOV). 레이아웃: 위 띠 → 지금 값 + 큰 그래프 → 시험 · 기기 상태 → 기록 원본 · 사건 기록.
+     열전대 선만 불꽃색(--hot)으로, 나머지는 네이비 계열. */
+  :root {
+    --bg: #f3f5f9; --panel: #ffffff; --panel-2: #e5ebf4; --line: #dce3ed; --fg: #0c1f3b; --muted: #5b6d86;
+    --accent: #133254; --hot: #c4501b; --ok: #1b7d4a; --warn: #956609; --bad: #b83333;
+    --sans: "Pretendard GOV", "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #081521; --panel: #0c1f3b; --panel-2: #133254; --line: #1c3656; --fg: #fafcfe; --muted: #8fa3bd;
+      --accent: #a6c8ef; --hot: #ff9a52; --ok: #5cc993; --warn: #e8b552; --bad: #f2867d;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #081521; --panel: #0c1f3b; --panel-2: #133254; --line: #1c3656; --fg: #fafcfe; --muted: #8fa3bd;
+    --accent: #a6c8ef; --hot: #ff9a52; --ok: #5cc993; --warn: #e8b552; --bad: #f2867d;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body { background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 14px; line-height: 1.5; }
+  .num { font-variant-numeric: tabular-nums; }
+  .eyebrow { margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: var(--muted); }
+  .app { max-width: 1240px; margin: 0 auto; padding: 20px 16px 40px; display: grid; gap: 16px; }
+
+  .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+  .brand svg { height: 24px; width: auto; flex: none; color: var(--fg); display: block; }
+  .brand .sep { width: 1px; height: 30px; background: var(--line); flex: none; }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .brand p { margin: 0; font-size: 12px; color: var(--muted); }
+  .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--panel); color: var(--muted); border: 1px solid var(--line); white-space: nowrap; }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .pill[data-state="live"] { color: var(--ok); }
+  .pill[data-state="live"]::before { animation: beat 2s ease-in-out infinite; }
+  .pill[data-state="wait"] { color: var(--warn); }
+  .pill[data-state="off"] { color: var(--bad); }
+  @keyframes beat { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { .pill::before { animation: none !important; } }
+
+  .btn { font: inherit; font-size: 13px; font-weight: 600; padding: 6px 13px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); color: var(--fg); cursor: pointer; white-space: nowrap; }
+  .btn:hover:not(:disabled) { border-color: var(--muted); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .banner { border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 12px; background: var(--panel); padding: 12px 16px; display: grid; gap: 4px; }
+  .banner[data-tone="bad"] { border-left-color: var(--bad); }
+  .banner[data-tone="info"] { border-left-color: var(--accent); }
+  .banner strong { font-weight: 600; }
+  .banner p { margin: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .banner code, .note code, .kv code { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+
+  .main { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 16px; align-items: stretch; }
+  .card { background: var(--panel); border-radius: 16px; padding: 16px; display: grid; gap: 12px; min-width: 0; align-content: start; }
+  .card-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+
+  .now-v { display: flex; align-items: baseline; gap: 6px; line-height: 1; }
+  .now-v b { font-size: 56px; font-weight: 600; letter-spacing: -0.03em; color: var(--hot); }
+  .now-v span { font-size: 18px; font-weight: 600; color: var(--muted); }
+  .now-sub { margin: 0; font-size: 13px; color: var(--muted); min-height: 20px; }
+  .now-sub b { color: var(--fg); font-weight: 600; }
+  .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border-radius: 12px; overflow: hidden; }
+  .tiles > div { background: var(--panel); padding: 9px 11px; display: grid; gap: 1px; min-width: 0; }
+  .tiles span { font-size: 11px; font-weight: 600; color: var(--muted); }
+  .tiles b { font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tiles small { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .ranges { display: inline-flex; gap: 2px; padding: 3px; border-radius: 11px; background: var(--bg); }
+  .ranges button { font: inherit; font-size: 12px; font-weight: 600; padding: 4px 11px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+  .ranges button[aria-pressed="true"] { background: var(--panel-2); color: var(--fg); }
+  .viewsel { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .viewsel select { font: inherit; font-size: 12px; font-weight: 600; padding: 5px 8px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); max-width: 100%; }
+  .viewsel select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); }
+  .legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; background: var(--hot); }
+  .legend i.b { background: var(--accent); opacity: 0.7; }
+  .legend i.m { width: 2px; height: 11px; background: var(--muted); }
+  .plot { position: relative; height: 340px; min-width: 0; }
+  .plot canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .tip { position: absolute; top: 6px; left: 50px; padding: 5px 9px; border-radius: 8px; background: var(--panel-2); font-size: 12px; pointer-events: none; white-space: nowrap; }
+  .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; text-align: center; padding: 16px; }
+
+  .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .acts { display: flex; flex-wrap: wrap; gap: 8px; }
+  .mark { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .mark input { font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); min-width: 0; }
+  .res { margin: 0; font-size: 13px; color: var(--muted); min-height: 20px; overflow-wrap: anywhere; }
+  .res[data-tone="ok"] { color: var(--ok); }
+  .res[data-tone="bad"] { color: var(--bad); }
+  .kv { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 14px; margin: 0; font-size: 13px; }
+  .kv dt { color: var(--muted); white-space: nowrap; }
+  .kv dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+  .note { margin: 0; font-size: 12px; color: var(--muted); }
+
+  .scroll { overflow: auto; max-height: 420px; border-radius: 10px; border: 1px solid var(--line); }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+  th, td { padding: 5px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--line); }
+  th { position: sticky; top: 0; background: var(--panel-2); font-weight: 600; color: var(--muted); font-size: 11.5px; }
+  td:last-child, th:last-child { text-align: left; }
+  td.hex { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+  td.flag { color: var(--warn); }
+  tr:last-child td { border-bottom: 0; }
+  .log { list-style: none; margin: 0; padding: 0; display: grid; }
+  .log li { display: grid; grid-template-columns: 62px 44px minmax(0, 1fr); gap: 8px; padding: 5px 10px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+  .log li:last-child { border-bottom: 0; }
+  .log time { color: var(--muted); }
+  .log .k { font-size: 11px; font-weight: 700; color: var(--muted); }
+  .log li[data-k="mark"] .k, .log li[data-k="mark"] .m { color: var(--hot); font-weight: 600; }
+  .log li[data-k="warn"] .k, .log li[data-k="gap"] .k { color: var(--warn); }
+  .log .m { overflow-wrap: anywhere; }
+
+  @media (max-width: 860px) { .main, .two { grid-template-columns: minmax(0, 1fr); } .plot { height: 260px; } }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <g id="samton-mark"><path fill="currentColor" d="__MARK__"/></g>
+    <g id="samton-word"><path fill="currentColor" d="__WORD__"/></g>
+  </defs>
+</svg>
+
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 285.1 60.6" role="img" aria-label="Samton"><use href="#samton-mark"/><use href="#samton-word" x="76" y="8.8"/></svg>
+      <span class="sep"></span>
+      <div>
+        <h1>SUM 모니터</h1>
+        <p id="sub">화덕 온도 기록계 · SUM → 블루투스 → 맥 → 페이지 · 다른 기기는 맥 화면이 올린 공유 값</p>
+      </div>
+    </div>
+    <span class="pill" id="pill" data-state="wait">불러오는 중</span>
+  </header>
+
+  <div class="banner" id="banner" hidden><strong id="banner-t"></strong><p id="banner-p"></p></div>
+
+  <section class="main">
+    <div class="card">
+      <p class="eyebrow">지금 · 열전대</p>
+      <div class="now-v"><b class="num" id="now-tc">–</b><span>°C</span></div>
+      <p class="now-sub" id="now-sub">기록을 기다리는 중</p>
+      <div class="tiles">
+        <div><span>보드 온도</span><b class="num" id="t-board">–</b><small>냉접점</small></div>
+        <div><span>보드와 차이</span><b class="num" id="t-diff">–</b><small>열전대 − 보드</small></div>
+        <div><span>변화 속도</span><b class="num" id="t-rate">–</b><small>최근 30초</small></div>
+        <div><span>구간 최고</span><b class="num" id="t-peak">–</b><small id="t-peak-at">그래프 구간</small></div>
+        <div><span>전지</span><b class="num" id="t-batt">–</b><small id="t-batt-s">기록 값 · 0.05 V 단위</small></div>
+        <div><span>신호</span><b class="num" id="t-rssi">–</b><small id="t-rssi-s">연결할 때 값</small></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-h">
+        <div class="legend"><span><i></i>열전대</span><span><i class="b"></i>보드</span><span><i class="m"></i>표시</span></div>
+        <div class="viewsel">
+          <select id="day" aria-label="날짜"><option value="">오늘 (실시간)</option></select>
+          <div class="ranges" id="ranges" role="group" aria-label="그래프 구간">
+            <button type="button" data-min="5">5분</button><button type="button" data-min="15" aria-pressed="true">15분</button><button type="button" data-min="60">1시간</button><button type="button" data-min="0">오늘 하루</button>
+          </div>
+        </div>
+      </div>
+      <div class="plot" id="plot"><canvas id="cv"></canvas><div class="tip num" id="tip" hidden></div><div class="empty" id="empty">아직 그릴 기록이 없음</div></div>
+    </div>
+  </section>
+
+  <section class="two" id="test-row">
+    <div class="card" id="test-card">
+      <p class="eyebrow">시험</p>
+      <div class="acts">
+        <button class="btn" type="button" data-op="beep" data-v="1">부저 1번</button>
+        <button class="btn" type="button" data-op="beep" data-v="3">부저 3번</button>
+        <button class="btn" type="button" data-op="set_time">시각 맞춤</button>
+        <button class="btn" type="button" data-op="ack">확인 보내기</button>
+        <button class="btn" type="button" data-op="speedtest">전부 다시 받기 (속도)</button>
+        <button class="btn" type="button" id="b-conn" data-op="disconnect">연결 끊기</button>
+      </div>
+      <div class="mark">
+        <input id="mark-in" type="text" maxlength="80" placeholder="표시할 말 (예: 촛불 켬)" aria-label="표시할 말">
+        <button class="btn" type="button" id="mark-go">표시 남기기</button>
+      </div>
+      <div class="acts">
+        <button class="btn" type="button" data-mark="촛불 켬">촛불 켬</button>
+        <button class="btn" type="button" data-mark="촛불 끔">촛불 끔</button>
+        <button class="btn" type="button" data-mark="탐침 손으로 쥠">손으로 쥠</button>
+      </div>
+      <p class="res" id="res">명령 결과가 여기에 나옴</p>
+      <p class="note">확인 보내기 = 지금까지 받은 번호를 기기에 알림(기기 확인 번호가 올라감). 연결을 끊어도 기기는 계속 재서 저장하고, 다시 이으면 밀린 기록을 받아 옴. 연결해 둔 동안은 기기 전지를 더 씀. 시험 버튼은 SUM 수집기가 도는 맥 화면에서만 됨.</p>
+    </div>
+    <div class="card">
+      <p class="eyebrow">기기 상태</p>
+      <dl class="kv" id="kv"></dl>
+    </div>
+  </section>
+
+  <section class="two">
+    <div class="card">
+      <div class="card-h">
+        <p class="eyebrow">기록 원본 <span id="rec-n"></span></p>
+        <div class="acts">
+          <button class="btn" type="button" id="more" hidden>앞 기록 더 불러오기</button>
+          <button class="btn" type="button" id="csv" hidden>CSV 저장</button>
+        </div>
+      </div>
+      <div class="scroll"><table>
+        <thead><tr><th>번호</th><th>시각</th><th>열전대 °C</th><th>보드 °C</th><th>전지 V</th><th>상태</th><th>원본 8 B</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table></div>
+      <p class="note" id="file-note">기록 한 건 = 시각 4 B · 열전대 0.1 °C 2 B · 보드 온도 1 B · 상태 1 B. 변환기 원값(µV)은 블루투스 규약에 없음.</p>
+    </div>
+    <div class="card">
+      <p class="eyebrow">사건 기록</p>
+      <div class="scroll"><ul class="log" id="log"></ul></div>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  const SERVER = "host:sum-ble";
+  const RO = !!window.SUM_READONLY;        /* 밖에서 보는 읽기 전용 판(sum_view.html): 수집기가 직접 내줌, 시험 버튼 없음 */
+  const POLL_MS = 2000, KEEP = 20000, TABLE_ROWS = 80;
+  const $ = (id) => document.getElementById(id);
+  const SHARED_DOC = "live/sum";            /* 맥 화면이 올리고 다른 기기가 읽는 공유 문서 */
+  const SHARE_RECS = 360, SHARE_EVENTS = 60, PUB_MIN_MS = 5000, PUB_BEAT_MS = 60000, SRC_STALE_MS = 120000;
+  const VIEWER_CODES = ["server_not_connected", "not_granted", "capability_disabled", "capability_removed", "blocked_by_policy", "not_in_manifest"];
+  const DIAG_DOC = "live/diag";            /* 맥 화면이 자기 상태를 적어 둠 — 공유가 안 될 때 어디서 막혔는지 보려고 */
+  const S = { owner: null, share: { at: 0, ok: 0, err: null }, diagAt: 0, db: null, viewer: false, viewerWhy: null, srcAt: null, pubAt: 0, pubSeq: -1, pubEv: -1, pubOff: false, mcp: null, dl: null, recs: [], seen: new Set(), events: [], lastEv: 0, dev: null, bridgeOk: null, nowSkew: 0,
+              rangeMin: 15, sus: new Set(), days: [], dayView: null, dayToolOk: null, busy: false, cmdBusy: false, hover: null, fatal: null, pollErr: null };
+  try { const v = localStorage.getItem("sum.range"), m = Number(v); if (v !== null && [0, 5, 15, 60].includes(m)) S.rangeMin = m; } catch (e) { /* 저장소 없음 */ }
+
+  /* ── 풀기 (sum/core/sumrec.h) ── */
+  const tcOf = (r) => (r[3] === 32767 || (r[5] & 0x20)) ? null : r[3] / 10;
+  const battOf = (r) => (2000 + (r[5] & 0x1f) * 50) / 1000;
+  const hexOf = (r) => {
+    const b = new DataView(new ArrayBuffer(8));
+    b.setUint32(0, r[2] >>> 0, true); b.setInt16(4, r[3], true); b.setInt8(6, r[4]); b.setUint8(7, r[5]);
+    let s = ""; for (let i = 0; i < 8; i++) s += b.getUint8(i).toString(16).padStart(2, "0");
+    return s;
+  };
+  const pad = (n) => String(n).padStart(2, "0");
+  const kstD = (ms) => new Date(ms + 9 * 3600000);
+  const hms = (ms) => { const d = kstD(ms); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + ":" + pad(d.getUTCSeconds()); };
+  const ymd = (ms) => { const d = kstD(ms); return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()); };
+  const now = () => Date.now() + S.nowSkew;
+  const ago = (ms) => { const s = Math.max(0, Math.round((now() - ms) / 1000)); return s < 90 ? s + "초 전" : s < 5400 ? Math.round(s / 60) + "분 전" : Math.round(s / 3600) + "시간 전"; };
+  /* 튐 의심: 앞뒤 기록은 비슷한데 혼자 100 °C 넘게 벗어난 한 건 (기록을 내려받는 동안 잰 값이 깨지는 일이 있음) — 그래프 · 최고값에서 뺌, 표에는 그대로 */
+  function suspectsOf(list) {
+    const sus = new Set(), v = list.filter((r) => tcOf(r) !== null);
+    for (let i = 1; i < v.length - 1; i++) {
+      const a = tcOf(v[i - 1]), b = tcOf(v[i]), c = tcOf(v[i + 1]);
+      if (Math.abs(b - a) > 100 && Math.abs(b - c) > 100 && Math.abs(a - c) < 30 && v[i + 1][0] - v[i - 1][0] <= 4) sus.add(v[i][0]);
+    }
+    return sus;
+  }
+  function markSuspects() { S.sus = suspectsOf(S.recs); }
+  /* 지금 보는 것: 오늘(실시간) 또는 고른 날 */
+  const viewRecs = () => (S.dayView ? S.dayView.recs : S.recs);
+  const viewSus = () => (S.dayView ? S.dayView.sus : S.sus);
+  const viewEvents = () => (S.dayView ? S.dayView.events : S.events);
+  const tcPlot = (r) => (viewSus().has(r[0]) ? null : tcOf(r));
+  const flagsOf = (r, sus) => { const f = []; if ((sus || S.sus).has(r[0])) f.push("튐 의심"); if (r[3] === 32767) f.push("측정 실패"); if (r[5] & 0x20) f.push("열전대 끊김"); if (r[5] & 0x40) f.push(r[1] === null ? "시각 모름" : "시각 추정"); return f.join(" · "); };
+
+  /* ── 받기 ── */
+  function addRecs(rows) {
+    let n = 0;
+    for (const r of rows || []) { if (!Array.isArray(r) || S.seen.has(r[0])) continue; S.seen.add(r[0]); S.recs.push(r); n++; }
+    if (n) { S.recs.sort((a, b) => a[0] - b[0]); while (S.recs.length > KEEP) S.seen.delete(S.recs.shift()[0]); markSuspects(); }
+    return n;
+  }
+  function onPayload(p) {
+    S.bridgeOk = !!(p.bridge && p.bridge.ok);
+    S.bridgeErr = p.bridge && p.bridge.error;
+    if (!S.bridgeOk) return;
+    if (typeof p.now_ms === "number") S.nowSkew = p.now_ms - Date.now();
+    S.dev = p.dev || null; S.held = p.held || null;
+    addRecs(p.recs);
+    for (const e of p.events || []) { if (e.id > S.lastEv) { S.events.push(e); S.lastEv = e.id; } }
+    if (S.events.length > 400) S.events.splice(0, S.events.length - 400);
+  }
+  /* ── 공유: 맥 화면(주인 + 서버 닿음)은 올리고, 다른 기기는 읽음 ── */
+  const packRecs = (rs) => rs.map((r) => r.map((x) => (x === null ? "" : x)).join(",")).join(";");
+  const unpackRecs = (str) => (typeof str === "string" && str ? str.split(";").map((t) => { const a = t.split(","); if (a.length !== 6) return null; const n = a.map((x, i) => (x === "" && i === 1 ? null : Number(x))); return n.some((x, i) => i !== 1 && !Number.isFinite(x)) ? null : n; }).filter(Boolean) : []);
+  function diag(stage, err, force) {
+    if (!S.db || S.owner === false) return;
+    const t = Date.now();
+    if (!force && t - S.diagAt < 15000) return;
+    S.diagAt = t;
+    S.db.doc(DIAG_DOC).set({ at: t, stage, owner: S.owner, mcp: !!S.mcp, viewer: S.viewer, why: S.viewerWhy || null, bridge: S.bridgeOk, recs: S.recs.length,
+      share_ok: S.share.ok, share_err: S.share.err, err: err ? String((err.code || "") + " " + (err.message || err)).slice(0, 300) : null, hidden: document.hidden })
+      .catch((e) => { S.share.err = "상태 기록 실패: " + ((e && (e.code || e.message)) || "오류"); });
+  }
+  function publishShared() {
+    if (!S.db || S.viewer || S.pubOff || !S.bridgeOk) return;
+    const t = Date.now(), lastSeq = S.recs.length ? S.recs[S.recs.length - 1][0] : -1;
+    const fresh = lastSeq !== S.pubSeq || S.lastEv !== S.pubEv;
+    if (t - S.pubAt < PUB_MIN_MS || (!fresh && t - S.pubAt < PUB_BEAT_MS)) return;   /* 새 값 없어도 1분마다: 다른 기기가 맥 화면이 살아 있는지 알게 */
+    S.pubAt = t; S.pubSeq = lastSeq; S.pubEv = S.lastEv;
+    const d = S.dev || {};
+    const dev = { conn: d.conn || null, want: d.want !== false, name: d.name || null, rssi: typeof d.rssi === "number" ? d.rssi : null, mtu: d.mtu || null,
+                  since_ms: d.since_ms || null, status: d.status || null, status_ms: d.status_ms || null, saved: d.saved || 0, missing: d.missing || 0,
+                  speed: d.speed || null, fetch: d.fetch || null, err: d.err || null };
+    S.db.doc(SHARED_DOC).set({ pub: t, v: 1, dev, recs: packRecs(S.recs.slice(-SHARE_RECS)), events: S.events.slice(-SHARE_EVENTS).map((e) => ({ id: e.id, ms: e.ms, kind: String(e.kind), msg: String(e.msg).slice(0, 200) })) })
+      .then(() => { const first = !S.share.ok; S.share.ok = Date.now(); S.share.err = null; if (first) diag("share-ok", null, true); })
+      .catch((e) => { const c = e && e.code; S.share.err = ((c || "") + " " + ((e && e.message) || "")).trim() || "오류"; diag("share-fail", e, false);
+        if (c === "invalid_argument" || c === "revoked" || c === "not_granted" || c === "permission_denied") S.pubOff = true; S.pubAt = t - PUB_MIN_MS + 15000; });
+  }
+  function subscribeShared() {
+    let timer = setTimeout(() => { if (S.viewer && !S.srcAt) { S.viewerNote = "공유 값이 아직 없음 — 맥에서 이 페이지를 한 번 열어야 올라옴."; render(); } }, 10000);
+    S.db.doc(SHARED_DOC).onSnapshot((snap) => {
+      clearTimeout(timer);
+      if (!S.viewer) return;
+      if (!snap.exists) { S.viewerNote = "공유 값이 아직 없음 — 맥에서 이 페이지를 한 번 열어야 올라옴."; render(); return; }
+      const d = snap.data() || {};
+      S.viewerNote = null;
+      if (typeof d.pub === "number") S.srcAt = d.pub;
+      S.bridgeOk = true;
+      if (d.dev && typeof d.dev === "object") S.dev = d.dev;
+      addRecs(unpackRecs(d.recs));
+      if (Array.isArray(d.events)) { S.events = d.events.filter((e) => e && typeof e.id === "number"); S.lastEv = S.events.length ? S.events[S.events.length - 1].id : 0; }
+      render();
+    }, () => { clearTimeout(timer); S.viewerNote = "공유 값을 읽지 못함 — Claude 에 로그인한 상태인지 확인."; render(); });
+  }
+  function enterViewer(why) {
+    if (S.viewer) return;
+    S.viewer = true; S.viewerWhy = why; S.mcp = null; S.pollErr = null; S.fatal = null;
+    if (!S.db) S.fatal = { t: "값을 받을 길이 없음", p: why + " Claude 에 로그인한 상태로 열어야 공유 값을 볼 수 있음." };
+    render();
+  }
+
+  async function poll() {
+    if (!S.mcp || S.busy) return;
+    S.busy = true;
+    try {
+      const last = S.recs.length ? S.recs[S.recs.length - 1][0] : -1;
+      const r = await S.mcp.callTool(SERVER, "get_sum", { since_seq: last, since_event: S.lastEv, limit: last < 0 ? 720 : 400 }, { cache: { refresh: true } });
+      const p = r && r.payload;
+      if (!p || typeof p !== "object") throw { code: "upstream_error", message: "응답 형식이 예상과 다름" };
+      S.pollErr = null;
+      onPayload(p);
+      publishShared();
+    } catch (e) {
+      const c = e && e.code;
+      if (VIEWER_CODES.includes(c) && !S.recs.length && S.db) {
+        diag("to-viewer", e, true);
+        enterViewer(c === "server_not_connected" ? "이 화면에서는 맥의 SUM 서버(sum-ble)에 닿지 않아, 맥 화면이 올린 공유 값을 보여 줌. 맥이면 Claude 앱을 껐다 켜면 직접 받음." : "SUM 서버 호출이 허용되지 않아 공유 값을 보여 줌.");
+        return;
+      }
+      S.pollErr = e || { message: "알 수 없는 오류" };
+      diag("poll-fail", e, false);
+    }
+    finally { S.busy = false; render(); }
+  }
+
+  /* ── 명령 ── */
+  async function cmd(op, value, text) {
+    if (!S.mcp || S.cmdBusy) return;
+    S.cmdBusy = true; setRes("보내는 중…", null); syncButtons();
+    try {
+      const r = await S.mcp.callTool(SERVER, "sum_cmd", { op, value: value || 0, text: text || "" });
+      const p = (r && r.payload) || {};
+      if (!p.ok) setRes("안 됨: " + (p.error || "기기가 받아들이지 않음"), "bad");
+      else if (op === "speedtest" && p.speed) setRes("전부 받기: " + p.speed.records + "건 · " + p.speed.seconds + "초 · " + p.speed.rec_per_s + "건/초 · " + p.speed.kbit_per_s + " kbit/s", "ok");
+      else if (op === "ack") setRes("확인 보냄 — 기기 확인 번호 " + p.ack_next, "ok");
+      else setRes({ beep: "부저 울림", set_time: "시각 맞춤", stop: "멈춤", connect: "연결 켬 — 기기를 찾는 중", disconnect: "연결 끊음", mark: "표시 남김: " + (text || "") }[op] || "됨", "ok");
+    } catch (e) {
+      const c = e && e.code;
+      setRes(c === "not_in_manifest" || c === "tool_not_found" ? "이 명령을 쓸 수 없음 — Claude 앱을 껐다 켜야 할 수 있음." : "안 됨: " + ((e && e.message) || c || "오류"), "bad");
+    } finally { S.cmdBusy = false; syncButtons(); poll(); }
+  }
+  function setRes(t, tone) { const el = $("res"); el.textContent = t; if (tone) el.dataset.tone = tone; else delete el.dataset.tone; }
+  function syncButtons() {
+    const conn = S.dev && S.dev.conn === "connected", ready = !RO && !S.viewer && !!S.mcp && S.bridgeOk && !S.cmdBusy;
+    document.querySelectorAll("[data-op]").forEach((b) => { b.disabled = !ready || (b.id !== "b-conn" && !conn); });
+    document.querySelectorAll("[data-mark]").forEach((b) => { b.disabled = !ready; });
+    $("mark-go").disabled = !ready;
+    const bc = $("b-conn"), want = !S.dev || S.dev.want !== false;
+    bc.dataset.op = want ? "disconnect" : "connect"; bc.textContent = want ? "연결 끊기" : "다시 연결";
+  }
+
+  /* ── 그리기 ── */
+  const dayStart = (ms) => { const d = kstD(ms); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - 9 * 3600000; };
+  function windowRecs() {
+    if (S.dayView) {
+      const t0 = /^\d{4}-\d{2}-\d{2}$/.test(S.dayView.date) ? Date.parse(S.dayView.date + "T00:00:00+09:00") : 0;
+      return { rs: t0 ? S.dayView.recs.filter((r) => r[1] !== null && r[1] >= t0 && r[1] < t0 + 86400000) : [], t0, t1: t0 + 86400000 };
+    }
+    const rs = S.recs.filter((r) => r[1] !== null);
+    if (!rs.length) return { rs, t0: 0, t1: 0 };
+    const t1 = Math.max(now(), rs[rs.length - 1][1]);
+    const t0 = S.rangeMin ? t1 - S.rangeMin * 60000 : dayStart(t1);
+    return { rs: rs.filter((r) => r[1] >= t0), t0, t1 };
+  }
+  function renderNow() {
+    const last = S.recs.length ? S.recs[S.recs.length - 1] : null;
+    const d = S.dev, conn = d && d.conn;
+    const pill = $("pill");
+    let st = "wait", pt = "불러오는 중";
+    const srcOld = S.viewer && S.srcAt && now() - S.srcAt > SRC_STALE_MS;
+    if (S.fatal) { st = "off"; pt = "값을 못 받음"; }
+    else if (S.viewer && !S.srcAt) { st = "wait"; pt = "공유 값 기다리는 중"; }
+    else if (srcOld) { st = "wait"; pt = "맥 화면 " + ago(S.srcAt) + " 갱신"; }
+    else if (S.bridgeOk === false) { st = "off"; pt = "수집기 멈춤"; }
+    else if (conn === "connected") { st = "live"; pt = (d.name || "SUM") + (S.viewer ? " · 공유 값" : " 연결됨"); }
+    else if (conn === "scanning" || conn === "connecting") { st = "wait"; pt = "기기 찾는 중"; }
+    else if (conn === "paused") { st = "off"; pt = "연결 꺼 둠"; }
+    pill.dataset.state = st; pill.textContent = pt;
+
+    const ban = $("banner");
+    let bt = null, bp = null, tone = "warn";
+    if (S.fatal) { bt = S.fatal.t; bp = S.fatal.p; tone = "bad"; }
+    else if (S.viewer) {
+      bt = S.viewerNote ? "공유 값이 없음" : srcOld ? "맥 화면이 " + ago(S.srcAt) + " 뒤로 값을 안 올림" : "맥 화면이 올린 공유 값을 보는 중";
+      bp = S.viewerNote || (srcOld ? "맥에서 이 페이지가 닫혀 있거나 잠들었음. 맥에서 열면 다시 올라옴 (SUM 기록은 수집기가 계속 받고 있음)."
+        : (S.viewerWhy || "") + " 맥에서 페이지가 열려 있는 동안 몇 초마다 갱신됨. 시험 버튼은 맥 화면에서만 됨.");
+      tone = S.viewerNote || srcOld ? "warn" : "info";
+    }
+    else if (S.pollErr) {
+      const c = S.pollErr.code;
+      bt = c === "server_not_connected" ? "이 화면에서 맥의 SUM 서버(sum-ble)에 닿지 않음" : c === "not_granted" ? "SUM 서버 호출이 아직 허용되지 않음" : "SUM 서버 호출 실패";
+      bp = c === "server_not_connected" ? "SUM 수집기가 도는 맥의 Claude 앱에서 열어야 함. 서버를 방금 등록했다면 Claude 앱을 완전히 껐다 켠 뒤 다시 열 것."
+        : c === "not_granted" ? "허용 창이 뜨면 허용을 눌러야 값을 받음." : (S.pollErr.message || c || "") + " — 2초 뒤 다시 시도함.";
+      tone = "bad";
+    } else if (S.bridgeOk === false) { bt = "맥의 SUM 수집기가 돌고 있지 않음"; bp = (S.bridgeErr || "") + " — 맥에서 sum/bridge/deploy_mac.sh 를 돌리면 다시 켜짐."; tone = "bad"; }
+    else if (d && d.err && conn !== "connected") { bt = "블루투스 연결 오류"; bp = d.err + " — 수집기가 계속 다시 시도함. 기기 전지와 거리를 확인."; }
+    else if (d && d.fetch) { bt = "밀린 기록을 받는 중"; bp = d.fetch.got + " / " + d.fetch.total + "건"; }
+    ban.hidden = !bt; if (bt) { ban.dataset.tone = tone; $("banner-t").textContent = bt; $("banner-p").textContent = bp || ""; }
+
+    const tc = last ? tcOf(last) : null;
+    $("now-tc").textContent = last ? (tc === null ? "끊김" : tc.toFixed(1)) : "–";
+    const sub = $("now-sub");
+    if (!last) sub.textContent = "기록을 기다리는 중";
+    else { sub.textContent = ""; const b = document.createElement("b"); b.textContent = last[1] === null ? "시각 모름" : ago(last[1]); sub.append("마지막 기록 ", b, " · 번호 " + last[0] + (flagsOf(last, S.sus) ? " · " + flagsOf(last, S.sus) : "")); }
+    $("t-board").textContent = last ? last[4] + " °C" : "–";
+    $("t-diff").textContent = last && tc !== null ? (tc - last[4] >= 0 ? "+" : "") + (tc - last[4]).toFixed(1) + " °C" : "–";
+    $("t-batt").textContent = last ? battOf(last).toFixed(2) + " V" : "–";
+    $("t-batt-s").textContent = d && d.status ? "지금 " + (d.status.batt_mv / 1000).toFixed(3) + " V" : "기록 값 · 0.05 V 단위";
+    $("t-rssi").textContent = d && typeof d.rssi === "number" ? d.rssi + " dBm" : "–";
+
+    /* 변화 속도: 최근 30초의 처음과 끝 */
+    let rate = "–";
+    if (last && last[1] !== null && tc !== null) {
+      const a = S.recs.find((r) => r[1] !== null && r[1] >= last[1] - 31000 && tcOf(r) !== null);
+      if (a && a !== last && last[1] - a[1] >= 9000) { const v = (tc - tcOf(a)) / ((last[1] - a[1]) / 60000); rate = (v >= 0 ? "+" : "") + v.toFixed(1) + " °C/분"; }
+    }
+    $("t-rate").textContent = rate;
+    const { rs } = windowRecs();
+    let pk = null; for (const r of rs) { const v = tcPlot(r); if (v !== null && (!pk || v > tcOf(pk))) pk = r; }
+    $("t-peak").textContent = pk ? tcOf(pk).toFixed(1) + " °C" : "–";
+    $("t-peak-at").textContent = pk ? (S.dayView ? S.dayView.date.slice(5) + " " : "") + hms(pk[1]) : "그래프 구간";
+  }
+
+  function renderKv() {
+    const d = S.dev, st = d && d.status, kv = $("kv");
+    const rows = [];
+    const add = (k, v, code) => rows.push([k, v, code]);
+    if (!d) add("상태", "아직 못 읽음");
+    else {
+      add("기기", d.name || "아직 못 찾음");
+      add("연결", { connected: "연결됨" + (d.since_ms ? " · " + ago(d.since_ms) + "부터" : ""), scanning: "찾는 중", connecting: "연결하는 중", paused: "꺼 둠", idle: "대기" }[d.conn] || d.conn);
+      if (d.mtu) add("한 번에 보내는 크기", "MTU " + d.mtu + " (기록 " + Math.min(30, Math.floor((d.mtu - 7) / 8)) + "건)");
+      if (st) {
+        add("펌웨어 · 규약", st.fw + " · 규약 " + st.proto + " · 기록 형식 " + st.format);
+        add("기기 번호", st.device_id, true);
+        add("log_id", (st.log_id >>> 0).toString(16).padStart(8, "0"), true);
+        const diff = st.time_unset ? null : st.device_time - Math.round(d.status_ms / 1000);
+        add("기기 시각", st.time_unset ? "안 맞춰짐 (켠 뒤 " + st.device_time + "초)" : hms(st.device_time * 1000) + " · 맥과 " + (diff >= 0 ? "+" : "") + diff + "초");
+        add("기기에 든 기록", st.oldest_seq + " – " + (st.next_seq - 1) + " (" + (st.next_seq - st.oldest_seq) + "건)");
+        add("기기 확인 번호", String(st.ack_next));
+      }
+      add("맥이 받아 둔 기록", (d.saved || 0) + "건" + (d.missing ? " · 없는 번호 " + d.missing : ""));
+      if (d.speed) add("전부 받기 속도", d.speed.rec_per_s + "건/초 · " + d.speed.kbit_per_s + " kbit/s (" + hms(d.speed.ms) + ")");
+      if (d.file) add("맥 저장 위치 (날짜 폴더)", d.file, true);
+    }
+    add(RO ? "이 화면" : "다른 기기로 공유", RO ? "읽기 전용 · 맥 수집기에서 직접 받음" : S.viewer ? "이 화면은 받는 쪽 (맥 화면이 올림)" : !S.db ? "안 됨 — 공유 저장소를 못 씀" : S.share.err ? "실패: " + S.share.err : S.share.ok ? ago(S.share.ok) + " 올림" : S.mcp ? "아직 안 올림" : "맥의 SUM 서버가 붙어야 올림");
+    kv.textContent = "";
+    for (const [k, v, code] of rows) {
+      const dt = document.createElement("dt"), dd = document.createElement("dd"); dt.textContent = k;
+      if (code) { const c = document.createElement("code"); c.textContent = v; dd.append(c); } else { dd.textContent = v; dd.className = "num"; }
+      kv.append(dt, dd);
+    }
+  }
+
+  let tableKey = "";
+  function renderTable() {
+    const all = viewRecs(), dv = S.dayView, sus = viewSus();
+    const rs = all.slice(-(dv ? 300 : TABLE_ROWS)).reverse();
+    const key = (dv ? dv.date : "live") + ":" + (rs.length ? rs[0][0] + ":" + rs.length + ":" + all.length : "");
+    $("rec-n").textContent = dv ? "· " + dv.date + " · " + (dv.loading ? "불러오는 중 " + all.length + (dv.total ? "/" + dv.total : "") : all.length + "건" + (all.length > 300 ? " (표는 마지막 300건, 전부는 CSV)" : ""))
+      : S.recs.length ? "· 이 화면에 " + S.recs.length + "건" : "";
+    $("more").hidden = !!dv || S.viewer || !(S.held && S.recs.length && S.held.first_seq !== null && S.recs[0][0] > S.held.first_seq);
+    $("csv").hidden = !(S.dl && all.length) || !!(dv && dv.loading);
+    if (key === tableKey) return;
+    tableKey = key;
+    const tb = $("rows"); tb.textContent = "";
+    for (const r of rs) {
+      const tr = document.createElement("tr"), tc = tcOf(r), f = flagsOf(r, sus);
+      const cells = [r[0], r[1] === null ? "켠 뒤 " + r[2] + "초" : hms(r[1]), tc === null ? "–" : tc.toFixed(1), r[4], battOf(r).toFixed(2), f || "정상", hexOf(r)];
+      cells.forEach((c, i) => { const td = document.createElement("td"); td.textContent = c; td.className = i === 6 ? "hex" : i === 5 && f ? "flag" : "num"; tr.append(td); });
+      tb.append(tr);
+    }
+  }
+  let logKey = -1;
+  function renderLog() {
+    if (logKey === S.lastEv) return;
+    logKey = S.lastEv;
+    const ul = $("log"); ul.textContent = "";
+    const KIND = { conn: "연결", time: "시각", fetch: "받기", cmd: "명령", test: "시험", mark: "표시", warn: "주의", gap: "빠짐", start: "시작" };
+    for (const e of S.events.slice(-150).reverse()) {
+      const li = document.createElement("li"); li.dataset.k = e.kind;
+      const t = document.createElement("time"); t.className = "num"; t.textContent = hms(e.ms);
+      const k = document.createElement("span"); k.className = "k"; k.textContent = KIND[e.kind] || e.kind;
+      const m = document.createElement("span"); m.className = "m"; m.textContent = e.msg;
+      li.append(t, k, m); ul.append(li);
+    }
+    if (!S.events.length) { const li = document.createElement("li"); li.textContent = "아직 사건이 없음"; li.style.gridTemplateColumns = "1fr"; li.style.color = "var(--muted)"; ul.append(li); }
+  }
+
+  /* ── 그래프 (캔버스) ── */
+  const cv = $("cv"), ctx = cv.getContext("2d");
+  let geo = null;
+  function niceStep(span, n) { const raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p; }
+  function drawChart() {
+    const box = $("plot").getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    const W = Math.max(200, box.width), H = Math.max(160, box.height);
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    const cs = getComputedStyle(document.documentElement), col = (n) => cs.getPropertyValue(n).trim();
+    const { rs, t0, t1 } = windowRecs();
+    $("empty").hidden = rs.length > 0;
+    geo = null;
+    const sus = viewSus(), dv = S.dayView;
+    if (!rs.length) {
+      $("empty").textContent = dv ? (dv.loading ? "불러오는 중…" : dv.err ? "못 불러옴: " + dv.err : dv.date === "시각모름" ? "시각을 모르는 기록이라 그래프가 없음 — 아래 표 · CSV 로 봄" : "이날 그릴 기록이 없음")
+        : S.recs.length ? "이 구간에는 기록이 없음 — 구간을 넓혀 볼 것" : "아직 그릴 기록이 없음";
+      return;
+    }
+    let lo = Infinity, hi = -Infinity;
+    for (const r of rs) { const v = tcPlot(r); if (v !== null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } if (!sus.has(r[0])) { lo = Math.min(lo, r[4]); hi = Math.max(hi, r[4]); } }
+    if (hi - lo < 4) { const m = (hi + lo) / 2; lo = m - 2; hi = m + 2; }
+    const step = niceStep(hi - lo, 5); lo = Math.floor((lo - step * 0.15) / step) * step; hi = Math.ceil((hi + step * 0.15) / step) * step;
+    const L = 46, Rr = 12, T = 14, B = 26, pw = W - L - Rr, ph = H - T - B;
+    const X = (t) => L + (t - t0) / Math.max(1, t1 - t0) * pw, Y = (v) => T + (hi - v) / (hi - lo) * ph;
+    ctx.font = "11px " + col("--sans"); ctx.textBaseline = "middle";
+    ctx.strokeStyle = col("--line"); ctx.fillStyle = col("--muted"); ctx.lineWidth = 1;
+    for (let v = lo; v <= hi + 1e-9; v += step) { const y = Math.round(Y(v)) + 0.5; ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(W - Rr, y); ctx.stroke(); ctx.textAlign = "right"; ctx.fillText(String(Math.round(v * 10) / 10), L - 8, y); }
+    const span = t1 - t0, tsteps = [10000, 30000, 60000, 120000, 300000, 600000, 1800000, 3600000, 7200000, 21600000, 86400000];
+    const ts = tsteps.find((s) => span / s <= 7) || 86400000;
+    ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+    for (let t = Math.ceil((t0 + 9 * 3600000) / ts) * ts - 9 * 3600000; t <= t1; t += ts) { const x = X(t); if (x < L + 16 || x > W - Rr - 16) continue; ctx.fillText(ts < 60000 ? hms(t) : hms(t).slice(0, 5), x, H - 7); }
+    /* 표시(사건) */
+    ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = col("--muted"); ctx.textAlign = "left"; ctx.textBaseline = "top";
+    let my = T + 2;
+    for (const e of viewEvents()) { if (e.kind !== "mark" || e.ms < t0 || e.ms > t1) continue; const x = Math.round(X(e.ms)) + 0.5; ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, T + ph); ctx.stroke(); const w = ctx.measureText(e.msg).width; ctx.fillText(e.msg, x + 4 + w > W - Rr ? x - 4 - w : x + 4, my); my = my > T + 40 ? T + 2 : my + 14; }
+    ctx.restore();
+    /* 선: 기록 사이가 길게 비면 끊어 그림 */
+    const gap = Math.max(20000, medianDt(rs) * 3);
+    const line = (val, color, width, fill) => {
+      ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineJoin = "round";
+      let seg = [], prev = null;
+      const flush = () => {
+        if (!seg.length) return;
+        ctx.beginPath(); seg.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]))); ctx.stroke();
+        if (seg.length === 1) { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(seg[0][0], seg[0][1], width, 0, 6.3); ctx.fill(); }
+        if (fill && seg.length > 1) { ctx.lineTo(seg[seg.length - 1][0], T + ph); ctx.lineTo(seg[0][0], T + ph); ctx.closePath(); ctx.globalAlpha = 0.1; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1; }
+        seg = [];
+      };
+      for (const r of rs) { const v = val(r); if (v === null || (prev !== null && r[1] - prev > gap)) flush(); if (v !== null) { seg.push([X(r[1]), Y(v)]); prev = r[1]; } }
+      flush();
+    };
+    ctx.globalAlpha = 0.7; line((r) => (sus.has(r[0]) ? null : r[4]), col("--accent"), 1.5, false); ctx.globalAlpha = 1;
+    line(tcPlot, col("--hot"), 2.2, true);
+    const end = [...rs].reverse().find((r) => tcPlot(r) !== null);
+    if (end) { ctx.fillStyle = col("--hot"); ctx.beginPath(); ctx.arc(X(end[1]), Y(tcOf(end)), 4, 0, 6.3); ctx.fill(); }
+    geo = { rs, X, Y, L, T, ph, W, Rr };
+    if (S.hover !== null) drawHover(col);
+  }
+  function medianDt(rs) { if (rs.length < 3) return 5000; const d = []; for (let i = Math.max(1, rs.length - 40); i < rs.length; i++) d.push(rs[i][1] - rs[i - 1][1]); d.sort((a, b) => a - b); return d[d.length >> 1] || 5000; }
+  function drawHover(col) {
+    const g = geo, tip = $("tip"); if (!g) { tip.hidden = true; return; }
+    let best = null, bd = Infinity;
+    for (const r of g.rs) { const dx = Math.abs(g.X(r[1]) - S.hover); if (dx < bd) { bd = dx; best = r; } }
+    if (!best) { tip.hidden = true; return; }
+    const x = Math.round(g.X(best[1])) + 0.5;
+    ctx.strokeStyle = col("--muted"); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, g.T); ctx.lineTo(x, g.T + g.ph); ctx.stroke();
+    const v = tcOf(best);
+    tip.hidden = false; tip.textContent = hms(best[1]) + " · 열전대 " + (v === null ? "끊김" : v.toFixed(1) + " °C") + " · 보드 " + best[4] + " °C · 번호 " + best[0];
+    tip.style.left = Math.min(Math.max(g.L + 4, x + 10), g.W - tip.offsetWidth - 8) + "px";
+  }
+  $("plot").addEventListener("pointermove", (e) => { S.hover = e.clientX - $("plot").getBoundingClientRect().left; drawChart(); });
+  $("plot").addEventListener("pointerleave", () => { S.hover = null; $("tip").hidden = true; drawChart(); });
+  if (window.ResizeObserver) new ResizeObserver(() => drawChart()).observe($("plot"));
+
+  function render() { renderNow(); renderKv(); renderTable(); renderLog(); drawChart(); syncButtons(); renderDays(); $("ranges").hidden = !!S.dayView; }
+
+  /* ── 버튼 ── */
+  function syncRanges() { document.querySelectorAll("#ranges button").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.min) === S.rangeMin))); }
+  $("ranges").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.rangeMin = Number(b.dataset.min); try { localStorage.setItem("sum.range", String(S.rangeMin)); } catch (er) { /* 저장소 없음 */ } syncRanges(); render(); });
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b || b.disabled) return;
+    if (b.dataset.op) cmd(b.dataset.op, Number(b.dataset.v || 0));
+    else if (b.dataset.mark) cmd("mark", 0, b.dataset.mark);
+  });
+  const sendMark = () => { const v = $("mark-in").value.trim(); if (!v) { $("mark-in").focus(); return; } cmd("mark", 0, v); $("mark-in").value = ""; };
+  $("mark-go").addEventListener("click", sendMark);
+  $("mark-in").addEventListener("keydown", (e) => { if (e.key === "Enter") sendMark(); });
+  $("more").addEventListener("click", async () => {
+    if (!S.mcp || !S.recs.length) return;
+    $("more").disabled = true;
+    try { const r = await S.mcp.callTool(SERVER, "get_sum", { before_seq: S.recs[0][0], limit: 2000, since_event: S.lastEv }, { cache: { refresh: true } }); if (r && r.payload) { addRecs(r.payload.recs); tableKey = ""; } }
+    catch (e) { setRes("앞 기록을 못 불러옴: " + ((e && e.message) || "오류"), "bad"); }
+    $("more").disabled = false; render();
+  });
+  $("csv").addEventListener("click", async () => {
+    const all = viewRecs(), dv = S.dayView;
+    if (!S.dl || !all.length) return;
+    const lines = ["seq,time_kst,t_ms,time_s,tc_c,board_c,batt_v,tc_open,time_unset,raw_hex"];
+    for (const r of all) { const v = tcOf(r); lines.push([r[0], r[1] === null ? "" : ymd(r[1]) + " " + hms(r[1]), r[1] === null ? "" : r[1], r[2], r[3] === 32767 ? "" : r[3] / 10, r[4], battOf(r).toFixed(2), r[5] & 0x20 ? 1 : 0, r[5] & 0x40 ? 1 : 0, hexOf(r)].join(",")); }
+    const marks = viewEvents().filter((e) => e.kind === "mark");
+    if (marks.length) { lines.push("", "mark_time_kst,mark"); for (const e of marks) lines.push(ymd(e.ms) + " " + hms(e.ms) + "," + JSON.stringify(e.msg)); }
+    try { const a = all[0], b = all[all.length - 1], nm = (S.dev && S.dev.name) || "SUM"; await S.dl.save({ filename: nm + "_" + (dv ? dv.date : a[0] + "-" + b[0]) + ".csv", data: lines.join("\r\n") + "\r\n" }); setRes(all.length + "건 저장함" + (dv ? " (" + dv.date + ")" : ""), "ok"); }
+    catch (e) { if (!(e && e.code === "declined")) setRes("저장 못 함: " + ((e && e.message) || "오류"), "bad"); }
+  });
+
+  /* ── 날짜별 보기: 맥이 날짜 폴더에 저장한 기록을 하루 단위로 불러옴 (주인 화면만) ── */
+  const NEED_RESTART = ["tool_not_found", "not_in_manifest"];
+  function renderDays() {
+    const sel = $("day"), cur = S.dayView ? S.dayView.date : "";
+    sel.hidden = S.viewer;
+    const today = ymd(now());
+    const opts = [["", "오늘 (실시간)"]];
+    for (const d of S.days) {
+      if (d.date === today) continue;
+      const peak = typeof d.tc_max === "number" ? " · 최고 " + Math.round(d.tc_max) + " °C" : "";
+      opts.push([d.date, (d.date === "시각모름" ? "시각 모름" : d.date) + " · " + d.n + "건" + peak]);
+    }
+    if (S.dayToolOk === false) opts.push(["#", "지난 날 보기: Claude 앱 재시작 필요"]);
+    const sig = JSON.stringify(opts) + cur;
+    if (sel.dataset.sig === sig) return;
+    sel.dataset.sig = sig; sel.textContent = "";
+    for (const [v, t] of opts) { const o = document.createElement("option"); o.value = v; o.textContent = t; o.disabled = v === "#"; sel.append(o); }
+    sel.value = cur;
+  }
+  async function refreshDays() {
+    if (!S.mcp || S.viewer) return;
+    try {
+      const r = await S.mcp.callTool(SERVER, "get_sum_days", {}, { cache: { refresh: true } });
+      const p = r && r.payload;
+      if (p && Array.isArray(p.days)) { S.days = p.days; S.dayToolOk = true; }
+    } catch (e) { if (NEED_RESTART.includes(e && e.code)) S.dayToolOk = false; }
+    renderDays();
+  }
+  async function loadDay(date) {
+    if (!date) { S.dayView = null; tableKey = ""; render(); return; }
+    const dv = { date, recs: [], events: [], sus: new Set(), loading: true, err: null, total: 0 };
+    S.dayView = dv; tableKey = ""; render();
+    try {
+      let after = -1;
+      for (let i = 0; i < 60; i++) {
+        const r = await S.mcp.callTool(SERVER, "get_sum_day", { date, after_seq: after, limit: 3000 }, { cache: { refresh: true } });
+        const p = (r && r.payload) || {};
+        if (S.dayView !== dv) return;              /* 그사이 다른 날을 고름 */
+        if (p.error) throw { message: p.error };
+        if (Array.isArray(p.recs)) for (const x of p.recs) dv.recs.push(x);
+        if (Array.isArray(p.events) && p.events.length) dv.events = p.events;
+        dv.total = p.total || dv.recs.length;
+        renderTable();
+        if (!p.more) break;
+        after = p.next_after;
+      }
+      dv.sus = suspectsOf(dv.recs);
+    } catch (e) { dv.err = NEED_RESTART.includes(e && e.code) ? "Claude 앱을 껐다 켜야 지난 날 보기가 됨" : (e && e.message) || "오류"; }
+    dv.loading = false;
+    if (S.dayView === dv) { tableKey = ""; render(); }
+  }
+  $("day").addEventListener("change", () => { const v = $("day").value; if (v === "#") return; loadDay(v); });
+
+  /* ── 시작 ── */
+  async function boot() {
+    if (RO) { $("test-card").hidden = true; $("test-row").style.gridTemplateColumns = "minmax(0, 1fr)"; $("sub").textContent = "화덕 온도 기록계 · SUM → 블루투스 → 맥 수집기 → 이 화면 (읽기 전용)"; }
+    syncRanges(); render();
+    const claude = window.claude;
+    if (!claude || typeof claude.use !== "function") { S.fatal = { t: "Claude 뷰어 밖에서 열림", p: "이 페이지는 SUM 수집기가 도는 맥의 Claude 앱에서 열어야 값을 받음." }; render(); return; }
+    /* 공유 문서는 누구나 구독. 맥의 SUM 서버를 직접 읽는 건 페이지 주인만 (다른 사람에게 허용 창이 안 뜨게) */
+    const [db, user, dl] = await Promise.all([claude.use("db"), claude.use("user"), claude.use("downloads")]);
+    S.db = db; S.dl = dl;
+    let owner = true;
+    if (user) { try { owner = await user.isOwner(); } catch (e) { owner = true; } }
+    const mcp = owner ? await claude.use("mcp") : null;
+    S.owner = owner;
+    if (db) subscribeShared();
+    setInterval(() => { if (!document.hidden) { renderNow(); if (!S.busy) drawChart(); } }, 1000);
+    if (!mcp) { diag("no-mcp", null, true); enterViewer(!owner ? "공유받은 화면이라 페이지 주인의 맥이 올린 값을 보여 줌." : "이 화면에서는 맥의 SUM 서버를 못 불러, 맥 화면이 올린 공유 값을 보여 줌."); return; }
+    S.mcp = mcp;
+    diag("boot", null, true);
+    await poll();
+    diag(S.pollErr ? "first-poll-fail" : "first-poll-ok", S.pollErr, true);
+    setInterval(poll, POLL_MS);
+    refreshDays();
+    setInterval(refreshDays, 60000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+  }
+  boot();
+})();
+</script>
+</body>
+</html>
