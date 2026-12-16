@@ -50,4 +50,14 @@ assert.strictEqual(enBatch(), true);
 /* ④ 켜 둔 채(LTE_MINUTE): 매분 LTE */
 state.dev = { min: hourly.map((r) => Object.assign({}, r, { lte_ms: r.rx_ms + 3000 })) };
 assert.strictEqual(enBatch(), false);
+/* ⑤ 한 묶음에 시계가 맞은 밀린 줄(41–46)과 2000년 시각 새 줄(47–69)이 섞임 (12/16 PCB3_3) → 마지막은 순번 69 */
+const mix = T + 500 * MIN;
+const mixed = [];
+for (let s = 41; s <= 46; s++) mixed.push({ rx_ms: mix, seq: s, unix_s: 1797404000 + s * 60, via: "lte" });
+for (let s = 47; s <= 69; s++) mixed.push({ rx_ms: mix, seq: s, unix_s: 946684800 + s * 60, via: "lte" });
+const m2 = mergeRows([], mixed.slice().reverse(), 240);
+assert.strictEqual(m2[m2.length - 1].seq, 69);
+/* 16비트 순번이 돌아감: 65535 뒤 0 */
+const m3 = mergeRows([], [{ rx_ms: mix, seq: 0, unix_s: 5, via: "lte" }, { rx_ms: mix, seq: 65535, unix_s: 4, via: "lte" }], 240);
+assert.deepStrictEqual(m3.map((r) => r.seq), [65535, 0]);
 console.log("모두 통과 (줄 합치기 · 묶음 판정)");

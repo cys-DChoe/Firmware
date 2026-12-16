@@ -574,7 +574,7 @@
 /*BB_JS*/
 (() => {
   const SERVER = "host:gasmeter-lora", TOOL = "get_meter";
-  const POLL_MS = 2000;                    /* 서버(맥 파일)를 읽는 간격 */
+  const POLL_MS = 3000;                    /* 서버(맥 파일)를 읽는 간격 — 3초 (12/16 유섭님) */
   /* 판마다 탭 하나. match = ChirpStack 기기 이름에 들어 있는 글자, always = 값이 아직 없어도 보여 줄 채널.
      PCB3_2 는 11/30 부터 쓰던 저장 이름(공유 문서 · 타이머)을 그대로 씀 */
   const BOARDS = [
@@ -676,7 +676,11 @@ function meterApp(P, cfg) {
    * 빠른 보고 = 순번 + 받은 시각 (두 길로 와도 수신기가 한 줄에 합쳐 rx_ms 가 같음) */
   const rowKey = (r) => typeof r.seq === "number" && typeof r.unix_s === "number" ? "m" + r.seq + "@" + r.unix_s
     : typeof r.live_seq === "number" ? "l" + r.live_seq + "@" + r.rx_ms : "t" + r.rx_ms;
-  const rowOrder = (a, b) => a.rx_ms - b.rx_ms || (a.unix_s || 0) - (b.unix_s || 0) || (a.seq ?? a.live_seq ?? 0) - (b.seq ?? b.live_seq ?? 0);
+  /* 같은 때 받은 줄(LTE 묶음)은 순번 차로 (16비트 돌아감 감안) — 보고 시각으로 하면 시계가 안 맞은 줄(2000년)과 맞은 밀린 줄이 섞일 때
+   * 옛 줄이 '마지막'이 됨 (12/16 PCB3_3: 배터리를 뺐다 꽂은 뒤 묶음). 순번이 없으면 보고 시각 */
+  const seqDiff = (a, b) => { const x = a.seq ?? a.live_seq, y = b.seq ?? b.live_seq;
+    return typeof x === "number" && typeof y === "number" ? (x - y + 0x18000) % 0x10000 - 0x8000 : 0; };
+  const rowOrder = (a, b) => a.rx_ms - b.rx_ms || seqDiff(a, b) || (a.unix_s || 0) - (b.unix_s || 0);
   function mergeRows(have, rows, keep) {
     if (!Array.isArray(rows) || !rows.length) return have;
     const at = new Map(have.map((r, i) => [rowKey(r), i]));
@@ -1772,7 +1776,7 @@ function meterApp(P, cfg) {
     const v = state.dev;
     if (!v || !state.db || !state.canWrite || state.pubOff) return;
     const t = newestT(), now = Date.now();
-    if ((t === state.pubT && now - state.pubAt < 60000) || now - state.pubAt < 10000) return;   /* 새 값 없어도 1분마다 올림 — 공유 화면이 맥 화면이 살아 있는지 알게 (12/9) */
+    if ((t === state.pubT && now - state.pubAt < 60000) || now - state.pubAt < 3000) return;   /* 새 값 없어도 1분마다 올림 — 공유 화면이 맥 화면이 살아 있는지 알게 (12/9) */
     state.pubT = t; state.pubAt = now;
     state.db.doc(SHARED_DOC).set({ pub: now, devices: { [v.eui]: { name: v.name, last: v.min.length ? v.min[v.min.length - 1] : null, recent: v.min.slice(-60), live: v.live.slice(-120), lte: v.lte, lte_hist: v.lte_hist, cal: v.cal, track: v.track || null, events: (v.events || []).slice(-30),
       batt_thr: v.batt_thr || null, batt_thr_want: v.batt_thr_want || null, batt_thr_done: v.batt_thr_done || null, batt_thr_file: v.batt_thr_file || null } } })
