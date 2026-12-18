@@ -6,6 +6,14 @@ uint32_t lp_tick_ms(bool flow_active)
     return flow_active ? LP_TICK_ACTIVE_MS : LP_TICK_IDLE_MS;
 }
 
+uint32_t lp_align_1s(uint32_t sub_ms)
+{
+    if (sub_ms > 999u) {
+        sub_ms = 999u;                  /* 있을 수 없는 값이어도 잠 길이는 범위 안 */
+    }
+    return 1000u - sub_ms + LP_ALIGN_LEAD_MS;
+}
+
 bool lp_wut_reload(uint32_t ms, uint32_t *reload)
 {
     /* 깨우기 타이머는 (WUTR + 1) 틱 뒤에 울림 */

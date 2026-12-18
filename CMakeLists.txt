@@ -146,6 +146,9 @@ message(STATUS "FW_VERSION = 0x${FW_VERSION_HEX} · OTA_ENABLE = ${OTA_ENABLE}")
 set_property(SOURCE Core/Src/main.c APPEND PROPERTY COMPILE_DEFINITIONS
   FW_VERSION=0x${FW_VERSION_HEX}u "FW_VERSION_TAG=\"GMFWVER:${FW_VERSION_HEX}\"")
 
+# 같은 판 여러 대 (12/17): 대마다 기기 키가 달라야 함 — SECRETS_UNIT=u2 면 boards/<판>/u2/secrets.h 를 먼저 씀 (없는 판은 그대로).
+# 키 파일은 저장소에 안 올라감(.gitignore 의 secrets.h). 빈 값 = 1호(boards/<판>/secrets.h)
+set(SECRETS_UNIT "" CACHE STRING "같은 판의 몇 호기 키를 쓸지 (빈 값 = 1호, u2 = boards/<판>/u2/secrets.h)")
 # BOARD = boards/ 아래 폴더 이름, BOARD_ID = 원격 갱신 파일의 보드 번호 (2 = PCB3_2 · 3 = PCB3_3, ota.h 꼬리 설명)
 function(add_gasmeter BOARD BOARD_ID)
   set(T gasmeter_${BOARD}.elf)
@@ -154,7 +157,11 @@ function(add_gasmeter BOARD BOARD_ID)
   target_compile_definitions(${T} PRIVATE STM32H563xx USE_HAL_DRIVER OTA_BOARD_ID=${BOARD_ID})
   # 판마다 다른 기기 키 (12/15): boards/<판>/secrets.h 가 있으면 그 판은 그걸 씀(include 경로가 Core/Inc 보다 앞) — 저장소엔 안 올라감.
   # 정의가 바뀌어 그 판 오브젝트가 다시 컴파일되므로, 옛 Core/Inc/secrets.h 로 만든 오브젝트가 남지 않음
-  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD}/secrets.h)
+  set(UNIT_DIR "")
+  if(NOT SECRETS_UNIT STREQUAL "" AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD}/${SECRETS_UNIT}/secrets.h)
+    set(UNIT_DIR boards/${BOARD}/${SECRETS_UNIT})
+  endif()
+  if(UNIT_DIR OR EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD}/secrets.h)
     target_compile_definitions(${T} PRIVATE BOARD_OWN_SECRETS=1)
   endif()
   if(OTA_ENABLE)
@@ -195,6 +202,7 @@ function(add_gasmeter BOARD BOARD_ID)
     endif()
   endif()
   target_include_directories(${T} PRIVATE
+    ${UNIT_DIR}
     boards/${BOARD}
     Core/Inc
     ${DEV}/Include

@@ -394,7 +394,7 @@ static void test_sensors_read(void)
     printf("차압 센서가 죽으면 계산에 넣지 않음\n");
     f.hsc_dead = true;
     sensors_read(&s, &r);
-    ok("usable = false", r.e_dp == SENS_E_BUS && !r.usable);
+    ok("usable = false · HSC 못 읽음 표시 (SDP810 도 없음)", r.e_dp == SENS_E_BUS && !r.usable && r.sample.dp_bad && !r.sample.dp2_ok);
 
     printf("켤 때 기압 센서가 답이 없었으면 나중에 다시 설정해 봄 (11/18 검수)\n");
     f.hsc_dead = false;
@@ -407,11 +407,11 @@ static void test_sensors_read(void)
                                                 r.sample.patm_pa == 101325.0);
     f.bmp_dead = false;
     int n = 1;
-    while (n < 20 && r.e_baro != SENS_OK) {
+    while (n < 200 && r.e_baro != SENS_OK) {
         sensors_read(&s2, &r);
         n++;
     }
-    ok("살아나면 6번째 읽기에 다시 설정 · 실제 기압", r.e_baro == SENS_OK && n == (int)SENSORS_BMP_RETRY &&
+    ok("살아나면 60번째 읽기(1 s 측정이면 1분)에 다시 설정 · 실제 기압", r.e_baro == SENS_OK && n == (int)SENSORS_BMP_RETRY &&
                                                          !r.sample.patm_held && s2.bmp_reinits == 1u);
     near("다시 설정 뒤 기압 = Bosch 값", r.sample.patm_pa, BMP_P_PA, 0.05);
 
@@ -689,6 +689,25 @@ static void test_next_board_sensors(void)
     g_wall = 152000;
     sensors_read(&s, &r);
     ok("넘으면 프로브 없음 · 가스 온도 BMP280", !r.sample.t_probe_ok && fabs(r.sample.t_gas_c - BMP_T_C) < 1e-5);
+
+    printf("HSC 가 죽어도 SDP810 이 읽히면 계산에 넣음 (12/17 두 센서가 서로 대신)\n");
+    {
+        f->hsc_dead = true;
+        sensors_read(&s, &r);
+        ok("HSC 오류 · dp_bad · SDP810 값 있음 → usable", r.e_dp == SENS_E_BUS && r.sample.dp_bad && r.sample.dp2_ok && r.usable &&
+                                                          r.sample.dp_raw_pa == 0.0);
+        x.sdp_read_fail = true;
+        sensors_read(&s, &r);
+        ok("둘 다 못 읽으면 버림", r.sample.dp_bad && !r.sample.dp2_ok && !r.usable);
+        x.sdp_read_fail = false;
+        f->hsc_dead = false;
+        sensors_read(&s, &r);
+        ok("HSC 가 살아나면 dp_bad 꺼짐 · SDP810 을 다시 찾기 전에도 HSC 로 계산", !r.sample.dp_bad && r.usable);
+        for (unsigned k = 0; k <= SDP810_RETRY_READS && !r.sample.dp2_ok; k++) {
+            sensors_read(&s, &r);                 /* SDP810 은 실패 뒤 몇 번 쉬고 다시 찾음 (sdp810.h) */
+        }
+        ok("SDP810 도 다시 나옴", r.sample.dp2_ok && !r.sample.dp_bad && r.usable);
+    }
 
     printf("SDP810 읽기만 한 번 실패해도 잠 명령은 보냄 (점7)\n");
     {

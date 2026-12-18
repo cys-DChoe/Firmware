@@ -1,6 +1,6 @@
 /* 가스 계량기 펌웨어 — 보드 전체를 잇는 곳 (설계서 "동작 흐름")
  *   켜기: 시계(LSE · RTC) → 센서(I2C2 · I2C3) → 외부 플래시(링) · 내장 EDATA(누적 · 설정 · 키) → 저장값 되살리기 → LoRa(9600 · 설정 · 가입)
- *   반복: app_step(재기 → 계산 → 1분마다 저장 · 보고) → 버튼 3초면 영점 → Stop 잠(1 s 또는 10 s)
+ *   반복: app_step(재기 → 계산 → 1분마다 저장 · 보고) → 버튼 3초면 영점 → Stop 잠(12/17 부터 늘 1 s — 초 경계에 맞춤)
  * 실제 흐름은 app.c 에 있고 맥에서 가짜 부품으로 통째로 시험함(tests/host/test_app.c). 여기는 부품 연결만.
  * 원격 갱신(12/1): 켤 때 맨 앞에서 시험 중 표식 확인 · 되돌리기(ota_stm32_boot), 주 루프에서 확정. 받기는 -DOTA_ENABLE=ON 빌드만.
  */
@@ -40,6 +40,9 @@
 #define FW_VERSION_TAG  "GMFWVER:00000000"
 #endif
 _Static_assert(sizeof(FW_VERSION_TAG) == 17u, "GMFWVER: + 16진 8자");
+_Static_assert((unsigned)WDG_CAUSE_POWER == APP_BOOT_POWER && (unsigned)WDG_CAUSE_PIN == APP_BOOT_PIN && (unsigned)WDG_CAUSE_IWDG == APP_BOOT_IWDG &&
+               (unsigned)WDG_CAUSE_FAULT == APP_BOOT_FAULT && (unsigned)WDG_CAUSE_SOFT == APP_BOOT_SOFT &&
+               (unsigned)WDG_CAUSE_OTHER == APP_BOOT_OTHER, "켠 까닭 번호 (wdg.h) = 이벤트 기록 종류 13 의 까닭 (app.h)");
 static const char s_fw_tag[] __attribute__((used, section(".fwver"))) = FW_VERSION_TAG;
 #ifndef OTA_BOARD_ID
 #define OTA_BOARD_ID    0u           /* CMakeLists.txt add_gasmeter 가 넘김: 2 = PCB3_2 · 3 = PCB3_3 */
@@ -183,6 +186,21 @@ static void hw_led(void *ctx, bool red, uint8_t blinks)
 static const app_hw_t HW = {hw_read,   hw_now, hw_time_valid, hw_batt,     hw_flash, hw_log, NULL,
                             hw_set_time, hw_set_pg_fs, hw_power_save, hw_led, hw_set_sdp};
 
+/* 다시 켜도 남는 한 칸 (RTC 백업 칸 BKP7R, wdg.h) — LTE 표식 · 이어진 LTE 실패 수 (12/17) */
+static uint32_t hw_keep_get(void *ctx)
+{
+    (void)ctx;
+    return wdg_keep_get();
+}
+
+static void hw_keep_set(void *ctx, uint32_t v)
+{
+    (void)ctx;
+    wdg_keep_set(v);
+}
+
+static const app_keep_t KEEP = {hw_keep_get, hw_keep_set, NULL};
+
 /* 버튼을 누르고 있는 동안 기다려 3초 넘으면 영점 */
 static void button_check(void)
 {
@@ -289,6 +307,16 @@ int main(void)
         printf(" (코드 %u · 주소 0x%08lx · CFSR 0x%08lx)", boot.code, (unsigned long)boot.info, (unsigned long)boot.cfsr);
     }
     printf(wdg_abnormal(&boot) ? " · 이어서 %lu번째\n" : "\n", (unsigned long)boot.streak);
+    {
+        /* 되살아나는 데 걸린 옵션 바이트 (12/17, 읽기만): IWDG_SW 1 = 펌웨어가 켜는 워치독 · IWDG_STOP/STDBY 1 = Stop · Standby 중에도 셈(wdg.h 가정)
+         * · BOR 단계(높을수록 높은 전압에서 리셋) · SWAP_BANK(원격 갱신으로 은행 바뀜) · 제품 상태(0xED = 열림) */
+        const uint32_t ob = FLASH->OPTSR_CUR;
+        printf("옵션 바이트 0x%08lX: IWDG_SW %u · IWDG_STOP %u · IWDG_STDBY %u · BOR 단계 %u%s · SWAP_BANK %u · 제품 상태 0x%02X\n", (unsigned long)ob,
+               (unsigned)((ob & FLASH_OPTSR_IWDG_SW) != 0u), (unsigned)((ob & FLASH_OPTSR_IWDG_STOP) != 0u),
+               (unsigned)((ob & FLASH_OPTSR_IWDG_STDBY) != 0u), (unsigned)((ob & FLASH_OPTSR_BOR_LEV) >> FLASH_OPTSR_BOR_LEV_Pos),
+               (ob & FLASH_OPTSR_BORH_EN) != 0u ? " (BORH 켬)" : "", (unsigned)((ob & FLASH_OPTSR_SWAP_BANK) != 0u),
+               (unsigned)((ob & FLASH_OPTSR_PRODUCT_STATE) >> FLASH_OPTSR_PRODUCT_STATE_Pos));
+    }
 #if defined(OTA_ENABLE) && defined(OTA_SELFTEST)
     /* 벤치: -DOTA_SELFTEST=1 · 2 — 원격 갱신 보드 쪽 가정을 확인해 로그로 (ota_stm32.h). 센서 · 외부 플래시보다 먼저라 Nucleo 에서도 여기까진 옴 */
     ota_stm32_selftest(&ota_boot, FW_VERSION);
@@ -410,7 +438,12 @@ int main(void)
 
     /* 4) 계산 · 저장값 되살리기 */
     app_init(&s_app, &HW, &s_ring, &s_nv_set, &s_nv_ctr, &s_rak);
-    app_set_boot(&s_app, wdg_abnormal(&boot));
+    app_set_keep(&s_app, &KEEP);
+    {
+        /* 켠 까닭 → 첫 1분 보고 비트(BOOT · FAULT_RESET, 전과 같음) + 이벤트 기록 종류 13(켜짐) + LTE 표식 확인 (12/17) */
+        const app_boot_t bi = {(uint8_t)boot.cause, boot.code, boot.streak, boot.cause == WDG_CAUSE_FAULT ? boot.info : 0u};
+        app_set_boot_info(&s_app, &bi);
+    }
     if (!board_ok) {
         app_set_board_bad(&s_app);
     }
@@ -507,6 +540,11 @@ int main(void)
 #elif !(defined(LIVE_REPORT_S) && (LIVE_REPORT_S > 0))
     /* 평소 빌드 (12/1 유섭님): 한 시간마다 LTE 를 켜 안 받은 1분 보고를 묶어 보내고 끔 (app.h APP_LTE_HOUR_S) */
     app_set_lte_hourly(&s_app, true);
+#ifdef LTE_ONLY
+    /* LTE 전용 판 (12/17 유섭님): 서버 대답 없이 끝난 묶음이 이어지면 간격을 1 · 2 · 4 · 6시간으로 늘림 · LTE 를 켜다 재시작되면 첫 묶음도 그 간격 뒤.
+     * LoRa 도 쓰는 판(PCB3_2)은 전과 같이 늘 1시간 (이벤트 기록 종류 13 · 14 로 보이기만 함) */
+    app_set_lte_backoff(&s_app, true);
+#endif
 #endif
 #if defined(LIVE_PATHS)
     app_set_live_paths(&s_app, (uint8_t)(LIVE_PATHS));
@@ -518,7 +556,7 @@ int main(void)
 #endif
     hw_flash(NULL, false);
 
-    /* 6) 깨고 · 재고 · 저장하고 · 보내고 · 자기 — 깰 때마다(1 · 10 s) 워치독을 밀어 줌 */
+    /* 6) 깨고 · 재고 · 저장하고 · 보내고 · 자기 — 깰 때마다(1 s) 워치독을 밀어 줌 */
     uint32_t slept_ms = 0;          /* 제때 깬 잠의 합 — 시계(RTC)는 망 시각으로 맞출 때 뛰므로 안 씀 */
     bool healthy = false;
     bool trial = ota_boot.kind == OTA_BOOT_TRIAL;   /* 원격 갱신으로 받은 새 판을 지켜보는 중 */
@@ -551,10 +589,15 @@ int main(void)
                 }
             }
         }
-        const uint32_t ms = app_step(&s_app);
+        uint32_t ms = app_step(&s_app);
         if (s_btn_irq) {
             s_btn_irq = false;
             button_check();
+        }
+        if (ms == LP_TICK_ACTIVE_MS) {
+            /* 1 s 주기는 RTC 초 경계 바로 뒤에 깨도록 (12/17 유섭님: 1 s 마다 읽어 1분 기록 = 60개 평균) —
+             * 그냥 1 s 를 자면 일한 시간(센서 50 ms 쯤)만큼 늘어져 한 분에 56번쯤 읽고 가끔 한 초를 건너뜀 */
+            ms = lp_align_1s(lp_subsec_ms());
         }
         /* LTE UART 가 켜져 있으면 Stop 대신 얕은 잠 — Stop 중엔 USART6 가 글자를 못 받음 (모듈 알림 · 서버 대답을 놓침) */
         if ((g_lte_uart.up ? lp_nap_ms(ms) : lp_sleep_ms(ms)) == LP_WAKE_TIMER && !healthy) {

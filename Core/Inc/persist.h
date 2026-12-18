@@ -12,8 +12,13 @@
 
 #define PERSIST_SETTINGS_LEN  54u   /* 옛 50 · 52 B 판도 읽힘: 빠진 칸은 0 */
 #define PERSIST_COUNTER_LEN   53u   /* 옛 38 · 42 · 43 · 49 B 판도 읽힘: 빠진 칸은 0 (11/18, 12/1 이벤트 순번 · 누설 시작 +6 B, 12/7 UDP 순번 +4 B) */
-#define PERSIST_CAL_LEN       40u   /* 교정값: 형식 1 · 칸 표시 1 · float 8개 (11/24) + 셀 문턱 mV 3개 (12/3, 옛 34 B 판은 0 = 기본값) */
-#define CAL_N                 8u
+/* 교정값: 형식 1 (40 B) = 형식 1 · 칸 표시 1 · float 8개 (11/24) + 셀 문턱 mV 3개 (12/3, 옛 34 B 판은 0 = 기본값)
+ *         형식 2 (54 B, 12/17) = 칸 9–14 가 하나라도 들어 있을 때만 씀 — 아래 cal_pack. 칸 9–14 를 안 넣은 동안은 형식 1 로 저장해
+ *         앞 펌웨어(원격 갱신을 되돌린 경우)도 그대로 읽음 */
+#define PERSIST_CAL_LEN       54u   /* 읽을 때 준비하는 크기 = 형식 2 (한 칸 NVLOG_MAX_DATA 54 B 에 꼭 맞음) */
+#define PERSIST_CAL_V1_LEN    40u
+#define CAL_N                 14u
+#define CAL_N_V1              8u
 
 typedef struct {
     double zero_pa;          /* 영점 Z */
@@ -26,8 +31,10 @@ typedef struct {
     int16_t batt_cal_mv;     /* 셀 전압 1점 보정값 (생산 때 실제 전압 − 잰 값) */
     uint16_t pg_fs_pa;       /* 정압 센서 만점 Pa — 0 = 기본(ABP2 006KG, 6000). 2.5 kPa 품번으로 바꾸면 2500 (11/17) */
     bool sdp_off;            /* SDP810 끔 (설정 04 00, 11/24) — 기본 0 = 켬. 저장 칸이 54 B 꽉 차서 17번 플래그 바이트의 비트 3 */
-    bool zero_auto;          /* 영점을 켤 때 알아서 잡음(사람이 확인 안 함) — 보고에 "영점 없음" 비트를 켜 두고, 흐름 없을 때 더 낮게 읽히면 내림.
+    bool zero_auto;          /* 영점을 켤 때 알아서 잡음(사람이 확인 안 함) — 보고에 "영점 없음" 비트를 켜 둠 (값은 버튼으로 잡기 전까지 그대로, 12/17).
                               * 17번 바이트 비트 4. 옛 판은 0 = 버튼으로 잡은 것 (12/3 검수 2번) */
+    uint8_t zero_src;        /* 영점을 어떻게 잡았나 (12/17, report.h REPORT_ZERO_M_*: 1 켤 때 HSC 만 · 2 버튼 HSC 만 · 3 SDP810 기준 · 4 원격) —
+                              * 17번 바이트 비트 5–7 (0–7). 옛 판은 0 = 모름 → 앱이 zero_auto 로 1 · 2 를 가림 */
 } settings_t;
 
 typedef struct {
@@ -60,9 +67,16 @@ enum {
     CAL_VISC_UPAS,      /* 가스 점성 20 °C, µPa·s */
     CAL_VISC_S_K,       /* Sutherland S */
     CAL_MOLAR_GMOL,     /* 가스 평균 분자량 */
+    /* 12/17 유섭님 (칸 9–14) */
+    CAL_SDP_C_RE_A,     /* SDP810 용 C = a + b ÷ Re 의 a (0 = 고정 C) */
+    CAL_SDP_C_RE_B,     /* b */
+    CAL_SDP_C_RE_MIN,   /* Re 최소 — 정수로 저장 (100–60000) */
+    CAL_Q_START,        /* 흐름 시작 문턱 m³/h (0 = 끔) — 0.0001 단위로 저장 */
+    CAL_FLOW_SRC,       /* 0 두 센서 평균 · 1 HSC 만 · 2 SDP810 만 */
+    CAL_ZERO_MODE,      /* 영점 방식 비트: 0 켤 때 영점 · 1 SDP810 따라가기 · 2 버튼 영점 · 3 원격 영점 (기본 15 = 다 켬) */
 };
 typedef struct {
-    uint8_t has;        /* 비트 k = v[k] 를 넣었음 */
+    uint16_t has;       /* 비트 k = v[k] 를 넣었음 (12/17: 16비트) */
     float v[CAL_N];
     /* 셀 문턱 (설정 명령 09, 12/3 유섭님) — 0 = 펌웨어 기본값. 교정값과 같은 저장 칸에 둠(설정 칸 54 B 가 꽉 참).
      * [0] 보내기 멈춤 · [1] 다시 보냄 · [2] LTE 켜기 최소 (app.h APP_BATT_OFF_MV · APP_BATT_ON_MV · APP_LTE_MIN_MV) */
@@ -80,8 +94,13 @@ nvlog_err_t settings_load(const nvlog_t *l, settings_t *s);   /* 없으면 기�
 nvlog_err_t settings_save(nvlog_t *l, const settings_t *s);
 nvlog_err_t counter_load(const nvlog_t *l, counter_t *c);
 nvlog_err_t counter_save(nvlog_t *l, const counter_t *c);
-size_t cal_pack(const cal_t *c, uint8_t *out);              /* PERSIST_CAL_LEN 바이트 */
-void cal_unpack(const uint8_t *in, cal_t *c);
+/* 쓴 길이를 돌려줌: 칸 9–14 가 없으면 형식 1 (40 B), 있으면 형식 2 (54 B):
+ *   0 형식 2 · 1–2 칸 표시(작은 쪽 먼저) · 3–34 칸 1–8 float · 35–40 셀 문턱 3개 · 41–48 칸 9 · 10 float ·
+ *   49–50 칸 11(정수) · 51–52 칸 12(0.0001 m³/h) · 53 칸 13(비트 0–1) + 칸 14(비트 4–7) */
+size_t cal_pack(const cal_t *c, uint8_t *out);              /* out 은 PERSIST_CAL_LEN 바이트 */
+void cal_unpack(const uint8_t *in, cal_t *c);               /* in 은 PERSIST_CAL_LEN 바이트 (짧은 기록은 0 으로 채운 것) */
+/* 칸 k 의 값을 저장되는 눈금으로 (칸 11–14 만 바뀜) — 앱이 명령을 받을 때 이걸로 맞춰 두어 다시 켜도 같은 값 */
+float cal_quant(unsigned k, float v);
 nvlog_err_t cal_load(const nvlog_t *l, cal_t *c);           /* 없으면 has 0 + NVLOG_E_EMPTY */
 nvlog_err_t cal_save(nvlog_t *l, const cal_t *c);
 

@@ -203,7 +203,8 @@ static void dump_cal(void)
     for (unsigned k = 0; k < CAL_N; k++) {
         fprintf(g_vec, "|%.9g", app_cal_value(&A, k));
     }
-    fprintf(g_vec, "\n");
+    /* 12/17 형식 2: 지금 영점(없으면 nan) · 영점 출처 */
+    fprintf(g_vec, "|%.9g|%u\n", A.settings.zero_set ? A.meter.zero_pa : NAN, (unsigned)app_zero_src(&A));
 }
 
 static const char *last_send(const char *prefix)
@@ -275,9 +276,11 @@ typedef struct {
     bool saved_ok;              /* 은행 바꾸는 순간: 누적 기록이 읽힘 */
     double saved_total, meter_total;    /* 그때 저장돼 있던 누적 · 계산 중인 누적 */
     uint32_t saved_unix, act_unix;
+    uint32_t keep_at_act;       /* 은행 바꾸는 순간의 백업 칸 (12/17 — LTE 표식이 지워져 있어야 함) */
 } otafl_t;
 static otafl_t OF;
 static ota_t OT;
+static uint32_t KEEPW;          /* 가짜 백업 칸 — '다시 켜도' 남음 (시험이 0 으로 하면 전원이 완전히 나간 것, 12/17) */
 
 static int of_erase(void *c, uint32_t off, uint32_t len)
 {
@@ -323,6 +326,7 @@ static int of_activate(void *c)
     f->saved_unix = k.unix_s;
     f->meter_total = A.meter.total_nm3;
     f->act_unix = B.now;
+    f->keep_at_act = KEEPW;
     return f->act_fail ? -1 : 0;
 }
 static const ota_ops_t OTA_OPS = {of_erase, of_write, of_read, of_verify, of_activate, &OF};
@@ -334,6 +338,8 @@ typedef struct {
     uint16_t lines;
     uint8_t sent[OF_SIZE / OTA_LINE_BYTES];   /* 줄마다 준 횟수 */
     int reqs, st_n, dropped, garbled, other_lines, offers;
+    int cal_lines;                  /* 교정값 보고(포트 4) 줄 수 (12/17) */
+    char last_cal[2 * APP_CAL_LEN + 1];
     uint8_t st[48][APP_OTA_STATUS_LEN];       /* 받은 상태 (온 차례대로) */
     char first_req[48];
     bool lossy;                 /* 처음 줄 때: 7줄에 하나는 빼고 · 11줄에 하나는 깨서 줌 */
@@ -345,6 +351,7 @@ typedef struct {
     int down_st;
 } srv_t;
 static srv_t SV;
+static int m17_ev(uint8_t kind, report_event_t *last);   /* 링에서 종류 kind 인 이벤트 기록 수 (정의는 아래 12/17 시험) */
 
 /* 명령 줄 "C,<hex>,<CRC-16 4 hex>" (app.c on_lte_line 규칙) — 부를 때마다 새 칸 (8개 돌려 씀) */
 static const char *cline(const char *hex)
@@ -431,6 +438,9 @@ static int srv_reply(void *ctx, const char *req, char *out, int cap)
                 }
                 s->st_n++;
             }
+        } else if (len == 19u + 2u * APP_CAL_LEN && strncmp(p, "AC1F09FFFE0A1B2C,4,", 19) == 0) {
+            s->cal_lines++;
+            snprintf(s->last_cal, sizeof(s->last_cal), "%.*s", (int)(2u * APP_CAL_LEN), p + 19);
         } else if (len > 0u) {
             s->other_lines++;
         }
@@ -673,7 +683,13 @@ static void test_events(void)
     app_set_keys(&A, DEV_EUI, APP_EUI, APP_KEY);
     ev_join();
     run_cap(4 * 60, false);
-    ok("켤 때 영점 잡힘 · 가입 · 이벤트 없음", A.settings.zero_set && R.joined && ev_n == 0 && A.counter.evt_seq == 0u);
+    {
+        /* 12/17: 켤 때 영점이 잡히면 영점 기록(종류 10)이 하나 — 이벤트 순번 0 을 씀 (아래 조리 기록은 1 부터) */
+        report_event_t ez;
+        ok("켤 때 영점 잡힘 · 가입 · 영점 기록(종류 10 · 순번 0) 하나가 포트 9 로 · 다른 이벤트 없음",
+           A.settings.zero_set && R.joined && ev_n == 1 && ev_of_hex(ev_hex[0], &ez) && ez.kind == REPORT_EV_ZERO && ez.seq == 0u &&
+               ez.ext[4] == REPORT_ZERO_M_BOOT && ez.ext[5] == REPORT_ZERO_R_OK && A.counter.evt_seq == 1u && A.evt_sent == 1u);
+    }
 
     printf("조리 한 번 → 포트 9 기록 하나 (시작 · 길이 · 부피)\n");
     {
@@ -687,10 +703,10 @@ static void test_events(void)
         const uint32_t t2 = B.now;                  /* 이 걸음에 처음 0 을 읽음 */
         B.s.dp_raw_pa = 0.0;
         run_cap(59, false);
-        ok("끝 확정(60 s) 전엔 기록 없음", A.evt_made == 0u && ev_n == 0);
+        ok("끝 확정(60 s) 전엔 기록 없음", A.evt_made == 1u && ev_n == 0);
         run_cap(3 * 60, false);
         report_event_t e;
-        ok("LoRa 포트 9 로 하나 · 조리 · 순번 0", ev_n == 1 && ev_of_hex(ev_hex[0], &e) && e.kind == REPORT_EV_COOK && e.seq == 0u);
+        ok("LoRa 포트 9 로 하나 · 조리 · 순번 1", ev_n == 1 && ev_of_hex(ev_hex[0], &e) && e.kind == REPORT_EV_COOK && e.seq == 1u);
         printf("       (시작 %lu = 처음 읽은 때 %lu − 1 · 길이 %lu s · %.4f m3 · %.4f Nm3)\n", (unsigned long)e.start_s,
                (unsigned long)t1, (unsigned long)e.dur_s, e.m3, e.nm3);
         ok("시작 = 처음 흐름을 읽은 때 − 1 s · 길이 = 흐름이 이어진 시간", e.start_s == t1 - 1u && e.dur_s == t2 - t1);
@@ -699,13 +715,13 @@ static void test_events(void)
         ok("부피 = 계산 모듈의 마지막 이벤트 값", fabs(e.m3 - A.meter.events.last_volume_m3) < 0.0001);
         ring_rec_t rec;
         report_event_t er;
-        ok("링에 포트 9 · 20 B 로 남고 '보냄' 표시", ring_ev(0, &rec, &er) && rec.len == 20u && rec.sent &&
-                                                         er.start_s == e.start_s && A.evt_sent == 1u);
+        ok("링에 포트 9 · 20 B 로 남고 '보냄' 표시", ring_ev(1, &rec, &er) && rec.len == 20u && rec.sent &&
+                                                         er.start_s == e.start_s && A.evt_sent == 2u);
         ok("1분 보고는 그대로: 만든 만큼 포트 1 로 한 번씩 · 순번 이어짐", p1_n == (int)(A.reports - r0) && p1_n >= 8 &&
                                                                          A.counter.report_seq == (uint16_t)(s0 + p1_n));
         uint32_t useq;
         ok("못 보낸 기록 없음", t_find_unsent(64, &useq) == RING_E_MISSING);
-        ok("이벤트 순번 저장 (다음 1)", A.counter.evt_seq == 1u);
+        ok("이벤트 순번 저장 (다음 2)", A.counter.evt_seq == 2u);
     }
 
     printf("고갈: 조리 중 정압이 0.3 × P_idle 아래 · 유량이 반 아래 60 s 넘음 → 조리 끝에 고갈 기록도\n");
@@ -722,9 +738,9 @@ static void test_events(void)
         run_cap(3 * 60, false);
         idle_gas();
         report_event_t ec, ed;
-        ok("고갈 1회 · 조리 · 고갈 기록 차례로 (순번 1 · 2)", A.meter.depletions == 1u && ev_n == 2 && ev_of_hex(ev_hex[0], &ec) &&
+        ok("고갈 1회 · 조리 · 고갈 기록 차례로 (순번 2 · 3)", A.meter.depletions == 1u && ev_n == 2 && ev_of_hex(ev_hex[0], &ec) &&
                                                              ev_of_hex(ev_hex[1], &ed) && ec.kind == REPORT_EV_COOK &&
-                                                             ed.kind == REPORT_EV_DEPLETION && ec.seq == 1u && ed.seq == 2u);
+                                                             ed.kind == REPORT_EV_DEPLETION && ec.seq == 2u && ed.seq == 3u);
         printf("       (고갈 시작 %lu · 길이 %lu s · %.4f m3)\n", (unsigned long)ed.start_s, (unsigned long)ed.dur_s, ed.m3);
         ok("고갈 시작 = 정압이 떨어진 읽기 − 1 s · 끝 = 조리 끝 (흐름이 멎은 때)", ed.start_s == td - 1u && ed.dur_s == te - td &&
                                                                                 ec.start_s + ec.dur_s == ed.start_s + ed.dur_s);
@@ -765,15 +781,15 @@ static void test_events(void)
         boot();                                     /* 누설 중 다시 켜짐 */
         ev_join();
         ok("다시 켜도 누설 중 · 시작 그대로 · 이벤트 순번 이어짐", A.meter.leak_active && A.counter.leak_start_s == ls &&
-                                                                  A.counter.evt_seq == 4u);
+                                                                  A.counter.evt_seq == 5u);
         run_cap(65u * 60u, false);
         const double q = A.meter.leak_flow_m3h;
         const uint32_t toff = B.now;
         B.s.dp_raw_pa = 0.0;
         run_cap(40u * 60u, false);
         report_event_t e;
-        ok("누설 기록 하나 · 순번 4 · 다시 세지 않음", ev_n == 1 && ev_of_hex(ev_hex[0], &e) && e.kind == REPORT_EV_LEAK &&
-                                                        e.seq == 4u && A.meter.leaks == 1u && !A.meter.leak_active);
+        ok("누설 기록 하나 · 순번 5 · 다시 세지 않음", ev_n == 1 && ev_of_hex(ev_hex[0], &e) && e.kind == REPORT_EV_LEAK &&
+                                                        e.seq == 5u && A.meter.leaks == 1u && !A.meter.leak_active);
         printf("       (시작 %lu · 길이 %lu s · %.4f m3 · 누설 유량 %.4f m3/h)\n", (unsigned long)e.start_s, (unsigned long)e.dur_s,
                e.m3, q);
         ok("시작 = 켜기 전 저장한 시작 (±1 s)", e.start_s + 1u >= ls && e.start_s <= ls + 1u);
@@ -791,20 +807,20 @@ static void test_events(void)
         B.s.dp_raw_pa = 0.0;
         run_cap(3 * 60, true);
         report_event_t e0;
-        ok("조리 기록을 보냈지만 실패 (순번 5)", ev_n >= 1 && ev_of_hex(ev_hex[0], &e0) && e0.seq == 5u);
+        ok("조리 기록을 보냈지만 실패 (순번 6)", ev_n >= 1 && ev_of_hex(ev_hex[0], &e0) && e0.seq == 6u);
         ring_rec_t rec;
         report_event_t er;
-        ok("링에 '안 보냄' 으로 남음", ring_ev(5, &rec, &er) && !rec.sent);
+        ok("링에 '안 보냄' 으로 남음", ring_ev(6, &rec, &er) && !rec.sent);
         char want[2 * REPORT_EVENT_LEN + 1];
         snprintf(want, sizeof(want), "%s", ev_hex[0]);
         boot();
         ev_join();
-        ok("다시 켜도 이벤트 순번 이어짐", A.counter.evt_seq == 6u);
+        ok("다시 켜도 이벤트 순번 이어짐", A.counter.evt_seq == 7u);
         ev_n = 0;
         const uint32_t res0 = A.evt_resends;
         run_cap(3 * 60, false);
         ok("다시 보냄: 같은 바이트 (순번 · 시작 그대로)", ev_n >= 1 && strcmp(ev_hex[0], want) == 0 && A.evt_resends > res0);
-        ok("이제 '보냄'", ring_ev(5, &rec, &er) && rec.sent);
+        ok("이제 '보냄'", ring_ev(6, &rec, &er) && rec.sent);
         const int n1 = ev_n;
         run_cap(5 * 60, false);
         ok("보낸 뒤로는 안 보냄", ev_n == n1);
@@ -814,9 +830,9 @@ static void test_events(void)
     {
         ev_n = 0;
         const uint32_t t = B.now;
-        report_event_t old = {REPORT_EV_COOK, 100u, t - 8u * 86400u, 600u, 0.1, 0.12, {0, 0, 0}, 0};
-        report_event_t d2 = {REPORT_EV_COOK, 101u, t - 2u * 86400u, 600u, 0.1, 0.12, {0, 0, 0}, 0};
-        report_event_t d1 = {REPORT_EV_VENT, 102u, t - 1u * 86400u, 600u, 0.0, 0.0, {0, 0, 0}, 0};
+        report_event_t old = {REPORT_EV_COOK, 100u, t - 8u * 86400u, 600u, 0.1, 0.12, {0, 0, 0}, 0, {0}};
+        report_event_t d2 = {REPORT_EV_COOK, 101u, t - 2u * 86400u, 600u, 0.1, 0.12, {0, 0, 0}, 0, {0}};
+        report_event_t d1 = {REPORT_EV_VENT, 102u, t - 1u * 86400u, 600u, 0.0, 0.0, {0, 0, 0}, 0, {0}};
         uint8_t b[REPORT_EVENT_LEN];
         uint32_t rs;
         wake();
@@ -841,7 +857,7 @@ static void test_events(void)
     printf("링엔 썼는데 누적 저장 전에 끊김 → 켤 때 링의 이벤트 순번 다음부터\n");
     {
         const uint16_t es = A.counter.evt_seq;
-        report_event_t x = {REPORT_EV_COOK, es, B.now - 100u, 60u, 0.01, 0.01, {0, 0, 0}, 0};
+        report_event_t x = {REPORT_EV_COOK, es, B.now - 100u, 60u, 0.01, 0.01, {0, 0, 0}, 0, {0}};
         uint8_t b[REPORT_EVENT_LEN];
         uint32_t rs;
         report_event_encode(&x, b);
@@ -921,13 +937,14 @@ static void test_batt_gone(void)
     ev_join();
     ev_n = p1_n = lte9_n = 0;
     run_cap(4 * 60, false);
+    ev_n = 0;                                       /* 12/17: 켤 때 영점 기록(종류 10) 하나가 이 사이에 나감 — 아래는 그 뒤부터 셈 (evt_made 1) */
     {
         /* 매분 송신에 걸려 250 mV 씩 오르내림 (실제 기록은 20 mV 안 — 넉넉히 잡음) */
         for (int i = 0; i < 20; i++) {
             B.batt = (i % 2) ? 3550 : 3800;
             run_cap(60, false);
         }
-        ok("20분 동안 250 mV 오르내림 → 의심 없음 · 포트 9 기록 없음", !A.gone_on && A.gone_sets == 0u && ev_n == 0 && A.evt_made == 0u);
+        ok("20분 동안 250 mV 오르내림 → 의심 없음 · 포트 9 기록 없음", !A.gone_on && A.gone_sets == 0u && ev_n == 0 && A.evt_made == 1u);
         /* LTE 를 켜 둔 3분 동안 3.35 V 까지 700 mV 꺼졌다가 끄면 돌아옴 — 켜짐 · 꺼짐이 바뀐 사이는 안 견줌 */
         FL.body_cb = ev_srv;
         FL.body_ctx = NULL;
@@ -943,7 +960,7 @@ static void test_batt_gone(void)
         cap_pre = NULL;
         report_t r;
         ok("LTE 세션(700 mV 꺼짐 · 3–4분) 한 번 → 의심 없음", was_up && !lte_busy(&LT) && !A.gone_on && A.gone_sets == 0u && ev_n == 0 &&
-                                                              A.evt_made == 0u && lte9_n == 0);
+                                                              A.evt_made == 1u && lte9_n == 0);
         ok("1분 보고는 그대로 34 B · 셀 4050 mV", last_report(&r) && r.batt_mv == 4050u && REPORT_LEN == 34u);
     }
 
@@ -1424,7 +1441,7 @@ static void test_ack_fix(void)
         A.time_synced = false;
         A.timereq_on = false;
         const uint32_t sy0 = A.time_syncs;
-        for (int g = 0; g < 2000 && A.time_syncs == sy0; g++) {
+        for (int g = 0; g < 20000 && A.time_syncs == sy0; g++) {
             sq_tick();
         }
         const int32_t left = (int32_t)(A.next_evt_s - B.now);
@@ -1554,6 +1571,9 @@ static void test_lte_timesync(void)
     ok("다음 묶음 대답의 T 줄로 맞춤 (2시간 안 기다리고 바로 · 받은 뒤 흐른 초 더함)", A.time_synced && B.now >= want && B.now < want + 120u &&
        A.last_minute == B.now / 60u);
     S2.t_line = 1700000000u;   /* 2023 — 2026 앞 값 */
+    /* 12/17: 맞추자마자 시계 맞춤 기록(종류 12) 줄이 LTE 로 나가고, 그 대답은 위에서 t_line 을 바꾸기 앞에 이미 만들어져 옛(맞는) T 줄을 한 번 더 실음 —
+     * 그 대답이 지나간 뒤부터 '2026 앞 시각' 을 봄 (전엔 맞춘 걸음에 나가는 줄이 없었음) */
+    sq_run(30);
     A.time_synced = false;
     const uint32_t before = B.now;
     sq_run(61 * 60);
@@ -1728,7 +1748,7 @@ static void test_udp_hourly(void)
     const int l0 = S2.lte_n, p0 = S2.posts, sends0 = FL.udp_sends;
     const long up0 = FL.udp_up_bytes, dn0 = FL.udp_dn_bytes;
     S2.max_lines = 0;
-    for (int g = 0; g < 2000 && A.hb_sessions == 2u; g++) {
+    for (int g = 0; g < 20000 && A.hb_sessions == 2u; g++) {
         sq_tick();
     }
     for (int g = 0; g < 600 && A.hb_on; g++) {
@@ -1755,7 +1775,7 @@ static void test_udp_hourly(void)
     /* 대답 패킷이 한 번 사라짐 → 그 묶음 안에서 다시 보내 끝냄 */
     FL.udp_lose = 1;
     const uint32_t ok0 = A.hb_ok;
-    for (int g = 0; g < 2000 && A.hb_sessions == 3u; g++) {
+    for (int g = 0; g < 20000 && A.hb_sessions == 3u; g++) {
         sq_tick();
     }
     for (int g = 0; g < 600 && A.hb_on; g++) {
@@ -2129,6 +2149,1440 @@ static void test_udp_hourly_ctr_fail(void)
     s2_off();
 }
 
+
+/* ---------- 12/17 유섭님 결정: 1 s 측정 · 차압 센서 둘 · 흐름 시작 문턱 · SDP810 기준 영점 · 원격 영점 · 교정값 칸 09–0E ---------- */
+
+/* 새 계량기를 처음 켬 (빈 플래시 · 시계 맞음). sdp = 가짜 보드에 SDP810 이 있음 */
+static void m17_new(bool sdp, double hsc_raw, double sdp_pa)
+{
+    chip_new();
+    fresh();
+    memset(&B, 0, sizeof(B));
+    fake_lte_new(&FL, &B.now);
+    lte_io_t lio;
+    fake_lte_io(&FL, &lio);
+    lte_init(&LT, &lio);
+    B.now = 1794819600u + 5u;
+    B.time_ok = true;
+    B.sensors_ok = true;
+    B.batt = 3800;
+    idle_gas();
+    B.s.dp_raw_pa = hsc_raw;
+    B.s.dp2_ok = sdp;
+    B.s.dp2_pa = sdp_pa;
+    boot();
+}
+
+/* 링에서 종류 kind 인 이벤트 기록 수. 가장 새 것을 *last 에 */
+static int m17_ev(uint8_t kind, report_event_t *last)
+{
+    int n = 0;
+    wake();
+    for (uint32_t q = RING.oldest_seq; q < RING.next_seq; q++) {
+        ring_rec_t rec;
+        report_event_t e;
+        if (ring_read(&RING, q, &rec) == RING_OK && rec.port == REPORT_EVENT_PORT && report_event_decode(rec.report, rec.len, &e) &&
+            e.kind == kind) {
+            n++;
+            if (last != NULL) {
+                *last = e;
+            }
+        }
+    }
+    return n;
+}
+
+static int m17_i16(const report_event_t *e, unsigned at)    /* ext[at] 의 부호 16비트 (0.01 Pa) */
+{
+    return (int16_t)(uint16_t)(e->ext[at] << 8 | e->ext[at + 1u]);
+}
+
+static float m17_f32(const uint8_t *b)
+{
+    const uint32_t u = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* 서명 확인된 UDP 대답으로 온 명령 줄처럼 넣음 (signed_ = false 면 HTTPS 본문 줄) — hex 는 명령 바이트 */
+static void m17_lte_cmd(const uint8_t *cmd, size_t n, bool signed_)
+{
+    char line[2 + 2 * 40 + 6];
+    int at = snprintf(line, sizeof(line), "C,");
+    for (size_t i = 0; i < n; i++) {
+        at += snprintf(line + at, sizeof(line) - (size_t)at, "%02X", cmd[i]);
+    }
+    snprintf(line + at, sizeof(line) - (size_t)at, ",%04X", ota_crc16(cmd, n));
+    LT.line_signed = signed_;
+    LT.on_line(LT.on_line_ctx, line);
+    LT.line_signed = false;
+}
+
+static void test_1217(void)
+{
+    report_t r;
+    report_event_t e;
+    uint8_t cb[APP_CAL_LEN];
+    uint8_t mc[64];
+
+    printf("12/17 측정은 늘 1 s · 1분 기록 = 1 s 값 60개의 평균\n");
+    m17_new(false, 0.0, 0.0);
+    run_for(3 * 60);
+    while (B.now % 60u != 1u) {
+        B.now += app_step(&A) / 1000u;
+    }
+    {
+        const uint32_t rep0 = A.reports;
+        int steps = 0;
+        bool all_1s = true;
+        for (int k = 0; k < 60; k++) {
+            B.s.pg_pa = 600.0 + 2.0 * k;            /* 평균 659 */
+            const uint32_t ms = app_step(&A);
+            all_1s = all_1s && ms == 1000u;
+            B.now += ms / 1000u;
+            steps++;
+        }
+        ok("쉴 때도 걸음마다 1 s · 60번에 1분 기록 하나", all_1s && steps == 60 && A.reports == rep0 + 1u);
+        ok("그 기록의 정압 = 60개 평균(659 Pa) · 측정 시간이 꽉 참('모자람' 비트 없음)", last_report(&r) && r.pg_pa == 659.0 &&
+                                                                                       !(r.flags & REPORT_F_INCOMPLETE));
+        idle_gas();
+    }
+
+    printf("12/17 SDP810 기준 켤 때 영점: (HSC − SDP810) 30쌍 · 흐름 없음 · 고름 → 확인된 영점\n");
+    m17_new(true, 3.75, 0.20);
+    ok("방출 기준을 안 넣은 판은 방출 높이를 스스로 배움 · 영점 방식 기본 15(다 켬)", A.meter.cfg.vent_learn && app_zero_mode(&A) == APP_ZM_DEFAULT &&
+                                                                                 app_zero_src(&A) == REPORT_ZERO_M_NONE);
+    run_for(29);
+    ok("29번 읽은 것으로는 아직", !A.settings.zero_set && A.zero_events == 0u);
+    run_for(2);
+    ok("30번째에 영점 = HSC − SDP810 평균 3.55 Pa · 확인된 영점(임시 아님) · 출처 3", A.settings.zero_set && !A.settings.zero_auto &&
+       fabs(A.settings.zero_pa - 3.55) < 1e-9 && fabs(A.meter.zero_pa - 3.55) < 1e-9 && app_zero_src(&A) == REPORT_ZERO_M_SDP && A.boot_zero_done);
+    ok("영점 기록(종류 10): 앞 영점 없음 → 3.55 · 방법 3 · 잡음 · SDP810 평균 0.20 · 잰 값 3.55 · 흔들림 0 · 켤 때",
+       m17_ev(REPORT_EV_ZERO, &e) == 1 && e.ext[0] == 0x80 && e.ext[1] == 0x00 && m17_i16(&e, 2) == 355 && e.ext[4] == REPORT_ZERO_M_SDP &&
+           e.ext[5] == REPORT_ZERO_R_OK && m17_i16(&e, 6) == 20 && m17_i16(&e, 8) == 355 && e.ext[10] == 0 && e.ext[11] == REPORT_ZERO_BY_BOOT &&
+           e.dur_s == 0u);
+    run_for(2 * 60);
+    ok("1분 보고: '영점 없음' 비트 꺼짐 · 유량 0 · 차압 칸 = HSC 평균(영점 뺀 0.20) · SDP810 칸 0.20", last_report(&r) &&
+       !(r.flags & REPORT_F_ZERO_UNSET) && r.flow_nm3h == 0.0 && fabs(r.dp_pa - 0.20) < 0.026 && fabs(r.sdp_dp_pa - 0.20) < 0.011);
+    (void)app_cal_encode(&A, cb);
+    ok("교정값 보고 형식 2: 51 B · 형식 02 · 넣은 칸 0000 · 센서 0 + 영점 출처 3 (0x30) · 영점 방식 0F · 지금 영점 3.55 Pa (0163)",
+       APP_CAL_LEN == 51u && cb[0] == 2u && cb[1] == 0u && cb[2] == 0u && cb[47] == 0x30u && cb[48] == 0x0Fu && cb[49] == 0x01u && cb[50] == 0x63u);
+    ok("  기본값: SDP810 a 0.93671 · b −134.55 · Re 최소 1774 · 흐름 문턱 0", fabsf(m17_f32(&cb[35]) - 0.93671f) < 1e-6f &&
+       fabsf(m17_f32(&cb[39]) + 134.55f) < 1e-4f && cb[43] == 0x06u && cb[44] == 0xEEu && cb[45] == 0u && cb[46] == 0u &&
+       fabsf(m17_f32(&cb[3]) - 0.97739f) < 1e-6f);
+    ok("영점이 바뀌면 교정값 보고(지금 영점 · 출처)를 올릴 차례로 둠", A.cal_report_pending && A.cal_lte_pending);
+    dump_cal();
+    boot();
+    B.s.dp_raw_pa = 9.0;                            /* 다시 켠 뒤 HSC 가 달라져 있어도 */
+    run_for(2 * 60);
+    ok("다시 켜도 영점 · 출처 그대로 — 확인된 영점은 켤 때 다시 안 잡음", fabs(A.settings.zero_pa - 3.55) < 1e-9 && app_zero_src(&A) == REPORT_ZERO_M_SDP &&
+                                                                         !A.settings.zero_auto && A.zero_events == 0u && m17_ev(REPORT_EV_ZERO, NULL) == 1);
+
+    printf("12/17 켤 때 SDP810 이 흐름을 보면 미루고, 그친 뒤 알아서 잡음\n");
+    m17_new(true, 33.75, 30.0);                     /* 조리 중에 켜짐 */
+    run_for(3 * 60);
+    ok("흐름 중(|SDP810| > 1 Pa)엔 안 잡음 · 영점 없음 그대로 · 기록 없음", !A.settings.zero_set && !A.boot_zero_done && A.zero_events == 0u &&
+                                                                         strstr(B.zero_log, "미룸") != NULL);
+    ok("그동안 조리는 두 센서 평균으로 계량 (영점 없이)", A.meter.total_m3 > 0.0 && A.meter.src_last == METER_SRC_AVG);
+    for (int k = 0; k < 90; k++) {                  /* 흐름이 그쳤지만 HSC 가 ±5 Pa 로 흔들림 */
+        B.s.dp_raw_pa = 3.75 + ((k & 1) ? 5.0 : -5.0);
+        B.s.dp2_pa = 0.0;
+        B.now += app_step(&A) / 1000u;
+    }
+    ok("차이가 10 Pa 로 흔들리는 동안도 안 잡음 (최대 − 최소 ≥ 3 Pa)", !A.settings.zero_set && A.zero_events == 0u);
+    B.s.dp_raw_pa = 3.75;
+    run_for(29);
+    ok("고른 값이 30번 다 차기 전엔 아직 (흔들린 값이 하나만 남아 있어도 최대 − 최소 5 Pa)", !A.settings.zero_set);
+    run_for(2);
+    ok("다 차면 알아서 잡음 → 3.75 Pa · 확인된 영점", A.settings.zero_set && !A.settings.zero_auto && fabs(A.settings.zero_pa - 3.75) < 1e-9 &&
+                                                      app_zero_src(&A) == REPORT_ZERO_M_SDP);
+    m17_new(true, 25.0, 0.0);
+    run_for(3 * 60);
+    ok("두 센서 차이가 ±20 Pa 를 넘으면 안 잡음 (센서 이상 · 관 빠짐)", !A.settings.zero_set && A.zero_events == 0u);
+
+    printf("12/17 SDP810 이 없으면 전처럼 HSC 만 (임시) — 다음에 켤 때 SDP810 이 있으면 SDP810 기준으로 바꿈\n");
+    m17_new(false, 3.75, 0.0);
+    run_for(60);
+    ok("SDP810 없는 판: HSC 평균 3.75 Pa 를 임시 영점으로 · 출처 1", A.settings.zero_set && A.settings.zero_auto && fabs(A.settings.zero_pa - 3.75) < 1e-9 &&
+                                                                    app_zero_src(&A) == REPORT_ZERO_M_BOOT);
+    ok("영점 기록: 방법 1 · SDP810 없음(8000) · 잰 값 3.75", m17_ev(REPORT_EV_ZERO, &e) == 1 && e.ext[4] == REPORT_ZERO_M_BOOT &&
+                                                          e.ext[6] == 0x80 && e.ext[7] == 0x00 && m17_i16(&e, 8) == 375 && m17_i16(&e, 2) == 375);
+    B.s.dp2_ok = true;
+    B.s.dp2_pa = 0.10;
+    run_for(2 * 60);
+    ok("같은 켜짐에서 SDP810 이 뒤늦게 보여도 그대로 (켤 때 영점은 끝남)", A.settings.zero_auto && fabs(A.settings.zero_pa - 3.75) < 1e-9);
+    A.meter.cfg.zero_track_tau_s = 0.0;
+    boot();
+    run_for(40);
+    ok("다시 켜면: 임시 영점 → SDP810 기준 3.65 Pa 로 바꾸고 확인된 영점 · 출처 3", !A.settings.zero_auto && fabs(A.settings.zero_pa - 3.65) < 1e-9 &&
+                                                                                app_zero_src(&A) == REPORT_ZERO_M_SDP);
+    ok("영점 기록: 앞 3.75 → 3.65 · 방법 3", m17_ev(REPORT_EV_ZERO, &e) == 2 && m17_i16(&e, 0) == 375 && m17_i16(&e, 2) == 365 &&
+                                            e.ext[4] == REPORT_ZERO_M_SDP && e.ext[11] == REPORT_ZERO_BY_BOOT);
+    {
+        /* 12/17 앞 펌웨어가 저장한 설정(17번 바이트 비트 5–7 = 0): 출처를 zero_auto 로 가림 */
+        A.settings.zero_src = 0u;
+        A.settings.zero_auto = true;
+        const bool s1 = app_zero_src(&A) == REPORT_ZERO_M_BOOT;
+        A.settings.zero_auto = false;
+        ok("앞 펌웨어의 영점: 임시였으면 출처 1 · 아니면 2(버튼)", s1 && app_zero_src(&A) == REPORT_ZERO_M_BUTTON);
+        A.settings.zero_src = REPORT_ZERO_M_SDP;
+    }
+
+    printf("12/17 버튼 영점: SDP810 이 있으면 그것을 기준으로 — 흐름이 있으면 거절\n");
+    {
+        const double z0 = A.settings.zero_pa;
+        B.s.dp_raw_pa = 34.0;
+        B.s.dp2_pa = 30.0;
+        run_for(40);
+        const uint32_t ze = A.zero_events;
+        ok("흐름 중에 누르면 거절 · 영점 그대로", !app_zero(&A) && A.settings.zero_pa == z0 && A.zero_events == ze + 1u);
+        run_for(2);
+        ok("  거절 기록: 방법 3 · 결과 2(흐름) · 버튼 · 앞 = 지금 영점 · SDP810 30 Pa", m17_ev(REPORT_EV_ZERO, &e) == 3 && e.ext[4] == REPORT_ZERO_M_SDP &&
+           e.ext[5] == REPORT_ZERO_R_FLOW && e.ext[11] == REPORT_ZERO_BY_BUTTON && m17_i16(&e, 0) == m17_i16(&e, 2) && m17_i16(&e, 6) == 3000);
+        B.s.dp_raw_pa = 4.0;
+        B.s.dp2_pa = 0.0;
+        run_for(150);                               /* 조리 끝(60 s) + 30번 */
+        ok("흐름 없을 때 누르면 SDP810 기준 4.0 Pa · 출처 3", app_zero(&A) && fabs(A.settings.zero_pa - 4.0) < 1e-9 && app_zero_src(&A) == REPORT_ZERO_M_SDP);
+        B.s.dp2_ok = false;
+        B.s.dp_raw_pa = 5.0;
+        run_for(40);
+        ok("SDP810 이 없으면(꺼 둠 · 못 읽음) 전처럼 HSC 평균 5.0 Pa · 출처 2", app_zero(&A) && fabs(A.settings.zero_pa - 5.0) < 1e-9 &&
+                                                                              app_zero_src(&A) == REPORT_ZERO_M_BUTTON && !A.settings.zero_auto);
+        boot();
+        ok("  다시 켜도 출처 2", app_zero_src(&A) == REPORT_ZERO_M_BUTTON && fabs(A.settings.zero_pa - 5.0) < 1e-9);
+        run_for(5);
+        const uint8_t zm_nobtn[6] = {APP_CFG_CAL, 0x0E, 0x41, 0x30, 0x00, 0x00};     /* 0E = 11.0 (비트 2 버튼 끔) */
+        ok("영점 방식 0E = 11 (버튼 영점 끔) 받음", app_downlink(&A, APP_CFG_PORT, zm_nobtn, 6) && app_zero_mode(&A) == 11u);
+        ok("  그러면 버튼을 눌러도 거절 (결과 6)", !app_zero(&A) && fabs(A.settings.zero_pa - 5.0) < 1e-9);
+        run_for(2);
+        ok("  거절 기록: 방법 0 · 결과 6 · 버튼", m17_ev(REPORT_EV_ZERO, &e) >= 1 && e.ext[4] == REPORT_ZERO_M_NONE && e.ext[5] == REPORT_ZERO_R_MODE &&
+                                               e.ext[11] == REPORT_ZERO_BY_BUTTON);
+        const uint8_t zm_def[6] = {APP_CFG_CAL, 0x8E, 0, 0, 0, 0};
+        ok("  8E → 영점 방식 기본값(15)", app_downlink(&A, APP_CFG_PORT, zm_def, 6) && app_zero_mode(&A) == 15u);
+    }
+
+    printf("12/17 원격 영점 (설정 0A): SDP810 기준 절차만 — 안 맞으면 거절\n");
+    {
+        const uint8_t zcmd[1] = {APP_CFG_ZERO};
+        const uint8_t zbad[2] = {APP_CFG_ZERO, 0x01};
+        run_for(40);
+        const double z0 = A.settings.zero_pa;       /* 5.0 (버튼 · SDP810 없음) */
+        ok("길이가 1 B 가 아니면 모르는 명령", !app_downlink(&A, APP_CFG_PORT, zbad, 2));
+        uint32_t ze = A.zero_events;
+        ok("SDP810 이 없으면 거절 (원격으로는 HSC 만으로 안 잡음) · 영점 그대로", !app_downlink(&A, APP_CFG_PORT, zcmd, 1) && A.settings.zero_pa == z0 &&
+                                                                              A.zero_events == ze + 1u);
+        run_for(2);
+        ok("  거절 기록: 방법 4 · 결과 1(SDP810 없음) · 원격", m17_ev(REPORT_EV_ZERO, &e) >= 1 && e.ext[4] == REPORT_ZERO_M_REMOTE &&
+                                                           e.ext[5] == REPORT_ZERO_R_NO_SDP && e.ext[11] == REPORT_ZERO_BY_REMOTE);
+        B.s.dp2_ok = true;
+        B.s.dp2_pa = 0.3;
+        B.s.dp_raw_pa = 5.5;
+        run_for(10);
+        ok("SDP810 값이 30번 다 차기 전엔 거절 (SDP810 없는 읽기가 섞임)", !app_downlink(&A, APP_CFG_PORT, zcmd, 1) && A.settings.zero_pa == z0);
+        run_for(30);
+        ze = A.zero_events;
+        ok("조건이 맞으면 잡음 → HSC − SDP810 = 5.2 Pa · 출처 4 · 확인된 영점", app_downlink(&A, APP_CFG_PORT, zcmd, 1) &&
+           fabs(A.settings.zero_pa - 5.2) < 1e-9 && fabs(A.meter.zero_pa - 5.2) < 1e-9 && app_zero_src(&A) == REPORT_ZERO_M_REMOTE &&
+               !A.settings.zero_auto && A.zero_events == ze + 1u && A.cal_report_pending);
+        run_for(2);
+        /* 앞 영점: 버튼 5.0 에서 SDP810 이 보인 40 s 동안 5.2 쪽으로 조금 따라감 (τ 600 s → +0.01 Pa 쯤) */
+        ok("  기록: 앞 5.0(따라가던 값) → 5.2 · 방법 4 · 잡음 · SDP810 0.30 · 원격", m17_ev(REPORT_EV_ZERO, &e) >= 1 && m17_i16(&e, 0) >= 500 &&
+           m17_i16(&e, 0) <= 502 && m17_i16(&e, 2) == 520 &&
+           e.ext[4] == REPORT_ZERO_M_REMOTE && e.ext[5] == REPORT_ZERO_R_OK && m17_i16(&e, 6) == 30 && e.ext[11] == REPORT_ZERO_BY_REMOTE);
+        (void)app_cal_encode(&A, cb);
+        ok("  교정값 보고: 영점 출처 4 (0x40) · 지금 영점 5.20 Pa (0208)", cb[47] == 0x40u && cb[49] == 0x02u && cb[50] == 0x08u);
+        dump_cal();
+        B.s.dp2_pa = 12.0;
+        B.s.dp_raw_pa = 17.2;
+        run_for(40);
+        ok("흐름이 있으면(SDP810 12 Pa) 거절 · 영점 그대로", !app_downlink(&A, APP_CFG_PORT, zcmd, 1) && fabs(A.settings.zero_pa - 5.2) < 1e-9);
+        run_for(2);
+        ok("  거절 기록: 결과 2(흐름)", m17_ev(REPORT_EV_ZERO, &e) >= 1 && e.ext[5] == REPORT_ZERO_R_FLOW && e.ext[4] == REPORT_ZERO_M_REMOTE);
+        B.s.dp2_pa = 0.0;
+        B.s.dp_raw_pa = 5.2;
+        run_for(120);
+        const uint8_t zm_norem[6] = {APP_CFG_CAL, 0x0E, 0x40, 0xE0, 0x00, 0x00};     /* 0E = 7.0 (비트 3 원격 끔) */
+        ok("영점 방식 0E = 7 (원격 영점 끔)이면 거절 (결과 6)", app_downlink(&A, APP_CFG_PORT, zm_norem, 6) && !app_downlink(&A, APP_CFG_PORT, zcmd, 1));
+        run_for(2);
+        ok("  거절 기록: 방법 0 · 결과 6 · 원격", m17_ev(REPORT_EV_ZERO, &e) >= 1 && e.ext[4] == REPORT_ZERO_M_NONE && e.ext[5] == REPORT_ZERO_R_MODE &&
+                                               e.ext[11] == REPORT_ZERO_BY_REMOTE);
+        const uint8_t zm_def[6] = {APP_CFG_CAL, 0x8E, 0, 0, 0, 0};
+        (void)app_downlink(&A, APP_CFG_PORT, zm_def, 6);
+
+        /* LTE 로는 서명이 확인된 UDP 대답 줄일 때만 (05 와 같음) */
+        ok("(LTE 보낼 곳 넣기)", app_set_lte_link(&A, "h.example.com", "/lte/tok") && LT.on_line != NULL);
+        B.s.dp_raw_pa = 5.6;                        /* HSC 가 0.4 Pa 흘렀음 */
+        A.meter.cfg.zero_track_tau_s = 0.0;         /* (따라가기를 끄고 원격 영점만 봄) */
+        run_for(40);
+        ze = A.zero_events;
+        m17_lte_cmd(zcmd, 1, false);
+        run_for(3);
+        ok("HTTPS 본문으로 온 0A 는 CRC 가 맞아도 무시", A.zero_events == ze && A.lte_cmd_len == 0u && fabs(A.settings.zero_pa - 5.2) < 1e-9);
+        m17_lte_cmd(zcmd, 1, true);
+        run_for(3);
+        ok("서명 확인된 UDP 대답으로 온 0A 는 받음 → 5.6 Pa", A.zero_events == ze + 1u && fabs(A.settings.zero_pa - 5.6) < 1e-9 &&
+                                                            app_zero_src(&A) == REPORT_ZERO_M_REMOTE);
+    }
+
+    printf("12/17 교정값 칸 09–0E: 범위 · 저장 눈금 · 다시 켜도 그대로 · 이벤트 기록 종류 11\n");
+    {
+        m17_new(true, 0.0, 0.0);
+        run_for(40);
+        const uint8_t k3[3] = {9, 10, 11};
+        const float v3[3] = {0.95f, -140.0f, 1800.4f};
+        uint32_t ce = A.cal_events;
+        ok("09 · 0A · 0B (SDP810 a 0.95 · b −140 · Re 최소 1800.4) 한 명령에 → 받음 · Re 최소는 정수 1800 으로",
+           app_downlink(&A, APP_CFG_PORT, mc, cal_multi(mc, k3, v3, 3)) && fabs(A.meter.cfg.sdp_c_re_a - 0.95) < 1e-6 && A.meter.cfg.sdp_c_re_b == -140.0 &&
+               A.meter.cfg.sdp_c_re_min == 1800.0 && A.cal.has == 0x0700u && A.cal_events == ce + 1u);
+        ok("HSC 식은 그대로", A.meter.cfg.c_re_a == 0.97739 && A.meter.cfg.c_re_b == -158.91 && A.meter.cfg.c_re_min == 1725.0);
+        run_for(2);
+        ok("교정값 기록(종류 11): 바뀐 칸 0700 · 가장 낮은 칸 9 · 온 길 0(직접) · 앞 0.93671 → 새 0.95", m17_ev(REPORT_EV_CAL, &e) == 1 &&
+           e.ext[0] == 0x07 && e.ext[1] == 0x00 && e.ext[2] == 9 && e.ext[3] == 0 && fabsf(m17_f32(&e.ext[4]) - 0.93671f) < 1e-6f &&
+               fabsf(m17_f32(&e.ext[8]) - 0.95f) < 1e-6f && e.dur_s == 0u);
+        uint8_t c6[6];
+        const uint16_t has0 = A.cal.has;
+        cal_cmd(c6, 9, 1.5f);
+        const bool r_a = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        cal_cmd(c6, 10, -900.0f);                   /* Re 1800 에서 C = 0.45 */
+        const bool r_b = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        cal_cmd(c6, 11, 70000.0f);
+        const bool r_re = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        cal_cmd(c6, 12, 1.5f);
+        const bool r_q = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        cal_cmd(c6, 12, -0.1f);
+        const bool r_qn = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        cal_cmd(c6, 13, 3.0f);
+        const bool r_s = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        cal_cmd(c6, 13, 1.5f);
+        const bool r_sf = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        cal_cmd(c6, 14, 16.0f);
+        const bool r_z = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        cal_cmd(c6, 14, 2.5f);
+        const bool r_zf = !app_downlink(&A, APP_CFG_PORT, c6, 6);
+        ok("범위 밖은 무시: a 1.5 · b −900(C 0.45) · Re 70000 · 문턱 1.5 · −0.1 · 센서 3 · 1.5 · 영점 방식 16 · 2.5",
+           r_a && r_b && r_re && r_q && r_qn && r_s && r_sf && r_z && r_zf && A.cal.has == has0 && A.cal_events == ce + 1u);
+        cal_cmd(c6, 12, 0.20004f);
+        ok("0C 0.20004 → 흐름 시작 문턱 0.2 m³/h (0.0001 단위)", app_downlink(&A, APP_CFG_PORT, c6, 6) && fabs(A.meter.cfg.q_start_m3h - 0.2) < 1e-7 &&
+                                                               A.cal.v[CAL_Q_START] == 0.2f);
+        cal_cmd(c6, 13, 2.0f);
+        ok("0D 2 → SDP810 만", app_downlink(&A, APP_CFG_PORT, c6, 6) && A.meter.cfg.flow_src == METER_SRC_SDP);
+        cal_cmd(c6, 14, 13.0f);
+        ok("0E 13 → SDP810 따라가기 끔 (비트 1) · 나머지 켬", app_downlink(&A, APP_CFG_PORT, c6, 6) && app_zero_mode(&A) == 13u &&
+                                                           A.meter.cfg.zero_track_tau_s == 0.0);
+        ok("넣은 칸 표시 3F00 (칸 09–0E)", A.cal.has == 0x3F00u);
+        {
+            uint8_t raw[PERSIST_CAL_LEN];
+            size_t got = 0;
+            wake();
+            ok("저장은 형식 2 (54 B)", nvlog_load(&NCAL, raw, sizeof(raw), &got) == NVLOG_OK && got == 54u && raw[0] == 2u);
+        }
+        (void)app_cal_encode(&A, cb);
+        ok("교정값 보고: 넣은 칸 3F00 · a 0.95 · b −140 · Re 1800 (0708) · 문턱 2000 (07D0) · 센서 2 · 영점 방식 0D",
+           cb[0] == 2u && cb[1] == 0x3Fu && cb[2] == 0x00u && fabsf(m17_f32(&cb[35]) - 0.95f) < 1e-7f && m17_f32(&cb[39]) == -140.0f &&
+               cb[43] == 0x07u && cb[44] == 0x08u && cb[45] == 0x07u && cb[46] == 0xD0u && (cb[47] & 0x0Fu) == 2u && cb[48] == 0x0Du);
+        dump_cal();
+        boot();
+        ok("다시 켜도 그대로 (칸 09–0E)", A.cal.has == 0x3F00u && fabs(A.meter.cfg.sdp_c_re_a - 0.95) < 1e-6 && A.meter.cfg.sdp_c_re_b == -140.0 &&
+                                         A.meter.cfg.sdp_c_re_min == 1800.0 && fabs(A.meter.cfg.q_start_m3h - 0.2) < 1e-7 &&
+                                         A.meter.cfg.flow_src == METER_SRC_SDP && app_zero_mode(&A) == 13u && A.meter.cfg.zero_track_tau_s == 0.0);
+        run_for(5);
+        ce = A.cal_events;
+        cal_cmd(c6, 12, 0.2f);
+        ok("같은 값을 또 보내도 받음 · 기록은 남김 (바뀐 칸 0000)", app_downlink(&A, APP_CFG_PORT, c6, 6) && A.cal_events == ce + 1u);
+        run_for(2);
+        ok("  기록: 바뀐 칸 0000 · 칸 0 · 앞 · 새 값 FFFFFFFF", m17_ev(REPORT_EV_CAL, &e) >= 1 && e.ext[0] == 0 && e.ext[1] == 0 && e.ext[2] == 0 &&
+                                                              e.ext[4] == 0xFF && e.ext[11] == 0xFF);
+        const uint8_t ask[2] = {APP_CFG_CAL, 0xFF};
+        ok("05 FF (보고만)은 기록을 안 남김", app_downlink(&A, APP_CFG_PORT, ask, 2) && A.cal_events == ce + 1u);
+        const uint8_t k2[2] = {0x8D, 0x8E};
+        const float v2[2] = {0.0f, 0.0f};
+        ok("8D · 8E → 센서 · 영점 방식만 기본값 (평균 · 15, 따라가기 다시 켬)", app_downlink(&A, APP_CFG_PORT, mc, cal_multi(mc, k2, v2, 2)) &&
+           A.meter.cfg.flow_src == METER_SRC_AVG && app_zero_mode(&A) == 15u && A.meter.cfg.zero_track_tau_s == 600.0 && A.cal.has == 0x0F00u);
+        run_for(2);
+        ok("  기록: 바뀐 칸 3000 · 가장 낮은 칸 13 · 앞 2 → 새 0", m17_ev(REPORT_EV_CAL, &e) >= 1 && e.ext[0] == 0x30 && e.ext[1] == 0x00 && e.ext[2] == 13 &&
+                                                               m17_f32(&e.ext[4]) == 2.0f && m17_f32(&e.ext[8]) == 0.0f);
+
+        /* 한 명령에 담는 칸 수: LoRa 10칸(51 B), LTE 6칸(lte_cmd 32 B) */
+        const uint8_t k11[11] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        const float v11[11] = {0.97f, -150.0f, 1700.0f, 4.05f, 16.1f, 13.0f, 221.0f, 27.0f, 0.94f, -130.0f, 1750.0f};
+        ok("11칸을 한 명령에 → 무시 (10칸까지)", !app_downlink(&A, APP_CFG_PORT, mc, cal_multi(mc, k11, v11, 11)) && A.meter.cfg.c_re_a == 0.97739);
+        ok("10칸(51 B)은 받음", cal_multi(mc, k11, v11, 10) == 51u && app_downlink(&A, APP_CFG_PORT, mc, 51) && fabs(A.meter.cfg.c_re_a - 0.97) < 1e-6 &&
+                               A.meter.cfg.sdp_c_re_b == -130.0 && A.cal.has == 0x0FFFu);
+        ok("(LTE 보낼 곳 넣기)", app_set_lte_link(&A, "h.example.com", "/lte/tok") && LT.on_line != NULL);
+        const uint8_t n7 = cal_multi(mc, k11, v11, 7);
+        mc[2] = 0x3F;                               /* 칸 1 값을 조금 바꿈 (0.97 → 다른 값) — 들어가면 티가 나게 */
+        mc[3] = 0x70;
+        m17_lte_cmd(mc, n7, true);
+        run_for(3);
+        ok("LTE 로 7칸(36 B)은 칸이 넘쳐 버림 (6칸까지 — app.h)", A.lte_cmd_len == 0u && fabs(A.meter.cfg.c_re_a - 0.97) < 1e-6);
+        const uint8_t k6[6] = {9, 10, 11, 12, 13, 14};
+        const float v6[6] = {0.93f, -120.0f, 1900.0f, 0.15f, 1.0f, 15.0f};
+        ce = A.cal_events;
+        m17_lte_cmd(mc, cal_multi(mc, k6, v6, 6), true);
+        run_for(3);
+        ok("LTE(서명된 UDP)로 6칸(31 B)은 받음 — 칸 09–0E 를 한 번에", A.cal_events == ce + 1u && fabs(A.meter.cfg.sdp_c_re_a - 0.93) < 1e-6 &&
+           A.meter.cfg.sdp_c_re_min == 1900.0 && fabs(A.meter.cfg.q_start_m3h - 0.15) < 1e-7 && A.meter.cfg.flow_src == METER_SRC_HSC &&
+               app_zero_mode(&A) == 15u && A.cal.has == 0x3FFFu);
+        ok("  기록의 온 길 = 2 (LTE)", m17_ev(REPORT_EV_CAL, &e) >= 1 && e.ext[3] == 2u && e.ext[2] == 9u);
+        dump_cal();
+        ev_join();
+        app_set_keys(&A, DEV_EUI, APP_EUI, APP_KEY);
+        ev_join();
+        run_ack(30);
+        ce = A.cal_events;
+        push(&F, "+EVT:RX_1:-70:8:UNICAST:10:050C3E4CCCCD\r\n");      /* 05 0C 0.2 */
+        run_ack(5);
+        ok("LoRa 로 온 05 0C 0.2 → 받음 · 기록의 온 길 = 1 (LoRa)", A.cal_events == ce + 1u && fabs(A.meter.cfg.q_start_m3h - 0.2) < 1e-7 &&
+                                                                 m17_ev(REPORT_EV_CAL, &e) >= 1 && e.ext[3] == 1u && e.ext[2] == 12u);
+        const uint8_t reset[2] = {APP_CFG_CAL, 0x00};
+        ok("05 00 → 칸 01–0E 다 기본값", app_downlink(&A, APP_CFG_PORT, reset, 2) && A.cal.has == 0u && A.meter.cfg.q_start_m3h == 0.0 &&
+                                         A.meter.cfg.sdp_c_re_a == 0.93671 && A.meter.cfg.flow_src == METER_SRC_AVG && app_zero_mode(&A) == 15u);
+        {
+            uint8_t raw[PERSIST_CAL_LEN];
+            size_t got = 0;
+            wake();
+            ok("새 칸이 다 빠지면 저장은 다시 형식 1 (40 B) — 앞 펌웨어도 읽음", nvlog_load(&NCAL, raw, sizeof(raw), &got) == NVLOG_OK && got == 40u &&
+                                                                              raw[0] == 1u);
+        }
+    }
+
+    printf("12/17 앞 펌웨어가 저장한 교정값(형식 1 · 40 B · 옛 34 B) · 설정을 그대로 이어받음 (원격 갱신으로 올라감)\n");
+    {
+        m17_new(false, 0.0, 0.0);
+        run_for(60);
+        uint8_t old40[40];
+        memset(old40, 0, sizeof(old40));
+        old40[0] = 1u;                              /* 형식 1 */
+        old40[1] = 0x09u;                           /* 칸 1 · 4 */
+        const float a = 0.95f, th = 4.1f;
+        uint32_t u;
+        memcpy(&u, &a, 4);
+        old40[2] = (uint8_t)u; old40[3] = (uint8_t)(u >> 8); old40[4] = (uint8_t)(u >> 16); old40[5] = (uint8_t)(u >> 24);
+        memcpy(&u, &th, 4);
+        old40[14] = (uint8_t)u; old40[15] = (uint8_t)(u >> 8); old40[16] = (uint8_t)(u >> 16); old40[17] = (uint8_t)(u >> 24);
+        old40[34] = 0xB8; old40[35] = 0x0B;         /* 셀 문턱 멈춤 3000 */
+        old40[36] = 0x80; old40[37] = 0x0C;         /* 다시 3200 */
+        wake();
+        ok("(옛 40 B 기록을 저장 자리에 씀)", nvlog_save(&NCAL, old40, 40) == NVLOG_OK);
+        const double tot = A.meter.total_nm3;
+        const double zp = A.settings.zero_pa;
+        boot();
+        ok("옛 기록: 넣은 칸 0009 · a 0.95 · 목 4.1 mm · 셀 문턱 3000/3200 그대로", A.cal.has == 0x0009u && fabs(A.meter.cfg.c_re_a - 0.95) < 1e-6 &&
+           fabs(A.meter.cfg.throat_d_m - 4.1e-3) < 1e-9 && app_batt_off_mv(&A) == 3000u && app_batt_on_mv(&A) == 3200u);
+        ok("새 칸은 기본값: SDP810 식 · 문턱 0(끔) · 평균 · 영점 방식 15", A.meter.cfg.sdp_c_re_a == 0.93671 && A.meter.cfg.sdp_c_re_min == 1774.0 &&
+                                                                       A.meter.cfg.q_start_m3h == 0.0 && A.meter.cfg.flow_src == METER_SRC_AVG &&
+                                                                       app_zero_mode(&A) == 15u);
+        ok("누적 · 영점(임시) 그대로", A.meter.total_nm3 == tot && A.settings.zero_pa == zp && A.settings.zero_auto);
+        const uint8_t thr[7] = {APP_CFG_BATT, 0x0B, 0xEA, 0x0C, 0x80, 0x00, 0x00};   /* 멈춤 3050 */
+        (void)app_downlink(&A, APP_CFG_PORT, thr, 7);
+        {
+            uint8_t raw[PERSIST_CAL_LEN];
+            size_t got = 0;
+            wake();
+            ok("새 칸을 안 쓰는 동안은 새 펌웨어가 저장해도 형식 1 (40 B) — 갱신을 되돌려도 앞 펌웨어가 읽음",
+               nvlog_load(&NCAL, raw, sizeof(raw), &got) == NVLOG_OK && got == 40u && raw[0] == 1u && raw[1] == 0x09u && raw[34] == 0xEAu);
+        }
+        uint8_t old34[34];
+        memcpy(old34, old40, 34);
+        wake();
+        (void)nvlog_save(&NCAL, old34, 34);
+        boot();
+        ok("더 옛 34 B 기록도: 교정값 그대로 · 셀 문턱 기본값", A.cal.has == 0x0009u && fabs(A.meter.cfg.c_re_a - 0.95) < 1e-6 && app_batt_off_mv(&A) == 3250u);
+    }
+
+    printf("12/17 흐름 시작 문턱을 켜면 (0C 0.2): 약한 흐름은 유량 0 · 조리는 그대로\n");
+    {
+        m17_new(false, 0.0, 0.0);
+        run_for(60);
+        uint8_t c6[6];
+        cal_cmd(c6, 12, 0.2f);
+        (void)app_downlink(&A, APP_CFG_PORT, c6, 6);
+        const double t0 = A.meter.total_m3;
+        B.s.dp_raw_pa = 3.0;                        /* 약 0.10 m³/h — 컷오프(0.05) 위, 문턱(0.20) 아래 */
+        run_for(10 * 60);
+        ok("문턱 아래 흐름 10분: 적산 0 · 1분 보고 유량 0 · 조리 아님", A.meter.total_m3 == t0 && last_report(&r) && r.flow_nm3h == 0.0 &&
+                                                                    !(r.flags & REPORT_F_FLOWING) && fabs(r.dp_pa - 3.0) < 0.026);
+        B.s.dp_raw_pa = 40.0;
+        run_for(5 * 60);
+        ok("조리(40 Pa)는 그대로 셈 · '흐름' 비트", A.meter.total_m3 > t0 + 0.02 && last_report(&r) && (r.flags & REPORT_F_FLOWING) && r.flow_nm3h > 0.2);
+        cal_cmd(c6, 0x8C, 0.0f);
+        (void)app_downlink(&A, APP_CFG_PORT, c6, 6);
+        idle_gas();
+        run_for(3 * 60);
+        const double t1 = A.meter.total_m3;
+        B.s.dp_raw_pa = 3.0;
+        run_for(5 * 60);
+        ok("문턱을 끄면(8C) 전처럼 약한 흐름도 셈", A.meter.total_m3 > t1 + 0.005 && A.meter.cfg.q_start_m3h == 0.0);
+        idle_gas();
+    }
+
+    printf("12/17 차압 센서 둘: 한쪽이 죽으면 남은 쪽으로 · 어긋나면 종류 8 · 둘 다 못 읽으면 종류 9\n");
+    {
+        m17_new(true, 0.0, 0.0);
+        run_for(2 * 60);
+        ok("(SDP810 기준으로 영점 0 Pa 잡힘)", A.settings.zero_set && !A.settings.zero_auto && fabs(A.settings.zero_pa) < 1e-9);
+        led_zero();
+        B.s.dp_raw_pa = 30.0;
+        B.s.dp2_pa = 30.0;
+        run_for(3 * 60);
+        const double t0 = A.meter.total_m3;
+        run_for(60);
+        const double per_min = A.meter.total_m3 - t0;
+        ok("둘 다 30 Pa: 평균으로 계량 · 센서 문제 없음 (LED 빨강 2번 없음)", per_min > 0.0 && A.meter.src_last == METER_SRC_AVG && !A.meter.mm_on &&
+                                                                          B.led_red2 == 0);
+        B.s.dp_bad = true;                          /* HSC 가 죽음 */
+        B.s.dp_raw_pa = 0.0;
+        led_zero();
+        const double t1 = A.meter.total_m3;
+        run_for(2 * 60);
+        ok("HSC 를 못 읽어도 SDP810 만으로 계량이 이어짐 · LED 는 센서 문제(빨강 2번)", A.meter.total_m3 > t1 + 1.5 * per_min * 0.9 &&
+           A.meter.src_last == METER_SRC_SDP && B.led_red2 > 0 && !A.meter.bad_on);
+        ok("  그 분의 보고: 차압 칸(HSC) 0 + '잘림' 비트 · SDP810 칸 30 Pa · 유량 있음", last_report(&r) && r.dp_pa == 0.0 && (r.flags & REPORT_F_CLIPPED) &&
+           fabs(r.sdp_dp_pa - 30.0) < 0.011 && r.flow_nm3h > 0.2);
+        B.s.dp_bad = false;
+        B.s.dp_raw_pa = 30.0;
+        B.s.dp2_ok = false;                         /* 이번엔 SDP810 이 죽음 */
+        const double t2 = A.meter.total_m3;
+        run_for(2 * 60);
+        ok("SDP810 을 못 읽으면 HSC 만으로", A.meter.total_m3 > t2 + 1.5 * per_min * 0.9 && A.meter.src_last == METER_SRC_HSC);
+        B.s.dp2_ok = true;
+
+        /* 어긋남: HSC 40 · SDP810 30 Pa */
+        B.s.dp_raw_pa = 40.0;
+        run_for(2 * 60);
+        ok("어긋난 분 2번까지는 기록 없음", m17_ev(REPORT_EV_SENS_MISMATCH, NULL) == 0);
+        run_for(2 * 60);
+        ok("3분 이어지면 종류 8 기록 하나: 단계 0(선 때) · 길이 0 · HSC 40.00 · SDP810 30.00 Pa · 쓰는 센서 3(작은 쪽)",
+           A.meter.mm_on && m17_ev(REPORT_EV_SENS_MISMATCH, &e) == 1 && e.ext[9] == REPORT_SENS_ONSET && e.dur_s == 0u && m17_i16(&e, 4) == 4000 &&
+               m17_i16(&e, 6) == 3000 && e.ext[8] == METER_SRC_MIN && e.ext[10] == 0xFF && e.ext[11] == 0xFF);
+        const uint32_t on_s = e.start_s;
+        ok("  시작 = 상태가 선 분 경계 (1분 보고 시각)", on_s % 60u == 0u && on_s <= B.now && B.now - on_s < 180u);
+        run_for(58 * 60);
+        ok("  한 시간 안엔 더 안 냄", m17_ev(REPORT_EV_SENS_MISMATCH, NULL) == 1);
+        run_for(5 * 60);
+        ok("  한 시간마다 하나: 단계 1 · 시작 그대로 · 길이 3600 s", m17_ev(REPORT_EV_SENS_MISMATCH, &e) == 2 && e.ext[9] == REPORT_SENS_ONGOING &&
+                                                                 e.start_s == on_s && e.dur_s == 3600u);
+        B.s.dp_raw_pa = 30.0;
+        run_for(2 * 60);
+        ok("  맞는 분 2번까지는 그대로", A.meter.mm_on && m17_ev(REPORT_EV_SENS_MISMATCH, NULL) == 2);
+        run_for(2 * 60);
+        ok("  3분 맞으면 풀림 기록: 단계 2 · 시작 그대로 · 길이 = 이어진 시간 · 다시 평균", !A.meter.mm_on && m17_ev(REPORT_EV_SENS_MISMATCH, &e) == 3 &&
+           e.ext[9] == REPORT_SENS_END && e.start_s == on_s && e.dur_s >= 3600u + 5u * 60u && e.dur_s <= 3600u + 9u * 60u && e.ext[8] == METER_SRC_AVG &&
+               m17_i16(&e, 4) == 3000);
+
+        /* 둘 다 못 읽음 */
+        idle_gas();
+        B.s.dp2_pa = 0.0;
+        run_for(3 * 60);
+        const double t3 = A.meter.total_m3;
+        B.sensors_ok = false;
+        B.s.dp_bad = true;
+        B.s.dp2_ok = false;
+        led_zero();
+        run_for(2 * 60);
+        ok("둘 다 못 읽는 분 2번까지는 기록 없음", m17_ev(REPORT_EV_SENS_BAD, NULL) == 0 && !A.meter.bad_on);
+        run_for(2 * 60);
+        ok("3분 이어지면 종류 9 기록: 단계 0 · 까닭 05(HSC · SDP810 못 읽음) · 차압 값 없음(8000) · LED 빨강 2번",
+           A.meter.bad_on && m17_ev(REPORT_EV_SENS_BAD, &e) == 1 && e.ext[9] == REPORT_SENS_ONSET && e.ext[8] == 0x05 && e.ext[4] == 0x80 &&
+               e.ext[5] == 0x00 && e.ext[6] == 0x80 && e.ext[7] == 0x00 && B.led_red2 > 0);
+        const uint32_t bad_s = e.start_s;
+        ok("  그동안 적산 0 · 1분 보고는 '모자람' 비트", A.meter.total_m3 == t3 && last_report(&r) && (r.flags & REPORT_F_INCOMPLETE));
+        run_for(62 * 60);
+        ok("  한 시간 뒤 단계 1 하나 더", m17_ev(REPORT_EV_SENS_BAD, &e) == 2 && e.ext[9] == REPORT_SENS_ONGOING && e.start_s == bad_s && e.dur_s == 3600u);
+        B.sensors_ok = true;
+        B.s.dp_bad = false;
+        B.s.dp2_ok = true;
+        run_for(4 * 60);
+        ok("  3분 읽히면 풀림 기록: 단계 2 · 길이 = 이어진 시간", !A.meter.bad_on && m17_ev(REPORT_EV_SENS_BAD, &e) == 3 && e.ext[9] == REPORT_SENS_END &&
+                                                           e.start_s == bad_s && e.dur_s > 3600u);
+        ok("  정압 센서만 못 읽은 것(가짜 보드 기본)은 '둘 다 나쁨' 으로 안 셈", A.meter.bad_count == 1u);
+        B.sensors_ok = false;                       /* 차압은 읽히는데 정압이 죽음 → 읽기 실패지만 차압 센서 탓이 아님 */
+        run_for(5 * 60);
+        ok("  (정압 실패 5분: 상태 안 섬)", !A.meter.bad_on && A.meter.bad_count == 1u);
+        B.sensors_ok = true;
+    }
+
+    printf("12/17 방출 기준: 안 넣었으면 배우기 · 명령 03 으로 넣으면 그 값 · 0 으로 되돌리면 다시 배우기\n");
+    {
+        const uint8_t vset[3] = {APP_CFG_VENT_P, 0x03, 0xD5};
+        const uint8_t vback[3] = {APP_CFG_VENT_P, 0x00, 0x00};
+        ok("03 981 → 배우기 끔", app_downlink(&A, APP_CFG_PORT, vset, 3) && !A.meter.cfg.vent_learn && A.meter.cfg.vent_p_pa == 981.0);
+        boot();
+        ok("다시 켜도 넣은 값 · 배우기 끔", !A.meter.cfg.vent_learn && A.meter.cfg.vent_p_pa == 981.0);
+        ok("03 0 → 다시 배우기", app_downlink(&A, APP_CFG_PORT, vback, 3) && A.meter.cfg.vent_learn);
+    }
+}
+
+/* ---------- 12/17 둘째 묶음: 시계 맞춤 · 켜짐 · LTE 연결 요약 기록 (종류 12–14) · 간격 늘리기 · LTE 표식 · 링 없이 보내기 · A/T 줄 서명 ---------- */
+static uint32_t k_get(void *c) { (void)c; return KEEPW; }
+static void k_set(void *c, uint32_t v) { (void)c; KEEPW = v; }
+static const app_keep_t KEEP = {k_get, k_set, NULL};
+#define FWV 0x6941F2A0u
+
+/* 링의 포트 9 기록 중 그 종류의 수 · 마지막 것 */
+static int ring_kind_n(uint8_t kind, report_event_t *last)
+{
+    int n = 0;
+    wake();
+    for (uint32_t q = RING.oldest_seq; q < RING.next_seq; q++) {
+        ring_rec_t rec;
+        report_event_t e;
+        if (ring_read(&RING, q, &rec) == RING_OK && rec.port == REPORT_EVENT_PORT && report_event_decode(rec.report, rec.len, &e) && e.kind == kind) {
+            n++;
+            if (last != NULL) {
+                *last = e;
+            }
+        }
+    }
+    (void)w25q_sleep(&DEV);
+    return n;
+}
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+/* 묶음을 켠 때(up_s)를 적으며 돌림 */
+static uint32_t hb_t[24];
+static int hb_tn;
+static void bo_run(uint32_t secs)
+{
+    const uint32_t end = B.now + secs;
+    while (B.now < end) {
+        const uint32_t s0 = A.hb_sessions;
+        sq_tick();
+        if (A.hb_sessions != s0 && hb_tn < 24) {
+            hb_t[hb_tn++] = A.hb_start_s;
+        }
+    }
+}
+/* 묶음이 하나 더 켜질 때까지 (최대 limit 초) → 그 묶음이 끝나고 LTE 가 꺼질 때까지 */
+static void bo_next(uint32_t limit)
+{
+    const uint32_t s0 = A.hb_sessions, end = B.now + limit;
+    while (A.hb_sessions == s0 && B.now < end) {
+        bo_run(1);
+    }
+    for (int g = 0; g < 900 && (A.hb_on || lte_busy(&LT)); g++) {
+        bo_run(1);
+    }
+}
+
+/* MCU 만 다시 켬 (플래시 · 백업 칸 · 가짜 서버 S2 는 그대로, LTE 모듈은 새로 = 같이 꺼졌다 켜짐). 켠 까닭 · 길 · 간격 늘리기를 main 처럼 넣음 */
+static bool bk_no_lora;         /* LTE 전용 빌드처럼 LoRa 를 시작하지 않음 (키는 넣음 — DevEUI) */
+static void bk_boot(uint8_t cause, bool udp, bool backoff, bool trial)
+{
+    static const uint8_t key[32] = {7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9, 0, 4, 5, 2, 3, 5, 3, 6, 0, 2, 8, 7, 4, 7, 1, 3, 5, 2, 6, 6};
+    fake_lte_new(&FL, &B.now);
+    lte_io_t lio;
+    fake_lte_io(&FL, &lio);
+    lte_init(&LT, &lio);
+    gmudp_derive(key, &FL.udp_keys);
+    fresh();
+    boot();
+    app_set_keep(&A, &KEEP);
+    const app_boot_t bi = {cause, cause == APP_BOOT_FAULT ? 2u : 0u, cause == APP_BOOT_FAULT || cause == APP_BOOT_IWDG ? 2u : 0u,
+                           cause == APP_BOOT_FAULT ? 0x0800C1A4u : 0u};
+    app_set_boot_info(&A, &bi);
+    (void)app_set_keys(&A, DEV_EUI, APP_EUI, APP_KEY);
+    if (!bk_no_lora) {
+        (void)app_lora_start(&A);
+        push(&F, "+EVT:JOINED\r\n");
+        F.joined = true;
+    }
+    app_set_fw_version(&A, FWV);
+    if (trial) {
+        app_ota_note(&A, APP_OTA_ST_TRIAL, FWV);
+    }
+    if (udp) {
+        (void)app_set_lte_udp(&A, "udp.example.com", 8092, key);
+    } else {
+        (void)app_set_lte_link(&A, "h.example.com", "/lte/tok");
+    }
+    app_set_lte_hourly(&A, true);
+    if (backoff) {
+        app_set_lte_backoff(&A, true);
+    }
+    FL.body_cb = s2_reply;
+    FL.body_ctx = &S2;
+    s2_active = true;
+}
+/* 새 칩 · 새 가짜 서버로 처음 켬 */
+static void bk_new(uint8_t cause, bool udp, bool backoff)
+{
+    chip_new();
+    memset(&B, 0, sizeof(B));
+    B.now = 1794819600u + 7u;
+    B.time_ok = true;
+    idle_gas();
+    B.batt = 3700;
+    B.sensors_ok = true;
+    KEEPW = 0u;
+    memset(&S2, 0, sizeof(S2));
+    S2.ack_on = true;
+    memset(&SQ, 0, sizeof(SQ));
+    hb_tn = 0;
+    bk_boot(cause, udp, backoff, false);
+    S2.base = S2.next = A.counter.report_seq;
+}
+
+static void test_1217b(void)
+{
+    printf("켜짐 기록 (종류 13, 12/17): 켤 때 하나 · 24시간마다 '주기' 하나 · 첫 1분 보고 비트는 그대로\n");
+    {
+        bk_new(APP_BOOT_FAULT, false, false);
+        FL.body_cb = NULL;
+        app_set_lte_hourly(&A, false);              /* LTE 없이 — 기록만 봄 */
+        sq_run(3);
+        report_event_t e;
+        ok("첫 걸음에 종류 13 하나: 까닭 3(오류) · 코드 2 · 이어서 2 · 표식 없음 · 주소 · 판 번호", ring_kind_n(REPORT_EV_BOOT, &e) == 1 &&
+           e.ext[0] == 0x33 && e.ext[1] == 2u && e.ext[2] == 2u && e.ext[3] == 0u && be32(&e.ext[4]) == 0x0800C1A4u && be32(&e.ext[8]) == FWV &&
+           e.start_s >= 1794819600u && e.start_s < 1794819600u + 12u && A.boot_events == 1u);
+        ok("이벤트 순번 0 을 씀 (새 계량기) · LoRa 포트 9 로도 나갈 차례", e.seq == 0u && A.counter.evt_seq >= 1u);
+        sq_run(3 * 60);
+        report_t r;
+        bool got = false;
+        wake();
+        for (uint32_t q = RING.oldest_seq; q < RING.next_seq && !got; q++) {
+            ring_rec_t rec;
+            got = ring_read(&RING, q, &rec) == RING_OK && rec.port == RING_PORT_REPORT && report_decode(rec.report, rec.len, &r);
+        }
+        ok("첫 1분 보고의 BOOT · FAULT_RESET 비트는 전과 같음", got && (r.flags & REPORT_F_BOOT) != 0u && (r.flags & REPORT_F_FAULT_RESET) != 0u);
+        /* 시험용 링은 4섹터(256칸 ≈ 4시간)라 하루 뒤엔 첫 기록이 밀려 나감 → 수는 app 셈으로, 내용은 낸 직후 링에서 */
+        sq_run(24u * 3600u - 600u);
+        ok("24시간 전까지는 더 안 냄", A.boot_events == 1u);
+        for (int g = 0; g < 1200 && A.boot_events == 1u; g++) {
+            sq_tick();
+        }
+        const uint32_t up2 = A.up_s;
+        sq_run(3);
+        ok("24시간 뒤 '주기' 하나: 까닭 6 + 켠 까닭 3 (0x36) · 같은 코드 · 주소 · 판 번호", A.boot_events == 2u && up2 == APP_BOOT_EVT_DAY_S &&
+           ring_kind_n(REPORT_EV_BOOT, &e) == 1 && e.ext[0] == 0x36 && e.ext[1] == 2u && be32(&e.ext[4]) == 0x0800C1A4u && be32(&e.ext[8]) == FWV);
+        sq_run(24u * 3600u);
+        ok("그다음 24시간 뒤 또 하나", A.boot_events == 3u);
+        /* 전원으로 켜짐: FAULT_RESET 없음 */
+        bk_new(APP_BOOT_POWER, false, false);
+        sq_run(3 * 60);
+        ok("전원으로 켜짐: 까닭 0 · 표시 0 · 첫 보고는 BOOT 만", ring_kind_n(REPORT_EV_BOOT, &e) == 1 && e.ext[0] == 0x00 && e.ext[3] == 0u &&
+           last_report(&r) && (r.flags & REPORT_F_FAULT_RESET) == 0u);
+        /* app_set_boot_info 를 안 부르면 안 나감 (다른 맥 시험이 그대로인 까닭) */
+        sq_boot();
+        sq_run(3 * 60);
+        ok("켠 까닭을 안 넣은 app 은 켜짐 기록을 안 냄", ring_kind_n(REPORT_EV_BOOT, NULL) == 0 && A.boot_events == 0u);
+        s2_off();
+    }
+
+    printf("시계 맞춤 기록 (종류 12, 12/17): 고칠 때만 · 2 s 안쪽은 안 냄\n");
+    {
+        sq_boot();
+        B.time_ok = false;                          /* 안 맞춘 시계 (전원이 완전히 나갔다 옴) */
+        s2_hourly();
+        const uint32_t old0 = B.now;
+        S2.t_line = B.now + 86400u * 30u;
+        const uint32_t want = S2.t_line;
+        for (int g = 0; g < 4000 && !A.time_synced; g++) {
+            sq_tick();
+        }
+        sq_run(5);
+        report_event_t e;
+        const int n1 = ring_kind_n(REPORT_EV_CLOCK, &e);
+        ok("LTE T 줄로 맞춤 → 종류 12 하나: 앞 · 새 시각 · 안 맞춘 시계였음 · 온 길 2(LTE) · 시작 = 새 시각", A.time_synced && n1 == 1 &&
+           A.clock_events == 1u && be32(&e.ext[0]) >= old0 && be32(&e.ext[0]) < old0 + 600u && be32(&e.ext[4]) >= want &&
+           be32(&e.ext[4]) < want + 120u && e.start_s == be32(&e.ext[4]) && e.ext[8] == 1u && e.ext[9] == REPORT_CLOCK_LTE);
+        ok("(새 − 앞) = 실제로 뛴 초", be32(&e.ext[4]) - be32(&e.ext[0]) >= 86400u * 30u - 600u && be32(&e.ext[4]) - be32(&e.ext[0]) <= 86400u * 30u);
+        /* 2 s 안쪽: 서버가 매시간 T 줄을 실어도 기록은 안 남 */
+        const uint32_t sy0 = A.time_syncs;
+        for (int h = 0; h < 3; h++) {
+            S2.t_line = B.now + 3600u + 301u;       /* 다음 묶음 때쯤의 시각 ±몇 초 — 아래에서 묶음 직전에 다시 맞춤 */
+            const uint32_t s0 = A.hb_sessions;
+            for (int g = 0; g < 4000 && A.hb_sessions == s0; g++) {
+                S2.t_line = B.now + 1u;             /* 대답이 만들어질 때의 '지금' — 어긋남 0–2 s */
+                sq_tick();
+            }
+            for (int g = 0; g < 600 && (A.hb_on || lte_busy(&LT)); g++) {
+                S2.t_line = B.now + 1u;
+                sq_tick();
+            }
+        }
+        ok("어긋남 2 s 안쪽인 T 줄 세 번: 맞춘 것으로는 치지만(다음 맞춤 미룸) 기록은 안 냄", A.time_syncs > sy0 && A.clock_events == 1u &&
+           ring_kind_n(REPORT_EV_CLOCK, NULL) == 1);
+        /* 맞춘 시계에서 37 s 어긋남 → 기록 하나 · '안 맞춘 시계' 표시 없음 */
+        {
+            const uint32_t s0 = A.hb_sessions;
+            for (int g = 0; g < 4000 && A.hb_sessions == s0; g++) {
+                S2.t_line = B.now + 37u;
+                sq_tick();
+            }
+            for (int g = 0; g < 600 && (A.hb_on || lte_busy(&LT)); g++) {
+                if (A.clock_events == 1u) {
+                    S2.t_line = B.now + 37u;
+                } else {
+                    S2.t_line = 0u;                 /* 한 번 고친 뒤엔 그만 */
+                }
+                sq_tick();
+            }
+            sq_run(5);
+        }
+        /* (시험에선 앞으로만 뜀 — 가짜 LTE 모듈이 같은 시계를 써서 뒤로 뛰면 모듈이 꺼진 것으로 보임. 뒤로 뛸 때의 바이트는 test_report.c) */
+        ok("맞춘 시계가 37 s 늦어 있었음 → 종류 12 하나 더: 새 − 앞 ≈ +37 · '안 맞춘 시계' 표시 0", ring_kind_n(REPORT_EV_CLOCK, &e) == 2 &&
+           A.clock_events == 2u && e.ext[8] == 0u && e.ext[9] == REPORT_CLOCK_LTE && be32(&e.ext[4]) - be32(&e.ext[0]) >= 34u &&
+           be32(&e.ext[4]) - be32(&e.ext[0]) <= 40u);
+        ok("서버가 두 기록을 LTE 줄로도 받음 (포트 9)", S2.p9 >= 2 && A.evt_lte_sent >= 2u);
+        S2.t_line = 0u;
+        s2_off();
+        /* LoRa 망 시각 */
+        sq_boot();
+        SQ.auto_join = true;
+        sq_run(5 * 60);
+        const uint32_t real = B.now + 7200u;
+        lp_civil_t c;
+        lp_civil_from_unix(real, &c);
+        snprintf(F.ltime, sizeof(F.ltime), "%02uh%02um%02us on %02u/%02u/%04u", c.hour, c.min, c.sec, c.month, c.day, c.year);
+        A.time_synced = false;
+        const uint32_t ce0 = A.clock_events;
+        sq_run(5 * 60);
+        sq_run(5);                                  /* 시계가 뛰어 위 5분이 맞춘 걸음에서 끝남 — 기록은 다음 걸음에 링으로 */
+        ok("LoRa 망 시각으로 맞춤 → 종류 12 · 온 길 1(LoRa)", A.time_synced && A.clock_events == ce0 + 1u && ring_kind_n(REPORT_EV_CLOCK, &e) >= 1 &&
+           e.ext[9] == REPORT_CLOCK_LORA && be32(&e.ext[4]) >= real && be32(&e.ext[4]) < real + 400u);
+        B.set_time_fail = true;
+        A.time_synced = false;
+        lp_civil_from_unix(B.now + 7200u, &c);
+        snprintf(F.ltime, sizeof(F.ltime), "%02uh%02um%02us on %02u/%02u/%04u", c.hour, c.min, c.sec, c.month, c.day, c.year);
+        sq_run(3 * 60);
+        ok("RTC 쓰기 실패면 기록도 안 냄", !A.time_synced && A.clock_events == ce0 + 1u);
+        B.set_time_fail = false;
+        F.ltime[0] = '\0';
+    }
+
+    printf("서버 · 망 실패: 간격 늘리기 1 → 2 → 4 → 6 → 6시간 · 대답을 받으면 1시간 · 연결 요약 (종류 14)\n");
+    {
+        bk_new(APP_BOOT_POWER, false, true);
+        const uint32_t reg0 = FL.reg_after;
+        FL.reg_after = 100000000u;                  /* 망 등록이 안 됨 */
+        bo_run(22u * 3600u);
+        printf("       (묶음을 켠 때:");
+        for (int i = 0; i < hb_tn; i++) {
+            printf(" %lu", (unsigned long)hb_t[i]);
+        }
+        printf(" s · 실패 %lu · 이어서 %u)\n", (unsigned long)A.ls_failed, (unsigned)A.ls_streak);
+        ok("첫 묶음은 켠 뒤 5분", hb_tn >= 1 && hb_t[0] == APP_LTE_HOUR_FIRST_S);
+        ok("실패가 이어지면 간격 1 · 2 · 4 · 6 · 6시간 (켠 때부터)", hb_tn == 6 && hb_t[1] - hb_t[0] == 3600u && hb_t[2] - hb_t[1] == 7200u &&
+           hb_t[3] - hb_t[2] == 14400u && hb_t[4] - hb_t[3] == 21600u && hb_t[5] - hb_t[4] == 21600u);
+        ok("실패 여섯 번을 셈 · 백업 칸에도 (이어진 실패 6 · 표식 지움)", A.ls_failed == 6u && A.ls_fails == 6u && A.ls_streak == 6u &&
+           KEEPW == (APP_KEEP_MAGIC | (6u << 8)) && A.ls_sums == 0u && ring_kind_n(REPORT_EV_LTE, NULL) == 0);
+        ok("결과는 전처럼 LoRa 포트 2 로도 (실패마다)", SQ.port2 == 6);
+        ok("함수: 이어진 실패 0 · 1 → 1 h, 2 → 2 h, 3 → 4 h, 4 · 99 → 6 h", app_lte_backoff_s(0u) == 3600u && app_lte_backoff_s(1u) == 3600u &&
+           app_lte_backoff_s(2u) == 7200u && app_lte_backoff_s(3u) == 14400u && app_lte_backoff_s(4u) == 21600u && app_lte_backoff_s(99u) == 21600u &&
+           app_lte_backoff_step(4u) == 3u);
+        FL.reg_after = reg0;                        /* 망이 돌아옴 */
+        const int p9 = S2.p9;
+        bo_next(7u * 3600u);
+        sq_run(10);
+        report_event_t e;
+        ok("다음 묶음(6시간 뒤)에서 대답을 받음 → 이어진 실패 0 · 백업 칸도", hb_tn == 7 && hb_t[6] - hb_t[5] == 21600u && A.ls_streak == 0u &&
+           KEEPW == APP_KEEP_MAGIC && A.hb_ok >= 1u);
+        ok("연결 요약(종류 14) 하나: 실패 6 · 이어서 6 · 단계 3 + 간격 늘리기 켬(0x23) · 마지막 실패 = 망 등록 안 됨(5) · 데이터 0 · 오류 0",
+           ring_kind_n(REPORT_EV_LTE, &e) == 1 && A.ls_sums == 1u && e.ext[0] == 0u && e.ext[1] == 6u && e.ext[2] == 6u && e.ext[3] == 0x23 &&
+           e.ext[4] == (uint8_t)LTE_R_NO_NET && e.ext[5] == (uint8_t)LTE_D_NONE && e.ext[6] == 0u && e.ext[7] == 0u && e.ext[9] == 0xFF);
+        const uint32_t on = (uint32_t)e.ext[10] << 8 | e.ext[11];
+        printf("       (요약: 신호 %u · 켜 둔 %lu s)\n", (unsigned)e.ext[8], (unsigned long)on);
+        ok("신호 = 이번 연결에서 읽은 +CSQ 18 · 켜 둔 초 = 실패 여섯 번(망 찾기 180 s 남짓씩) + 이번 연결", e.ext[8] == 18u && on > 6u * 180u && on < 6u * 260u + 120u);
+        ok("그 요약이 같은 연결에서 LTE 줄로 나감", S2.p9 > p9);
+        bo_next(2u * 3600u);
+        ok("그 뒤로는 다시 1시간마다", hb_tn == 8 && hb_t[7] - hb_t[6] == 3600u && A.ls_streak == 0u);
+        ok("실패가 없으면 요약을 더 안 냄 (하루 한 번만)", ring_kind_n(REPORT_EV_LTE, NULL) == 1);
+        /* 한 번 실패하고 바로 됨: 간격은 그대로 1시간 · 요약은 하나 */
+        FL.reg_after = 100000000u;
+        bo_next(2u * 3600u);
+        FL.reg_after = reg0;
+        bo_next(2u * 3600u);
+        sq_run(10);
+        ok("한 번만 실패: 다음 묶음은 1시간 뒤 그대로 · 요약 하나 더 (실패 1 · 단계 0)", hb_tn == 10 && hb_t[9] - hb_t[8] == 3600u &&
+           ring_kind_n(REPORT_EV_LTE, &e) == 2 && e.ext[1] == 1u && e.ext[2] == 1u && e.ext[3] == 0x20);
+        s2_off();
+    }
+
+    printf("간격 늘리기를 안 켠 판 (PCB3_2): 실패해도 늘 1시간 · 요약만 나감\n");
+    {
+        bk_new(APP_BOOT_POWER, false, false);
+        const uint32_t reg0 = FL.reg_after;
+        FL.reg_after = 100000000u;
+        bo_run(4u * 3600u + 600u);
+        ok("실패가 이어져도 1시간마다 (전과 같음)", hb_tn == 5 && hb_t[0] == 300u && hb_t[1] - hb_t[0] == 3600u && hb_t[2] - hb_t[1] == 3600u &&
+           hb_t[3] - hb_t[2] == 3600u && hb_t[4] - hb_t[3] == 3600u && A.ls_streak == 5u);
+        FL.reg_after = reg0;
+        bo_next(2u * 3600u);
+        sq_run(10);
+        report_event_t e;
+        ok("대답을 받으면 요약 하나: 실패 5 · 이어서 5 · 단계 0 · 간격 늘리기 표시 없음", hb_t[5] - hb_t[4] == 3600u && ring_kind_n(REPORT_EV_LTE, &e) == 1 &&
+           e.ext[1] == 5u && e.ext[2] == 5u && e.ext[3] == 0x00);
+        s2_off();
+    }
+
+    printf("실패의 종류: 서버가 대답 안 함 (UDP — 서명 맞는 대답 없음) · 모듈이 안 켜짐\n");
+    {
+        bk_new(APP_BOOT_POWER, true, true);
+        FL.no_reply = true;
+        FL.udp_lose = 1000;                         /* 대답 패킷이 다 사라짐 */
+        bo_next(3600u);
+        ok("UDP: 대답을 한 번도 못 받고 끝남 → 실패 · 결과 0 · 데이터 9(연결 끊김) · 오류 3(서명 맞는 대답 없음)", A.ls_failed == 1u && A.ls_streak == 1u &&
+           A.ls_code == (uint8_t)LTE_R_OK && A.ls_data == (uint8_t)LTE_D_LINK_LOST && A.ls_err == 3u);
+        FL.no_reply = false;
+        FL.udp_lose = 0;
+        FL.dead = true;                             /* 모듈에 전원이 안 들어옴 */
+        bo_next(2u * 3600u);
+        ok("모듈이 안 켜짐 → 실패 · 결과 1(안 켜짐) · 다음 묶음은 2시간 뒤", A.ls_failed == 2u && A.ls_streak == 2u && A.ls_code == (uint8_t)LTE_R_NO_POWER &&
+           hb_tn == 2 && hb_t[1] - hb_t[0] == 3600u && (int32_t)(A.hb_next_s - hb_t[1]) == 7200);
+        FL.dead = false;
+        bo_next(3u * 3600u);
+        sq_run(10);
+        report_event_t e;
+        ok("되면: 요약에 UDP 표시(0x40) · 단계 1(2 h) · 마지막 실패 1/0", hb_tn == 3 && hb_t[2] - hb_t[1] == 7200u && ring_kind_n(REPORT_EV_LTE, &e) == 1 &&
+           e.ext[1] == 2u && e.ext[2] == 2u && e.ext[3] == 0x61 && e.ext[4] == (uint8_t)LTE_R_NO_POWER && A.ls_streak == 0u);
+        s2_off();
+    }
+
+    printf("LTE 표식 (16b): 모듈을 켜는 · 쓰는 중에 재시작되면 다음 켬이 실패로 세고 첫 묶음을 미룸\n");
+    {
+        bk_new(APP_BOOT_POWER, false, true);
+        bo_run(APP_LTE_HOUR_FIRST_S - 2u);
+        ok("묶음 전: 표식 없음 (백업 칸 = 표시만 · 아직 안 적었으면 0)", (KEEPW & APP_KEEP_MARK) == 0u && !lte_busy(&LT));
+        bo_run(6);
+        ok("모듈을 켜는 중: 표식이 적혀 있음", lte_busy(&LT) && A.hb_on && KEEPW == (APP_KEEP_MAGIC | APP_KEEP_MARK));
+        /* 여기서 전압이 꺼짐 (BOR) → 켠 까닭 '전원' · 백업 칸은 남음 */
+        bk_boot(APP_BOOT_POWER, false, true, false);
+        ok("다시 켜짐: 표식이 남아 있었음 → 실패 1 로 셈 · 표식 지움 · 이어진 실패 1 · 이어서 켜진 수 1", A.boot_mark && A.boot_mark_counted &&
+           A.ls_streak == 1u && A.ls_fails == 1u && A.ls_code == REPORT_LTE_CODE_MARK && A.ls_data == APP_BOOT_POWER &&
+           KEEPW == (APP_KEEP_MAGIC | (1u << 16) | (1u << 8)));
+        ok("첫 묶음은 5분 뒤가 아니라 1시간 뒤", A.hb_next_s == 3600u);
+        hb_tn = 0;
+        bo_run(3600u - 2u);
+        report_event_t e;
+        ok("그동안 LTE 를 안 켬 · 켜짐 기록(종류 13)의 표시 = 표식 남음 + 실패로 셈 + 이어서 1 (0x13)", hb_tn == 0 && FL.presses == 0 &&
+           ring_kind_n(REPORT_EV_BOOT, &e) == 2 && e.ext[0] == 0x00 && e.ext[3] == 0x13);
+        bo_run(8);
+        ok("1시간 뒤 켬 · 다시 표식", hb_tn == 1 && hb_t[0] == 3600u && (KEEPW & APP_KEEP_MARK) != 0u);
+        bk_boot(APP_BOOT_POWER, false, true, false);    /* 또 꺼짐 */
+        ok("두 번째: 이어진 실패 2 → 첫 묶음 2시간 뒤 · 이어서 켜진 수 2", A.ls_streak == 2u && A.hb_next_s == 7200u &&
+           KEEPW == (APP_KEEP_MAGIC | (2u << 16) | (2u << 8)));
+        bk_boot(APP_BOOT_POWER, false, true, false);    /* LTE 를 켜기 전에(표식 없이) 그냥 다시 켜짐 */
+        ok("표식 없이 다시 켜지면 안 셈: 첫 묶음 5분 · 이어진 실패는 그대로 2 · 이어서 켜진 수 0", !A.boot_mark && A.ls_streak == 2u &&
+           A.hb_next_s == APP_LTE_HOUR_FIRST_S && KEEPW == (APP_KEEP_MAGIC | (2u << 8)));
+        hb_tn = 0;
+        const int p9 = S2.p9;
+        bo_next(3600u);
+        sq_run(10);
+        ok("그 묶음이 되면: 표식 지움 · 이어진 실패 0 · 연결 요약 (RAM 실패 0 · 이어서 2 · 단계 1)", hb_tn == 1 && KEEPW == APP_KEEP_MAGIC &&
+           ring_kind_n(REPORT_EV_LTE, &e) == 1 && e.ext[1] == 0u && e.ext[2] == 2u && e.ext[3] == 0x21 && e.ext[4] == REPORT_LTE_NONE && S2.p9 > p9);
+        s2_off();
+
+        /* 표식 + 켜지자마자 되는 경우: 요약의 마지막 실패 = 표식(0xF0) · 켠 까닭 */
+        bk_new(APP_BOOT_POWER, false, true);
+        bo_run(APP_LTE_HOUR_FIRST_S + 4u);
+        bk_boot(APP_BOOT_IWDG, false, true, false);     /* LTE 중 워치독 */
+        ok("워치독으로 다시 켜짐 + 표식: 실패로 셈 · 첫 보고 비트 FAULT_RESET 은 전과 같음", A.boot_mark_counted && A.ls_streak == 1u &&
+           (A.boot_flags & REPORT_F_FAULT_RESET) != 0u && A.hb_next_s == 3600u);
+        hb_tn = 0;
+        bo_next(2u * 3600u);
+        sq_run(10);
+        ok("1시간 뒤 묶음이 됨 → 요약: 실패 1 · 이어서 1 · 마지막 실패 0xF0 · 켠 까닭 2(워치독)", hb_tn == 1 && hb_t[0] == 3600u &&
+           ring_kind_n(REPORT_EV_LTE, &e) == 1 && e.ext[1] == 1u && e.ext[2] == 1u && e.ext[4] == REPORT_LTE_CODE_MARK && e.ext[5] == APP_BOOT_IWDG);
+        s2_off();
+
+        /* 일부러 다시 켠 것은 안 셈 */
+        bk_new(APP_BOOT_POWER, false, true);
+        bo_run(APP_LTE_HOUR_FIRST_S + 4u);
+        bk_boot(APP_BOOT_PIN, false, true, false);
+        ok("리셋 핀(디버거 · 버튼)으로 다시 켜짐 + 표식: 안 셈 · 첫 묶음 5분 · 표식은 지움", A.boot_mark && !A.boot_mark_counted && A.ls_streak == 0u &&
+           A.hb_next_s == APP_LTE_HOUR_FIRST_S && KEEPW == APP_KEEP_MAGIC);
+        sq_run(3);
+        ok("켜짐 기록 표시 = 표식 남음만 (0x01) · 까닭 1", ring_kind_n(REPORT_EV_BOOT, &e) == 2 && e.ext[0] == 0x11 && e.ext[3] == 0x01);
+        bo_run(APP_LTE_HOUR_FIRST_S + 4u);
+        bk_boot(APP_BOOT_SOFT, false, true, false);
+        ok("소프트웨어 재시작(원격 갱신이 은행을 바꿈 등) + 표식: 안 셈 · 첫 묶음 5분", !A.boot_mark_counted && A.hb_next_s == APP_LTE_HOUR_FIRST_S);
+        /* 원격 갱신 시험 중인 판: 세기는 하되 첫 묶음은 5분 그대로 (30분 안에 보고를 내야 확정) */
+        bo_run(APP_LTE_HOUR_FIRST_S + 4u);
+        bk_boot(APP_BOOT_POWER, false, true, true);
+        ok("시험 중인 판 + 표식: 실패로 세지만 첫 묶음은 5분 뒤", A.boot_mark_counted && A.ota_trial && A.ls_streak == 1u &&
+           A.hb_next_s == APP_LTE_HOUR_FIRST_S);
+        sq_run(3);
+        ok("켜짐 기록 표시에 시험 중(0x08)", ring_kind_n(REPORT_EV_BOOT, &e) == 4 && (e.ext[3] & 0x0F) == 0x0B);
+        /* 간격 늘리기를 안 켠 판: 세고 보이기만 */
+        bo_run(APP_LTE_HOUR_FIRST_S + 4u);
+        bk_boot(APP_BOOT_POWER, false, false, false);
+        ok("간격 늘리기 끈 판 + 표식: 세지만 첫 묶음 5분 (PCB3_2 는 전과 같음)", A.boot_mark_counted && A.hb_next_s == APP_LTE_HOUR_FIRST_S);
+        /* 백업 칸이 지워짐 (전원이 완전히 나감) */
+        bo_run(APP_LTE_HOUR_FIRST_S + 4u);
+        KEEPW = 0u;
+        bk_boot(APP_BOOT_POWER, false, true, false);
+        ok("백업 칸이 0 (전원이 완전히 나갔다 옴): 표식 없음 · 처음부터", !A.boot_mark && A.ls_streak == 0u && A.hb_next_s == APP_LTE_HOUR_FIRST_S &&
+           KEEPW == 0u);
+        /* 옛 판이 남긴 모르는 값 */
+        KEEPW = 0x12345601u;
+        bk_boot(APP_BOOT_POWER, false, true, false);
+        ok("표시가 다른 값(옛 판 · 쓰레기)은 무시", !A.boot_mark && A.ls_streak == 0u && A.hb_next_s == APP_LTE_HOUR_FIRST_S);
+        s2_off();
+    }
+
+    printf("원격 갱신이 은행을 바꾸며 다시 켤 때는 표식을 먼저 지움 (새 판이 'LTE 중 재시작' 으로 세지 않게)\n");
+    {
+        const uint32_t RUN = 0x6B0E5000u, NEW = 0x6B0E6000u;
+        bk_new(APP_BOOT_POWER, false, true);
+        ota_fresh(100, NEW, RUN);                   /* 갱신 붙임 · 가짜 LTE 새로 · 가짜 갱신 서버 */
+        ota_run(60);
+        push(&F, "+EVT:RX_1:-70:8:UNICAST:10:076B0E60000012C002\r\n");
+        ota_tick(true);
+        for (int g = 0; g < 60 && !lte_link_up(&LT); g++) {
+            ota_tick(true);
+        }
+        ok("받는 동안(LTE 켜 둠) 표식이 적혀 있음", lte_busy(&LT) && (KEEPW & APP_KEEP_MARK) != 0u);
+        (void)ota_until(OTA_READY, 1200);
+        for (int i = 0; i < 20 && OF.activates == 0; i++) {
+            ota_tick(true);
+        }
+        ok("은행을 바꾸는 순간에는 표식이 지워져 있음 (LTE 는 아직 켜져 있어도)", OF.activates == 1 && (OF.keep_at_act & APP_KEEP_MARK) == 0u &&
+           (OF.keep_at_act & APP_KEEP_MAGIC_MASK) == APP_KEEP_MAGIC);
+        /* 보드에선 여기서 다시 켜짐: 새 판 · 켠 까닭 소프트웨어 · 시험 중 */
+        KEEPW = OF.keep_at_act;
+        bk_boot(APP_BOOT_SOFT, false, true, true);
+        ok("새 판으로 켜짐: 표식 없음 · 실패로 안 셈 · 첫 묶음 5분 뒤 (30분 안에 보고 → 확정)", !A.boot_mark && !A.boot_mark_counted && A.ls_streak == 0u &&
+           A.hb_next_s == APP_LTE_HOUR_FIRST_S);
+        bo_next(600u);
+        ok("5분 뒤 묶음이 서버 대답을 받음 (main 이 확정에 쓰는 LTE 200 셈)", A.hb_sessions == 1u && LT.link_ok > 0u && A.hb_ok == 1u);
+        s2_off();
+        /* 은행 바꾸기가 실패하고 돌아오면 표식을 되돌려 둠 (LTE 가 아직 켜져 있음) */
+        bk_new(APP_BOOT_POWER, false, true);
+        ota_fresh(100, NEW, RUN);
+        OF.act_fail = true;
+        ota_run(60);
+        push(&F, "+EVT:RX_1:-70:8:UNICAST:10:076B0E60000012C002\r\n");
+        ota_tick(true);
+        (void)ota_until(OTA_READY, 1200);
+        for (int i = 0; i < 20 && OF.activates == 0; i++) {
+            ota_tick(true);
+        }
+        ok("바꾸기 실패: 표식을 되돌림 (LTE 켜 둔 채) → 켬이 끝나면 지움", OF.activates == 1 && lte_busy(&LT) && (KEEPW & APP_KEEP_MARK) != 0u);
+        for (int g = 0; g < 1200 && (A.hb_on || lte_busy(&LT)); g++) {
+            ota_tick(true);                         /* 실패 상태를 올리고 · 그사이 시작된 5분 묶음까지 끝나 LTE 가 꺼질 때까지 */
+        }
+        ok("  (LTE 가 꺼진 뒤 표식 없음)", !lte_busy(&LT) && !FL.on && (KEEPW & APP_KEEP_MARK) == 0u);
+        app_set_ota(&A, NULL);
+        FL.body_cb = NULL;
+    }
+
+    printf("이어진 실패 수는 워치독 재시작에도 남음 · 정상으로 끝난 켬은 표식을 지움\n");
+    {
+        bk_new(APP_BOOT_POWER, false, true);
+        const uint32_t reg0 = FL.reg_after;
+        FL.reg_after = 100000000u;
+        bo_next(3600u);
+        bo_next(2u * 3600u);
+        ok("실패 두 번 · 켬이 끝날 때마다 표식 지움", A.ls_streak == 2u && KEEPW == (APP_KEEP_MAGIC | (2u << 8)) && !lte_busy(&LT));
+        bk_boot(APP_BOOT_IWDG, false, true, false);     /* LTE 가 꺼진 동안 워치독 */
+        FL.reg_after = 100000000u;
+        ok("워치독으로 다시 켜짐(표식 없음): 이어진 실패 2 그대로 · 첫 묶음 5분", !A.boot_mark && A.ls_streak == 2u && A.hb_next_s == APP_LTE_HOUR_FIRST_S);
+        hb_tn = 0;
+        bo_next(3600u);
+        ok("그 묶음이 또 실패 → 3번째: 다음은 4시간 뒤", A.ls_streak == 3u && hb_tn == 1 && (int32_t)(A.hb_next_s - hb_t[0]) == 14400);
+        FL.reg_after = reg0;
+        s2_off();
+    }
+
+    printf("링(외부 플래시)을 못 쓸 때 (16c): LTE 전용 판의 한 시간 묶음이 RAM 의 마지막 1분 보고로 연결을 엶\n");
+    {
+        bk_no_lora = true;                          /* LTE 전용 빌드 (LoRa 를 시작 안 함) */
+        bk_new(APP_BOOT_POWER, true, true);
+        ring_set_dead(&RING);                       /* main 이 ring_mount 실패 때 하는 것 */
+        S2.t_line = B.now + 86400u;                 /* 서버 시각도 받는지 */
+        bo_run(APP_LTE_HOUR_FIRST_S - 5u);
+        const uint16_t q1 = (uint16_t)(A.counter.report_seq - 1u);
+        ok("(링 못 씀 · 1분 보고는 RAM 에 · 켜짐 · 켤 때 영점 기록은 링에 못 넣어 RAM 에 둠)", RING.dead && A.last_rep_ok && A.store_failed &&
+           A.ev_ram_n == 2u && A.ev_ram[0][1] == REPORT_EV_BOOT && A.ev_ram[1][1] == REPORT_EV_ZERO);
+        bo_next(600u);
+        sq_run(5);
+        ok("전엔 '보낼 것 없음' 으로 영영 안 켰음 → 이제 묶음을 엶 (링 없이)", A.hb_sessions == 1u && A.hb_ram_sessions == 1u && A.hb_ok == 1u);
+        ok("마지막 1분 보고 한 줄 + RAM 의 이벤트 기록 둘(켜짐 · 영점)이 서버에 닿음 · RAM 칸 비움 · 닫고 끔", S2.lte_n == 1 &&
+           (uint16_t)(S2.lte_seq[0] - q1) <= 1u && S2.p9 >= 2 && A.ev_ram_n == 0u && !FL.on && !lte_busy(&LT) && A.ls_streak == 0u);
+        ok("서명된 대답의 T 줄로 시계도 맞춤 (링 없이도)", A.time_synced && A.clock_events == 1u);
+        S2.t_line = 0u;
+        const int n1 = S2.lte_n;
+        bo_next(2u * 3600u);
+        sq_run(5);
+        ok("다음 시간에도 그때의 마지막 보고 한 줄", A.hb_sessions == 2u && A.hb_ram_sessions == 2u && S2.lte_n == n1 + 1 &&
+           (uint16_t)(S2.lte_seq[n1] - S2.lte_seq[0]) >= 55u && A.ev_ram_n == 0u);
+        ok("링 함수는 여전히 플래시를 안 건드림 · LED 는 저장 실패", RING.dead && RING.next_seq == 0u && A.led_state == APP_LED_STORE);
+        /* 서버가 안 받으면 RAM 이벤트 기록은 남겨 둠 */
+        A.boot_evt_next_s = A.up_s;                 /* 켜짐 '주기' 기록을 지금 하나 만들게 → 링에 못 넣어 RAM 으로 */
+        sq_run(2);
+        ok("(RAM 에 이벤트 기록 하나)", A.ev_ram_n == 1u);
+        FL.udp_status = 1u;                         /* 서버가 거절 대답 */
+        bo_next(2u * 3600u);
+        ok("서버가 거절하면 RAM 이벤트 기록을 안 지움 (다음 묶음에 다시)", A.hb_sessions == 3u && A.ev_ram_n == 1u);
+        FL.udp_status = 0u;
+        const int p9 = S2.p9;
+        bo_next(2u * 3600u);
+        sq_run(5);
+        ok("다음 묶음에서 닿으면 지움", A.ev_ram_n == 0u && S2.p9 > p9);
+        /* RAM 칸이 차면 오래된 것부터 버림 */
+        for (int i = 0; i < 6; i++) {
+            A.boot_evt_next_s = A.up_s;
+            sq_run(2);
+        }
+        ok("RAM 이벤트 칸은 4개까지 (넘치면 오래된 것부터 버림)", A.ev_ram_n == APP_EVRAM);
+        S2.t_line = 0u;
+        s2_off();
+        /* 링이 멀쩡하면 RAM 길을 안 씀 */
+        bk_new(APP_BOOT_POWER, true, true);
+        bo_next(600u);
+        ok("링이 멀쩡한 판은 전과 같이 링에서 (RAM 묶음 0)", A.hb_sessions == 1u && A.hb_ram_sessions == 0u && A.ev_ram_n == 0u && A.hb_ok == 1u);
+        {
+            /* LTE 전용 판의 첫 묶음: 켜짐 기록(종류 13)이 서버에 닿고 링에 '보냄' 으로 남음 · 1분 보고도 다 감 */
+            ring_rec_t rec;
+            report_event_t e;
+            bool sent13 = false;
+            wake();
+            for (uint32_t q = RING.oldest_seq; q < RING.next_seq; q++) {
+                if (ring_read(&RING, q, &rec) == RING_OK && rec.port == REPORT_EVENT_PORT && report_event_decode(rec.report, rec.len, &e) &&
+                    e.kind == REPORT_EV_BOOT) {
+                    sent13 = rec.sent;
+                }
+            }
+            ok("켜짐 기록이 첫 묶음에 실려 감 (포트 9 줄 · 링에 '보냄') · 그 사이 1분 보고도 서버에", sent13 && S2.p9 >= 1 && S2.lte_n >= 4);
+        }
+        s2_off();
+        /* LoRa 로 가입돼 있는 판(PCB3_2)은 전과 같음: 링을 못 쓰면 묶음을 안 켜고 1분 보고는 RAM 에서 LoRa 로 */
+        bk_no_lora = false;
+        bk_new(APP_BOOT_POWER, true, false);
+        ring_set_dead(&RING);
+        const int i0 = SQ.n;
+        bo_run(2u * 3600u);
+        ok("LoRa 가 되는 판: 링을 못 써도 LTE 묶음은 전처럼 안 켬 · 1분 보고는 LoRa 로 나감", A.hb_sessions == 0u && A.hb_ram_sessions == 0u &&
+           FL.presses == 0 && SQ.n - i0 >= 100);
+        s2_off();
+    }
+
+    printf("받음 알림(A) · 서버 시각(T) 줄은 서명된 대답에서만 (18a) — UDP 길이 있는 빌드\n");
+    {
+        /* UDP · HTTPS 둘 다 넣은 빌드에서 연결을 HTTPS 로 연 경우 (길 중간에서 넣은 본문 흉내) */
+        bk_new(APP_BOOT_POWER, true, false);
+        (void)app_set_lte_link(&A, "h.example.com", "/lte/tok");
+        ok("(HTTPS 로 열게 바꿈)", lte_link_use_udp(&LT, false) && !LT.udp && A.udp_ctr_on);
+        S2.t_line = B.now + 86400u;
+        bo_next(600u);
+        ok("HTTPS 본문의 A · T 줄: 서버는 받고 대답했지만 계량기는 버림 (받음 알림 0 · 시계 그대로)", A.hb_sessions == 1u && S2.lte_n >= 1 && LT.link_ok >= 1u &&
+           A.acks == 0u && !A.ack_ok && !A.time_synced && !A.lte_time_pending && A.clock_events == 0u && FL.sslopen_cmds >= 1);
+        ok("(UDP 로 되돌림)", lte_link_use_udp(&LT, true) && LT.udp);
+        bo_next(2u * 3600u);
+        sq_run(5);
+        ok("서명이 확인된 UDP 대답의 A · T 줄은 받음", A.hb_sessions == 2u && A.acks >= 1u && A.ack_ok && A.time_synced && A.clock_events == 1u);
+        S2.t_line = 0u;
+        s2_off();
+        /* HTTPS 주소만 있는 빌드는 전과 같음 */
+        bk_new(APP_BOOT_POWER, false, false);
+        S2.t_line = B.now + 86400u;
+        bo_next(600u);
+        bo_next(2u * 3600u);
+        sq_run(5);
+        ok("HTTPS 만 있는 빌드: A · T 줄을 전처럼 받음", !A.udp_ctr_on && A.acks >= 1u && A.ack_ok && A.time_synced);
+        S2.t_line = 0u;
+        s2_off();
+    }
+
+    printf("연결 요약 주기: 실패가 없어도 24시간마다 하나 (대답을 받은 연결에서)\n");
+    {
+        bk_new(APP_BOOT_POWER, true, true);
+        bo_run(23u * 3600u);
+        ok("23시간: 묶음마다 됨 · 요약 없음", A.hb_ok >= 22u && A.ls_failed == 0u && ring_kind_n(REPORT_EV_LTE, NULL) == 0);
+        bo_run(2u * 3600u);
+        report_event_t e;
+        ok("24시간이 지난 첫 묶음에서 요약 하나: 실패 0 · 주기 표시 + 간격 늘리기 + UDP (0x70) · 마지막 실패 없음", ring_kind_n(REPORT_EV_LTE, &e) == 1 &&
+           e.ext[0] == 0u && e.ext[1] == 0u && e.ext[2] == 0u && e.ext[3] == 0x70 && e.ext[4] == 0xFF && e.ext[5] == 0xFF && e.ext[6] == 0xFF &&
+           e.ext[7] == 0xFF && e.ext[8] == 18u);
+        const uint32_t on = (uint32_t)e.ext[10] << 8 | e.ext[11];
+        printf("       (하루 동안 모듈을 켜 둔 초: %lu · 묶음 %lu)\n", (unsigned long)on, (unsigned long)A.hb_sessions);
+        ok("켜 둔 초 = 그동안 묶음의 합 (묶음마다 30 s – 2분)", on > 24u * 30u && on < 25u * 120u);
+        bo_run(23u * 3600u);
+        ok("그다음 요약은 다시 24시간 뒤", A.ls_sums == 1u);     /* 시험용 링은 4시간 남짓만 남아 수는 app 셈으로 */
+        bo_run(2u * 3600u);
+        ok("…하나 더 · 주기 표시", A.ls_sums == 2u && ring_kind_n(REPORT_EV_LTE, &e) == 1 && e.ext[3] == 0x70);
+        s2_off();
+    }
+}
+
+/* ---------- 12/17 검수 뒤 고침: 켤 때 영점(SDP810 이 가끔 빠짐) · 뒤로 맞춘 시계 · 이벤트 순번 · 쉬러 가며 끊은 LTE · 교정값 보고 거절 · NaN ---------- */
+
+/* SDP810 이 20번에 한 번 안 읽히는 판으로 secs 초 */
+static uint32_t flaky_i;
+static void flaky_run(uint32_t secs)
+{
+    const uint32_t end = B.now + secs;
+    while (B.now < end) {
+        B.s.dp2_ok = (flaky_i++ % 20u) != 7u;
+        const uint32_t ms = app_step(&A);
+        B.now += ms / 1000u;
+        F.clock += ms;
+    }
+}
+
+/* 한 걸음만 (run_for 는 시계가 뒤로 가면 그만큼 더 돎) */
+static void step1(void)
+{
+    const uint32_t ms = app_step(&A);
+    B.now += ms / 1000u;
+    F.clock += ms;
+}
+
+/* 포트 4(교정값) · 3(횟수) 송신을 적으며 돌림 — 모듈이 받은 명령 줄 그대로 (거절한 것도) */
+static int c4_n, c3_n;
+static size_t c4_len[16];
+static uint32_t c4_t[16];
+static char c4_hex[2 * APP_CAL_LEN + 1];        /* 마지막 포트 4 내용 */
+static void c4_run(uint32_t secs)
+{
+    const uint32_t end = B.now + secs;
+    while (B.now < end) {
+        F.nlog = 0;
+        const uint32_t ms = app_step(&A);
+        for (int i = 0; i < F.nlog; i++) {
+            if (strncmp(F.log[i], "AT+SEND=4:", 10) == 0) {
+                if (c4_n < 16) {
+                    c4_len[c4_n] = strlen(F.log[i] + 10) / 2u;
+                    c4_t[c4_n] = B.now;
+                }
+                snprintf(c4_hex, sizeof(c4_hex), "%s", F.log[i] + 10);
+                c4_n++;
+            } else if (strncmp(F.log[i], "AT+SEND=3:", 10) == 0) {
+                c3_n++;
+            }
+        }
+        if (R.tx_pending) {
+            push(&F, "+EVT:TX_DONE\r\n");
+        }
+        B.now += ms / 1000u;
+        F.clock += ms;
+    }
+}
+
+static void test_1217c(void)
+{
+    report_t r;
+    report_event_t e;
+
+    printf("12/17 검수 1: SDP810 이 가끔(20번에 한 번) 빠지는 판 — 5분 기다린 뒤 HSC 만으로 임시 영점\n");
+    m17_new(true, 3.5, 0.0);
+    flaky_i = 0u;
+    flaky_run(200);
+    ok("200 s: 아직 SDP810 기준을 기다림 (영점 없음 · 기록 없음)", !A.settings.zero_set && A.zero_events == 0u && !A.boot_zero_done);
+    flaky_run(140);
+    ok("첫 시도 뒤 300 s 가 지나면 HSC 평균 3.5 Pa 를 임시 영점으로 (출처 1 · 그 켜짐에선 끝)", A.settings.zero_set && A.settings.zero_auto &&
+       fabs(A.meter.zero_pa - 3.5) < 0.05 && app_zero_src(&A) == REPORT_ZERO_M_BOOT && A.boot_zero_done && A.zero_events == 1u);
+    flaky_run(5);
+    ok("영점 기록(종류 10) 하나: 방법 1(켤 때 HSC 만) · 결과 0 · 누가 1(켤 때)", m17_ev(REPORT_EV_ZERO, &e) == 1 && e.ext[4] == REPORT_ZERO_M_BOOT &&
+       e.ext[5] == REPORT_ZERO_R_OK && e.ext[11] == REPORT_ZERO_BY_BOOT);
+    const double tz = A.meter.total_m3;         /* 영점 앞 5분 남짓: SDP810 이 빠진 읽기(20번에 한 번)만 HSC 원값으로 셈 — 1 L 안쪽 */
+    flaky_run(6u * 3600u);
+    ok("6시간 뒤: 임시 그대로('영점 없음' 비트 켜짐) · 영점 뒤로 가짜 적산 없음 · 조리 0", A.settings.zero_auto && last_report(&r) &&
+       (r.flags & REPORT_F_ZERO_UNSET) != 0u && tz < 0.001 && A.meter.total_m3 == tz && A.meter.events.count == 0u && A.zero_events == 1u);
+    /* 흐름이 보이는 동안은 전처럼 계속 기다림 — 그친 뒤 300 s 를 다시 셈 */
+    m17_new(true, 3.5 + 12.0, 12.0);
+    flaky_i = 0u;
+    flaky_run(900);
+    ok("SDP810 이 흐름(12 Pa)을 보면 15분이 지나도 안 잡음", !A.settings.zero_set && A.zero_events == 0u && !A.boot_zero_done);
+    B.s.dp_raw_pa = 3.5;
+    B.s.dp2_pa = 0.0;
+    flaky_run(250);
+    ok("흐름이 그친 뒤 250 s: 아직 (300 s 를 다시 셈)", !A.settings.zero_set);
+    flaky_run(100);
+    ok("그친 뒤 300 s 남짓: HSC 만으로 임시 영점 3.5 Pa", A.settings.zero_set && A.settings.zero_auto && fabs(A.meter.zero_pa - 3.5) < 0.05);
+    /* SDP810 이 늘 읽히는데 흐름 잡음(25 s 마다 1.2 Pa)이 있으면 전처럼 영영 기다림 */
+    m17_new(true, 3.5, 0.0);
+    for (int i = 0; i < 1800; i++) {
+        B.s.dp2_pa = (i % 25) == 3 ? 1.2 : 0.0;
+        B.s.dp_raw_pa = 3.5 + B.s.dp2_pa;
+        run_for(1);
+    }
+    ok("SDP810 이 다 읽히고 흐름이 보이는 판은 30분이 지나도 HSC 만으로 안 넘어감", !A.settings.zero_set && !A.boot_zero_done && A.zero_events == 0u);
+
+    printf("12/17 검수 4: 분 경계 바로 뒤에 시계를 몇 초 뒤로 맞춰도 같은 시각의 1분 보고가 또 안 나감\n");
+    m17_new(false, 0.0, 0.0);
+    while (B.now % 60u != 1u || A.reports < 2u) {
+        run_for(1);
+    }
+    {
+        report_t r1, r2;
+        const uint32_t rep0 = A.reports, ce0 = A.clock_events;
+        const bool g1 = last_report(&r1);
+        A.lte_time_t = B.now - 3u;                  /* hh:mm:01 에 서버 시각이 3 s 뒤 (on_lte_line 이 받아 둔 꼴) */
+        A.lte_time_up = A.up_s;
+        A.lte_time_pending = true;
+        for (int i = 0; i < 5; i++) {
+            step1();                                /* :58 :59 :00 :01 :02 — 분 경계를 한 번 더 지남 */
+        }
+        ok("3 s 뒤로 맞춤(시계 기록 하나) → 방금 기록한 분 경계가 또 와도 1분 보고는 안 만듦", g1 && A.clock_events == ce0 + 1u && B.now % 60u == 3u &&
+           A.reports == rep0);
+        run_for(60);
+        ok("다음 분 경계에 하나: 시각 +60 s · 순번 +1 · '모자람' 비트 없음", A.reports == rep0 + 1u && last_report(&r2) && r2.unix_s == r1.unix_s + 60u &&
+           r2.seq == (uint16_t)(r1.seq + 1u) && (r2.flags & REPORT_F_INCOMPLETE) == 0u);
+        /* 분 가운데서 뒤로 (경계를 안 넘음) · 앞으로 몇 초 · 뒤로 크게: 전과 같음 */
+        while (B.now % 60u != 30u) {
+            run_for(1);
+        }
+        const uint32_t rep1 = A.reports;
+        A.lte_time_t = B.now - 5u;
+        A.lte_time_up = A.up_s;
+        A.lte_time_pending = true;
+        step1();
+        ok("분 가운데서 5 s 뒤로: 분 번호 그대로", A.last_minute == B.now / 60u && A.reports == rep1);
+        A.lte_time_t = B.now + 4u;
+        A.lte_time_up = A.up_s;
+        A.lte_time_pending = true;
+        step1();
+        ok("4 s 앞으로: 전과 같음 (분 번호 = 새 시각의 분)", A.last_minute == B.now / 60u && A.reports == rep1);
+        A.lte_time_t = B.now - 90u;
+        A.lte_time_up = A.up_s;
+        A.lte_time_pending = true;
+        step1();
+        ok("90 s 뒤로(60 s 넘음): 전처럼 분 번호를 새 시각으로 내림", A.last_minute == B.now / 60u && A.clock_events == ce0 + 4u);
+    }
+
+    printf("12/17 검수 5: 켜자마자 꺼지기를 64번 넘게 되풀이해도 이벤트 순번이 안 겹침\n");
+    {
+        bk_new(APP_BOOT_POWER, false, false);
+        sq_run(200);                                /* 누적(이벤트 순번 포함)이 한 번은 저장됨 */
+        const uint16_t saved = A.counter.evt_seq;
+        for (int k = 0; k < 70; k++) {
+            bk_boot(APP_BOOT_IWDG, false, false, false);
+            sq_tick();                              /* 켜짐 기록(종류 13)만 링에 쓰고 — 누적 저장(1분) 전에 또 꺼짐 */
+        }
+        bk_boot(APP_BOOT_IWDG, false, false, false);
+        sq_run(3);
+        int n = 0, bad = 0;
+        uint16_t prev = 0u;
+        wake();
+        for (uint32_t q = RING.oldest_seq; q < RING.next_seq; q++) {
+            ring_rec_t rec;
+            if (ring_read(&RING, q, &rec) == RING_OK && rec.port == REPORT_EVENT_PORT && report_event_decode(rec.report, rec.len, &e)) {
+                bad += n > 0 && e.seq != (uint16_t)(prev + 1u);
+                prev = e.seq;
+                n++;
+            }
+        }
+        (void)w25q_sleep(&DEV);
+        ok("링의 이벤트 순번이 하나씩 이어짐 (겹침 없음) · 켜짐 기록 72개", bad == 0 && ring_kind_n(REPORT_EV_BOOT, NULL) == 72 &&
+           prev == (uint16_t)(saved + 70u) && A.counter.evt_seq == (uint16_t)(prev + 1u));
+        s2_off();
+    }
+
+    printf("12/17 검수 6: 셀이 낮아 쉬러 가며 끊은 LTE 묶음은 실패로 안 셈 (간격도 안 늘림)\n");
+    {
+        bk_new(APP_BOOT_POWER, false, true);
+        const uint32_t reg0 = FL.reg_after;
+        FL.reg_after = 100000000u;                  /* 망을 찾는 중 (그대로 두면 3분 남짓 뒤 실패로 끝날 연결) */
+        for (int g = 0; g < 400 && A.hb_sessions == 0u; g++) {
+            bo_run(1);
+        }
+        bo_run(5);
+        const uint32_t next0 = A.hb_next_s;
+        const bool on0 = A.ls_live && lte_busy(&LT) && !A.batt_off;
+        B.batt = 3200;                              /* LTE 를 켜자 셀이 쉬기 문턱(3.25 V) 아래로 */
+        for (int g = 0; g < 200 && !A.batt_off; g++) {
+            bo_run(1);
+        }
+        const bool rest = A.batt_off;
+        for (int g = 0; g < 120 && lte_busy(&LT); g++) {
+            bo_run(1);
+        }
+        bo_run(3);
+        ok("묶음 중 2분 이어 낮음 → 쉬러 가며 LTE 를 끔", on0 && rest && !lte_busy(&LT) && !A.ls_live && A.ls_sessions == 1u);
+        ok("그 연결은 실패도 성공도 아님: 실패 0 · 이어진 실패 0 · 백업 칸 그대로 · 다음 묶음 때도 그대로", A.ls_failed == 0u && A.ls_fails == 0u &&
+           A.ls_streak == 0u && KEEPW == APP_KEEP_MAGIC && A.hb_next_s == next0 && A.ls_code == REPORT_LTE_NONE);
+        B.batt = 3700;                              /* 셀이 다시 오름 · 망도 됨 */
+        FL.reg_after = reg0;
+        bo_next(2u * 3600u);
+        sq_run(10);
+        ok("다음 묶음이 되면 요약(종류 14)은 안 냄 — 쌓인 실패가 없음", A.hb_ok >= 1u && A.ls_sums == 0u && ring_kind_n(REPORT_EV_LTE, NULL) == 0 &&
+           A.ls_streak == 0u);
+        /* 견줌: 쉬러 가지 않고 그냥 실패하면 전처럼 셈 */
+        bk_new(APP_BOOT_POWER, false, true);
+        FL.reg_after = 100000000u;
+        bo_next(3600u);
+        ok("(견줌) 쉬지 않고 망을 못 찾아 끝나면 전처럼 실패 1", A.ls_failed == 1u && A.ls_streak == 1u);
+        FL.reg_after = reg0;
+        s2_off();
+    }
+
+    printf("12/17 검수 8: 모듈이 교정값 보고(51 B)를 안 받아도 1분 뒤에 다시 — 다른 보고가 굶지 않음 · 길이 거절이면 형식 1(34 B)\n");
+    {
+        m17_new(false, 0.0, 0.0);
+        F.max_app = 40u;                            /* 낮은 전송 속도: 40 B 넘는 것은 모듈이 거절 */
+        F.long_at_err = true;                       /* 먼저 '그 밖의 오류'(AT_ERROR)로 */
+        (void)app_set_keys(&A, DEV_EUI, APP_EUI, APP_KEY);
+        ev_join();
+        c4_n = c3_n = 0;
+        c4_run(250);
+        bool gap = c4_n >= 2;
+        for (int i = 1; i < c4_n && i < 16; i++) {
+            gap = gap && c4_t[i] - c4_t[i - 1] >= APP_CAL_RETRY_S && c4_len[i] == APP_CAL_LEN;
+        }
+        ok("AT_ERROR: 걸음마다가 아니라 60 s 마다 다시 (250 s 에 3–5번, 늘 51 B) · 보고는 아직 올릴 차례", c4_n >= 3 && c4_n <= 5 && gap &&
+           A.cal_report_pending && !A.cal_short);
+        ok("그동안 횟수 보고(포트 3)가 나감 — 굶지 않음", c3_n >= 1 && A.cnt_reports >= 1u);
+        F.long_at_err = false;                      /* 길이 거절(AT_PARAM_ERROR) */
+        c4_n = 0;
+        c4_run(130);
+        uint8_t cb[APP_CAL_LEN];
+        char want[2 * APP_CAL_LEN_V1 + 1];
+        (void)app_cal_encode(&A, cb);
+        int at = snprintf(want, sizeof(want), "01%02X", cb[2]);
+        for (unsigned i = 3; i < 3u + 32u; i++) {
+            at += snprintf(want + at, sizeof(want) - (size_t)at, "%02X", cb[i]);
+        }
+        ok("길이 거절 · 새 칸(09–0E) 안 넣은 판: 51 B 한 번 → 60 s 뒤 형식 1(34 B)로 나감", c4_n == 2 && c4_len[0] == APP_CAL_LEN &&
+           c4_len[1] == APP_CAL_LEN_V1 && c4_t[1] - c4_t[0] >= APP_CAL_RETRY_S && !A.cal_report_pending && !A.cal_short);
+        ok("형식 1 내용 = 01 · 표시 1 B · 칸 01–08 (형식 2 의 3–34 번 바이트)", strcmp(c4_hex, want) == 0);
+        /* 새 칸을 넣은 판은 형식 1 에 못 담음 → 이번은 건너뜀 */
+        uint8_t c1[6];
+        cal_cmd(c1, 0x0C, 0.2f);
+        ok("흐름 시작 문턱(0C)을 넣음", app_downlink(&A, APP_CFG_PORT, c1, 6) && (A.cal.has & 0x3F00u) != 0u && A.cal_report_pending);
+        c4_n = 0;
+        c4_run(200);
+        ok("새 칸이 있는 판: 51 B 를 한 번 해 보고 건너뜀 (형식 1 로 안 보냄 · 다음 하루 한 번 때 다시)", c4_n == 1 && c4_len[0] == APP_CAL_LEN &&
+           !A.cal_report_pending && !A.cal_short);
+        F.max_app = 0u;                             /* 전송 속도가 올라감 */
+        const uint8_t ask[2] = {APP_CFG_CAL, 0xFF};
+        c4_n = 0;
+        ok("05 FF", app_downlink(&A, APP_CFG_PORT, ask, 2));
+        c4_run(100);
+        ok("받아 주면 전처럼 형식 2(51 B) 한 번", c4_n == 1 && c4_len[0] == APP_CAL_LEN && c4_hex[0] == '0' && c4_hex[1] == '2' && !A.cal_report_pending);
+    }
+
+    printf("12/17 검수 7: 센서가 NaN 을 내도 누적 · 영점이 NaN 이 안 됨\n");
+    {
+        m17_new(true, 3.75, 0.20);
+        run_for(40);
+        const double z0 = A.meter.zero_pa;
+        B.s.dp_raw_pa = 3.75 + 30.0;
+        B.s.dp2_pa = 30.2;
+        run_for(120);
+        const double t0 = A.meter.total_m3;
+        B.s.dp_raw_pa = NAN;
+        run_for(3);
+        B.s.dp_raw_pa = 3.75 + 30.0;
+        B.s.dp2_pa = NAN;
+        run_for(3);
+        B.s.dp2_pa = 30.2;
+        B.s.pg_pa = NAN;
+        run_for(3);
+        B.s.pg_pa = 600.0;
+        run_for(60);
+        ok("HSC · SDP810 · 정압이 차례로 NaN 이었어도 누적은 유한하고 계속 늚 · 영점 그대로", A.settings.zero_set && t0 > 0.0 && isfinite(A.meter.total_m3) &&
+           isfinite(A.meter.total_nm3) && A.meter.total_m3 > t0 && A.meter.zero_pa == z0 && isfinite(A.meter.last_flow_m3h));
+        bool fin = true;
+        for (unsigned i = 0; i < APP_ZERO_SAMPLES; i++) {
+            fin = fin && isfinite(A.dp_hist[i]);
+        }
+        ok("영점용 기록에 NaN 이 안 들어감 · 1분 보고의 누적도 유한", fin && last_report(&r) && isfinite(r.total_m3) && isfinite(r.total_nm3));
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_vec = argc > 1 ? fopen(argv[1], "w") : NULL;
@@ -2152,14 +3606,20 @@ int main(int argc, char **argv)
     ok("정압 만점 기본 6000 Pa (센서 · 범위 검사 둘 다)", B.pg_fs == 6000.0 && A.meter.cfg.pg_full_scale_pa == 6000.0);
     ok("LoRa: 속도 9600 으로 맞추고 키 없어서 기록만", app_lora_start(&A) == RAK_OK && !A.lora_ready && F.mod_baud == 9600);
     run_for(3 * 60 + 10);
-    ok("3분 → 1분 보고 3개가 링에 쌓임", A.reports == 3 && RING.next_seq == 3);
+    ok("3분 → 1분 보고 3개 + 켤 때 영점 기록(종류 10) 하나가 링에 쌓임", A.reports == 3 && RING.next_seq == 4 && A.zero_events == 1u);
     report_t r;
     {
-        /* 켤 때 영점(11/30): 영점이 없으면 처음 16번(쉴 때 10 s 마다 → 160 s) 읽은 평균으로 알아서 잡음.
-         * 그래서 첫 보고(1분)는 '영점 없음', 3분째 보고는 영점 있음 */
+        /* 켤 때 영점(11/30 · 12/17): 영점이 없으면 처음 30번(1 s 마다 → 30 s) 읽은 값으로 알아서 잡음 — SDP810 이 없는 판은
+         * HSC 평균을 임시 영점으로. 그 기록(종류 10)이 링 0번, 첫 1분 보고(55 s 뒤)는 1번 — 임시라 '영점 없음' 비트는 켜 둠 */
         ring_rec_t recz;
         report_t rz;
-        ok("첫 보고: 영점 없음 비트", t_ring_read(0, &recz) == RING_OK && report_decode(recz.report, recz.len, &rz) &&
+        report_event_t ez;
+        ok("링 0번 = 영점 기록: 켤 때 · HSC 만(임시) · 잡음 · 앞 영점 없음 → 0 Pa",
+           t_ring_read(0, &recz) == RING_OK && recz.port == APP_EVT_PORT && report_event_decode(recz.report, recz.len, &ez) &&
+               ez.kind == REPORT_EV_ZERO && ez.ext[0] == 0x80 && ez.ext[1] == 0x00 && ez.ext[2] == 0 && ez.ext[3] == 0 &&
+               ez.ext[4] == REPORT_ZERO_M_BOOT && ez.ext[5] == REPORT_ZERO_R_OK && ez.ext[11] == REPORT_ZERO_BY_BOOT &&
+               ez.start_s == 1794819600u + 5u + 29u);
+        ok("첫 보고: 영점 없음 비트", t_ring_read(1, &recz) == RING_OK && report_decode(recz.report, recz.len, &rz) &&
                                           (rz.flags & REPORT_F_ZERO_UNSET));
     }
     ok("보고: 켤 때 영점은 임시라 '영점 없음' 켜 둠 · 시계 안 맞춤 비트", last_report(&r) && (r.flags & REPORT_F_ZERO_UNSET) &&
@@ -2168,7 +3628,7 @@ int main(int argc, char **argv)
                                                        A.boot_zero_done);
     ok("보고: 정압 600 Pa · 온도 25 °C · 대기압 101000 Pa", r.pg_pa == 600.0 && fabs(r.t_c - 25.0) < 0.05 &&
                                                                 r.patm_pa == 101000.0);
-    ok("가스 안 쓸 땐 10초마다 깸", app_step(&A) == 10000u);
+    ok("가스 안 쓸 때도 1초마다 깸 (12/17 — 전엔 10초)", app_step(&A) == 1000u);
     ok("LED: 키가 없으면 10 s 마다 빨강 1번 (초록 없음)", B.led_red1 >= 18 && B.led_green == 0 && B.led_red2 == 0);
     uint32_t seq;
     ok("세 개 모두 아직 안 보냄", t_find_unsent(60, &seq) == RING_OK && seq == 0);
@@ -2176,7 +3636,7 @@ int main(int argc, char **argv)
         ring_rec_t rec0;
         report_t r0;
         ok("켠 뒤 첫 기록에만 '켬' 비트 (이상 재시작 비트는 없음)",
-           t_ring_read(0, &rec0) == RING_OK && report_decode(rec0.report, rec0.len, &r0) &&
+           t_ring_read(1, &rec0) == RING_OK && report_decode(rec0.report, rec0.len, &r0) &&
                (r0.flags & REPORT_F_BOOT) && !(r0.flags & REPORT_F_FAULT_RESET) && !(r.flags & REPORT_F_BOOT));
     }
 
@@ -2327,7 +3787,7 @@ int main(int argc, char **argv)
         run_for(2 * 60 + 5);
         ok("2분 이어 3.25 V 아래 → 쉼 · 센서는 안 끔", A.batt_off && A.batt_offs == 1u && B.save_calls == saves0 && !B.saving);
         ok("마지막 기록에 '저전압 멈춤' 비트", last_report(&r) && (r.flags & REPORT_F_BATT_OFF) && A.reports == reps + 2u);
-        ok("쉬는 동안도 평소 간격 (가스 안 쓸 땐 10 s)", app_step(&A) == lp_tick_ms(false));
+        ok("쉬는 동안도 평소 간격 (1 s, 12/17)", app_step(&A) == lp_tick_ms(false));
 
         const uint32_t reps_off = A.reports;
         const uint32_t ringn = RING.next_seq;
@@ -2448,10 +3908,10 @@ int main(int argc, char **argv)
     ok("10분 뒤 리셋부터 다시 → 설정 · 가입 시작", A.lora_ready && F.resets > r0 && R.joining);
 
 
-    printf("쉴 때(10초 간격) 조리가 시작되면 첫 간격은 마지막 1 s 만 셈 (12/1 보수적으로 — 전엔 반, 사다리꼴)\n");
+    printf("깨는 것이 10초 밀린 사이 조리가 시작되면 첫 간격은 마지막 1 s 만 셈 (12/1 보수적으로 — 전엔 반, 사다리꼴. 12/17 부터 평소에도 1 s 라 밀렸을 때만)\n");
     idle_gas();
     run_for(3 * 60);
-    ok("쉴 땐 10초마다 깸", app_step(&A) == 10000u);
+    ok("쉴 때도 1초마다 깸", app_step(&A) == 1000u);
     {
         const double v0 = A.meter.total_m3;
         B.s.dp_raw_pa = 30.0;                       /* 이 10 s 사이 어딘가에서 불을 켬 */
@@ -2459,7 +3919,7 @@ int main(int argc, char **argv)
         F.clock += 10000u;
         app_step(&A);
         const double q = A.meter.last_flow_m3h / 3600.0;
-        ok("첫 10 s 간격: 흐름을 본 1 s 치만 더함 (11/30 까지는 5 s 치)", q > 0.0 && fabs((A.meter.total_m3 - v0) - 1.0 * q) < 1e-9);
+        ok("밀린 10 s 간격: 흐름을 본 1 s 치만 더함 (11/30 까지는 5 s 치)", q > 0.0 && fabs((A.meter.total_m3 - v0) - 1.0 * q) < 1e-9);
         const double v1 = A.meter.total_m3;
         B.now += 1u;
         F.clock += 1000u;
@@ -2826,7 +4286,7 @@ int main(int argc, char **argv)
         B.batt = 3600;
         run_ack(60);
         ok("셀이 오르면 다음 1분 기록에서 다시 보냄 · 가입은 그대로", !A.batt_off && A.joins == joins0);
-        run_ack(6 * 60);
+        run_ack(6 * 60 + 5);                        /* + 5 s: 1 s 마다 깨면 딱 분 경계에서 끝나 방금 만든 기록의 송신 끝을 아직 못 봄 (12/17) */
         ok("밀린 기록을 다시 보내기로 다 보냄 (다시 보냄 비트)", t_find_unsent(60u, &useq) == RING_E_MISSING &&
                                                                A.resends - res0 >= 10u);
         int n_rest = 0, n_bad = 0;
@@ -2953,9 +4413,10 @@ int main(int argc, char **argv)
             B.s.dp_raw_pa = 2.0 * k / 18.0;
             run_ack(10 * 60);
         }
-        ok("영점은 +1 Pa 에서 멈춤 · 앱이 알림 (알린 횟수 = 닿은 횟수)",
-           fabs(A.meter.zero_pa - 1.0) < 1e-9 && A.meter.zero_limit_hits > 0u &&
-               A.zero_hits_said == A.meter.zero_limit_hits);
+        /* 알림은 1분마다 — 1 s 마다 읽으면(12/17) 마지막 분 경계 뒤에 닿은 횟수가 조금 더 있음 */
+        ok("영점은 +1 Pa 에서 멈춤 · 앱이 알림 (알린 횟수 = 마지막 분 경계까지 닿은 횟수) · 차 1 Pa 는 '어긋남' 아님",
+           fabs(A.meter.zero_pa - 1.0) < 1e-9 && A.meter.zero_limit_hits > 0u && A.zero_hits_said > 0u &&
+               A.meter.zero_limit_hits - A.zero_hits_said < 60u && !A.meter.mm_on);
         B.s.dp2_ok = false;
         idle_gas();
         meter_set_zero(&A.meter, A.settings.zero_pa);
@@ -3053,8 +4514,8 @@ int main(int argc, char **argv)
         ok("b −1000 은 Re 최소에서 C 0.40 → 무시", !app_downlink(&A, APP_CFG_PORT, c6, 6) && A.cal.has == 0u);
         cal_cmd(c6, 5, 4.5f);
         ok("입구 4.5 mm 는 β 0.89 → 무시", !app_downlink(&A, APP_CFG_PORT, c6, 6) && A.cal.has == 0u);
-        cal_cmd(c6, 9, 1.0f);
-        ok("없는 칸 09 → 무시", !app_downlink(&A, APP_CFG_PORT, c6, 6));
+        cal_cmd(c6, 15, 1.0f);
+        ok("없는 칸 0F → 무시 (12/17: 칸은 01–0E)", !app_downlink(&A, APP_CFG_PORT, c6, 6) && A.cal.has == 0u);
         const uint8_t bad_len[3] = {APP_CFG_CAL, 0x01, 0x3F};
         ok("길이 틀림 → 무시", !app_downlink(&A, APP_CFG_PORT, bad_len, 3));
 
@@ -3073,9 +4534,9 @@ int main(int argc, char **argv)
         dump_cal();
         run_ack(60);
         const char *s4 = last_send("AT+SEND=4:");
-        ok("포트 4 로 34 B 보고 한 번 · 형식 01 · 넣은 칸 08 · 목 칸 = 4.1 (40833333)",
-           count_writes("AT+SEND=4:") == 1 && !A.cal_report_pending && s4 != NULL && strlen(s4) == 10u + 68u &&
-               strncmp(s4 + 10, "0108", 4) == 0 && strncmp(s4 + 10 + 4 + 3 * 8, "40833333", 8) == 0);
+        ok("포트 4 로 51 B 보고 한 번 · 형식 02 · 넣은 칸 0008 · 목 칸 = 4.1 (40833333) (12/17 형식 2)",
+           count_writes("AT+SEND=4:") == 1 && !A.cal_report_pending && s4 != NULL && strlen(s4) == 10u + 102u && APP_CAL_LEN == 51u &&
+               strncmp(s4 + 10, "020008", 6) == 0 && strncmp(s4 + 10 + 6 + 3 * 8, "40833333", 8) == 0);
         ok("교정값 보고는 링 기록이 아님 (다음 1분 보고 · 보냄 표시는 그대로)", !A.tx_is_cal);
         {
             /* 하루 한 번 교정값 보고 (12/1 유섭님) — 명령 05 로 보낸 때부터 다시 셈 */
@@ -3122,7 +4583,7 @@ int main(int argc, char **argv)
             const float v1[1] = {-1500.0f};
             cal_cmd(c6, 1, 0.97739f);
             (void)app_downlink(&A, APP_CFG_PORT, c6, 6);   /* a 다시 켬 */
-            const uint8_t has0 = A.cal.has;
+            const uint16_t has0 = A.cal.has;
             ok("b −1500 혼자는 Re 최소 1725 에서 C 0.11 → 무시",
                !app_downlink(&A, APP_CFG_PORT, mc, cal_multi(mc, k1, v1, 1)) && A.cal.has == has0);
             const uint8_t k3[3] = {1, 2, 3};
@@ -3131,10 +4592,10 @@ int main(int argc, char **argv)
                app_downlink(&A, APP_CFG_PORT, mc, cal_multi(mc, k3, v3, 3)) && A.meter.cfg.c_re_b == -1500.0 &&
                    A.meter.cfg.c_re_min == 5000.0 && (A.cal.has & 0x07u) == 0x07u);
             dump_cal();
-            const uint8_t kb[3] = {4, 9, 5};
+            const uint8_t kb[3] = {4, 15, 5};
             const float vb[3] = {4.2f, 1.0f, 18.0f};
             const double th = A.meter.cfg.throat_d_m;
-            ok("중간에 없는 칸(09)이 있으면 명령 전체 무시 (앞 칸도 안 바뀜)",
+            ok("중간에 없는 칸(0F)이 있으면 명령 전체 무시 (앞 칸도 안 바뀜)",
                !app_downlink(&A, APP_CFG_PORT, mc, cal_multi(mc, kb, vb, 3)) && A.meter.cfg.throat_d_m == th);
             const uint8_t k7[1] = {0x83};
             const float v7[1] = {0.0f};
@@ -3403,7 +4864,8 @@ int main(int argc, char **argv)
 
     printf("켤 때 영점 (11/30, 벤치 펌웨어와 같은 규칙 — 저장된 영점이 없을 때만)\n");
     {
-        /* 새 보드: 차압 센서가 3.75 Pa 로 치우쳐 있음 (PCB3_2 0004 실물 값). 버튼을 안 눌러도 켜면 알아서 잡아야 함 */
+        /* 새 보드: 차압 센서가 3.75 Pa 로 치우쳐 있음 (PCB3_2 0004 실물 값). 버튼을 안 눌러도 켜면 알아서 잡아야 함.
+         * SDP810 이 없는 판(가짜 보드 기본)은 12/17 뒤에도 전과 같은 방식 — 읽는 수만 16번(160 s) → 30번(30 s) */
         chip_new();
         fresh();
         idle_gas();
@@ -3411,9 +4873,9 @@ int main(int argc, char **argv)
         boot();
         ok("켠 직후엔 영점 없음", !A.settings.zero_set && !A.boot_zero_done);
         run_for(10);
-        ok("16번 읽기 전엔 아직 안 잡음", !A.settings.zero_set);
+        ok("30번 읽기 전엔 아직 안 잡음", !A.settings.zero_set);
         run_for(200);
-        ok("16번 읽은 뒤 3.75 Pa 로 잡고 저장", A.settings.zero_set && fabs(A.settings.zero_pa - 3.75) < 1e-9 &&
+        ok("30번 읽은 뒤 3.75 Pa 로 잡고 저장", A.settings.zero_set && fabs(A.settings.zero_pa - 3.75) < 1e-9 &&
                                                     fabs(A.meter.zero_pa - 3.75) < 1e-9);
         ok("로그로 알림", strstr(B.zero_log, "켤 때 영점: 저장된") != NULL);
         const double tot0 = A.meter.total_nm3;
@@ -3421,14 +4883,14 @@ int main(int argc, char **argv)
         report_t rb;
         ok("그 뒤로는 유량 0 · 누적 안 늘어남 · 임시라 '영점 없음' 비트 켜 둠", last_report(&rb) && rb.flow_nm3h == 0.0 &&
                                                                          A.meter.total_nm3 == tot0 && (rb.flags & REPORT_F_ZERO_UNSET));
-        ok("잡음 없이 고르면 같은 값이라 다시 안 내림", fabs(A.settings.zero_pa - 3.75) < 1e-9 && A.settings.zero_auto);
+        ok("임시 영점은 그 값 그대로", fabs(A.settings.zero_pa - 3.75) < 1e-9 && A.settings.zero_auto);
 
         /* 조리 중(차압 30 Pa)에 다시 켜짐: 저장된 영점이 있으니 다시 안 잡음 — 흐름을 영점으로 삼으면 안 됨 */
         B.s.dp_raw_pa = 33.75;
         boot();
         run_for(200);
-        ok("영점이 이미 있으면 다시 켜도 그대로 (조리 중 재시작)", fabs(A.settings.zero_pa - 3.75) < 1e-9 &&
-                                                                    fabs(A.meter.zero_pa - 3.75) < 1e-9 && !A.boot_zero_done);
+        ok("영점이 이미 있으면 다시 켜도 그대로 (조리 중 재시작 · SDP810 이 없으니 임시 영점도 다시 안 잡음)",
+           fabs(A.settings.zero_pa - 3.75) < 1e-9 && fabs(A.meter.zero_pa - 3.75) < 1e-9 && A.settings.zero_auto && A.zero_events == 0u);
         ok("그래서 조리 유량은 그대로 잡힘", last_report(&rb) && rb.flow_nm3h > 0.0 && fabs(rb.dp_pa - 30.0) < 0.05);
 
         /* 새 보드인데 켤 때 압력이 걸려 있음(평균 60 Pa): 안 잡고, 이번 켜짐에서는 다시 해 보지도 않음 */
@@ -3439,6 +4901,14 @@ int main(int argc, char **argv)
         boot();
         run_for(200);
         ok("±50 Pa 넘으면 거절 · 영점 없음 그대로", !A.settings.zero_set && A.boot_zero_done && A.meter.zero_pa == 0.0);
+        {
+            /* 12/17: 거절도 영점 기록(종류 10)으로 한 번 — 방법 1 · 결과 7 · 앞 · 지금 영점 없음 */
+            report_event_t ez;
+            B.now += app_step(&A) / 1000u;
+            ok("  거절 기록 하나: 방법 1(켤 때 HSC 만) · 결과 7(HSC 평균 ±50 Pa 넘음) · 영점 칸 둘 다 없음(8000)", A.zero_events == 1u &&
+               m17_ev(REPORT_EV_ZERO, &ez) == 1 && ez.ext[4] == REPORT_ZERO_M_BOOT && ez.ext[5] == REPORT_ZERO_R_HSC_BIG && ez.ext[0] == 0x80 &&
+                   ez.ext[2] == 0x80 && ez.ext[11] == REPORT_ZERO_BY_BOOT);
+        }
         ok("거절을 로그로 알림 (평균값 포함)", strstr(B.zero_log, "거절") != NULL && strstr(B.zero_log, "60.00") != NULL);
         B.s.dp_raw_pa = 2.0;
         run_for(200);
@@ -3448,9 +4918,33 @@ int main(int argc, char **argv)
         ok("다시 켜면 버튼 영점 그대로", A.settings.zero_set && fabs(A.settings.zero_pa - 2.0) < 1e-9);
     }
 
-    printf("켤 때 영점이 약한 흐름을 잡은 경우 (12/3 검수 2번 — 임시 영점을 흐름 없을 때 내림)\n");
+    printf("켤 때 잡은 임시 영점은 알아서 안 고침 (12/17 — PCB3_2 와 같은 동작, 버튼으로만)\n");
     {
-        /* 새 보드를 버너 한 구 조리 중(차압 30 Pa = 센서 치우침 3.75 + 흐름 26.25)에 켬: ±50 Pa 안이라 30 Pa 를 영점으로 잡음 */
+        /* 12/17 PCB3_3 실물: 켤 때 영점 0 근처 → 가스를 여는 순간 차압이 −10 Pa 로 고르게 읽힘 → (옛 코드) 영점을 −10 으로 내려
+         * 흐름이 그친 뒤 +10 Pa 가짜 유량. 이제는 영점이 그대로라 흐름이 그치면 유량 0 */
+        chip_new();
+        fresh();
+        idle_gas();
+        B.s.dp_raw_pa = 0.2;
+        boot();
+        run_for(200);
+        ok("켤 때 0.2 Pa 를 임시 영점으로 잡음", A.settings.zero_set && A.settings.zero_auto && fabs(A.settings.zero_pa - 0.2) < 1e-9);
+        B.s.dp_raw_pa = -10.0;
+        run_for(400);
+        ok("음수로 고르게 읽혀도(−10 Pa) 영점 그대로", fabs(A.settings.zero_pa - 0.2) < 1e-9 && fabs(A.meter.zero_pa - 0.2) < 1e-9);
+        B.s.dp_raw_pa = 42.0;
+        run_for(300);
+        report_t rz;
+        ok("흐름(42 Pa)은 유량으로 잡힘", last_report(&rz) && rz.flow_nm3h > 0.0 && fabs(rz.dp_pa - 41.8) < 0.05);
+        B.s.dp_raw_pa = 0.2;
+        run_for(300);
+        const double tot0 = A.meter.total_nm3;
+        run_for(5 * 60);
+        ok("흐름이 그치면 유량 0 · 누적 안 늘어남 (가짜 유량 없음)", last_report(&rz) && rz.flow_nm3h == 0.0 && A.meter.total_nm3 == tot0);
+        ok("내렸다는 로그도 없음", strstr(B.zero_log, "임시 영점 내림") == NULL);
+
+        /* 새 보드를 버너 한 구 조리 중(차압 30 Pa = 센서 치우침 3.75 + 흐름 26.25)에 켬: ±50 Pa 안이라 30 Pa 를 영점으로 잡음.
+         * 알아서 안 내리므로 '영점 없음' 비트로 알리고 버튼으로 다시 잡아야 함 */
         chip_new();
         fresh();
         idle_gas();
@@ -3458,40 +4952,21 @@ int main(int argc, char **argv)
         boot();
         run_for(200);
         ok("켤 때 30 Pa 를 임시 영점으로 잡음", A.settings.zero_set && A.settings.zero_auto && fabs(A.settings.zero_pa - 30.0) < 1e-9);
-        report_t rz;
         run_for(60);
         ok("임시 영점이면 보고에 '영점 없음' 비트", last_report(&rz) && (rz.flags & REPORT_F_ZERO_UNSET));
-        /* 더 세게 조리(40 Pa) — 흐름 중엔 내리지도 올리지도 않음 */
-        B.s.dp_raw_pa = 40.0;
-        run_for(300);
-        ok("흐름 중엔 그대로", fabs(A.settings.zero_pa - 30.0) < 1e-9);
-        /* 조리 끝: 차압이 센서 치우침 3.75 Pa 로 내려와 고르게 읽힘 → 그 값으로 내림 */
         B.s.dp_raw_pa = 3.75;
         run_for(400);
-        ok("흐름이 그치면 3.75 Pa 로 내림 · 아직 임시", fabs(A.settings.zero_pa - 3.75) < 1e-9 && fabs(A.meter.zero_pa - 3.75) < 1e-9 &&
-                                                          A.settings.zero_auto);
-        ok("내림을 로그로 알림", strstr(B.zero_log, "임시 영점 내림") != NULL);
+        ok("조리가 끝나 낮게 고르게 읽혀도 그대로 (버튼으로)", fabs(A.settings.zero_pa - 30.0) < 1e-9 && A.settings.zero_auto);
         boot();
-        ok("다시 켜도 내린 값 · 임시 표시가 남음 (저장됨)", fabs(A.settings.zero_pa - 3.75) < 1e-9 && A.settings.zero_auto);
-        /* 같은 버너 한 구 조리가 이제는 흐름으로 잡힘 */
+        ok("다시 켜도 그 값 · 임시 표시가 남음", fabs(A.settings.zero_pa - 30.0) < 1e-9 && A.settings.zero_auto);
+        /* 버튼으로 잡으면 임시가 풀리고 비트도 꺼짐 */
+        run_for(200);
+        ok("버튼 영점 → 3.75 Pa · 임시 풀림", app_zero(&A) && !A.settings.zero_auto && fabs(A.settings.zero_pa - 3.75) < 1e-9);
+        run_for(60);
+        ok("버튼 영점이면 '영점 없음' 비트 꺼짐", last_report(&rz) && !(rz.flags & REPORT_F_ZERO_UNSET));
         B.s.dp_raw_pa = 30.0;
         run_for(300);
         ok("같은 조리(30 Pa)가 이제는 유량으로 잡힘", last_report(&rz) && rz.flow_nm3h > 0.0 && fabs(rz.dp_pa - 26.25) < 0.05);
-        /* 흔들리는 값(폭 6 Pa)은 낮아도 안 내림 */
-        B.s.dp_raw_pa = 3.75;
-        run_for(400);
-        const double z0 = A.settings.zero_pa;
-        for (int i = 0; i < 40; i++) {
-            B.s.dp_raw_pa = (i & 1) ? 3.0 : -3.0;
-            run_for(10);
-        }
-        ok("고르지 않으면(폭 6 Pa) 평균이 낮아도 안 내림", A.settings.zero_pa == z0);
-        /* 버튼으로 잡으면 임시가 풀리고 비트도 꺼짐, 그 뒤로는 안 내림 */
-        B.s.dp_raw_pa = 3.75;
-        run_for(200);
-        ok("버튼 영점 → 임시 풀림", app_zero(&A) && !A.settings.zero_auto && fabs(A.settings.zero_pa - 3.75) < 1e-9);
-        run_for(60);
-        ok("버튼 영점이면 '영점 없음' 비트 꺼짐", last_report(&rz) && !(rz.flags & REPORT_F_ZERO_UNSET));
         B.s.dp_raw_pa = 1.0;
         run_for(400);
         ok("버튼 영점은 낮게 읽혀도 안 건드림", fabs(A.settings.zero_pa - 3.75) < 1e-9);
@@ -3507,7 +4982,7 @@ int main(int argc, char **argv)
         push(&F, "+EVT:JOINED\r\n");
         F.joined = true;
         run_ack(200);                                   /* 가입 · 켤 때 영점 · 첫 보고까지 */
-        ok("꺼져 있으면 빠른 보고 없음 · 쉴 때 10 s 측정", A.live_sent == 0u && app_step(&A) == 10000u);
+        ok("꺼져 있으면 빠른 보고 없음 · 측정은 1 s (12/17 — 전엔 쉴 때 10 s)", A.live_sent == 0u && app_step(&A) == 1000u);
 
         app_set_live(&A, 3u);
         ok("5초보다 짧게 주면 5초로", A.live_s == 5u);
@@ -3546,7 +5021,8 @@ int main(int argc, char **argv)
             }
         }
         const int dp20 = (int16_t)((lb[3] << 8) | lb[4]);
-        ok("포트 5 · 21 바이트로 보냄 (형식 2)", found && lb[0] == 2u);
+        ok("포트 5 · 23 바이트로 보냄 (형식 3)", found && lb[0] == 3u);
+        ok("SDP810 이 없는 판이면 SDP 칸은 0x8000", found && lb[21] == 0x80u && lb[22] == 0x00u);
         {
             const uint32_t tm = ((uint32_t)lb[17] << 24) | ((uint32_t)lb[18] << 16) | ((uint32_t)lb[19] << 8) | lb[20];
             const uint32_t tn = ((uint32_t)lb[9] << 24) | ((uint32_t)lb[10] << 16) | ((uint32_t)lb[11] << 8) | lb[12];
@@ -3555,6 +5031,26 @@ int main(int argc, char **argv)
         }
         ok("빠른 보고: 차압 40 Pa · 흐름 비트 · 유량 > 0 · 읽은 수 4–6", found && abs(dp20 - 800) <= 1 && (lb[15] & 1u) &&
                                                                           ((lb[7] << 8) | lb[8]) > 0 && lb[16] >= 4u && lb[16] <= 6u);
+
+        /* SDP810 이 읽히면 그 평균도 실림 (형식 3, 12/17 — 두 차압 센서를 빠른 보고 간격으로 맞대 봄) */
+        B.s.dp_raw_pa = 0.0;                             /* 흐름은 위 20 s 로 끝 (30 s 를 넘기면 조리 이벤트가 서서 아래 시험이 달라짐) */
+        B.s.dp2_ok = true;
+        B.s.dp2_pa = 37.5;
+        F.nlog = 0;
+        run_ack(20);
+        found = 0;
+        for (int i = F.nlog - 1; i >= 0 && !found; i--) {
+            const char *pfx = "AT+SEND=5:";
+            if (strncmp(F.log[i], pfx, strlen(pfx)) == 0 && strlen(F.log[i]) == strlen(pfx) + 2u * APP_LIVE_LEN) {
+                unsigned hi, lo;
+                sscanf(F.log[i] + strlen(pfx) + 2u * 21u, "%2x%2x", &hi, &lo);
+                lb[21] = (uint8_t)hi;
+                lb[22] = (uint8_t)lo;
+                found = 1;
+            }
+        }
+        ok("SDP810 37.5 Pa → 빠른 보고 SDP 칸 1875 (0.02 Pa)", found && (int16_t)((lb[21] << 8) | lb[22]) == 1875);
+        B.s.dp2_ok = false;
 
         /* 빠른 보고가 실패해도 빨강(송신 실패) 표시 · 다시 보내기 없음 */
         B.s.dp_raw_pa = 0.0;
@@ -3577,15 +5073,17 @@ int main(int argc, char **argv)
                                                                  A.resends == r0 && A.live_sent >= ls0 + 1u);
 
         uint8_t v[APP_LIVE_LEN];
-        app_live_encode(v, 0x1234u, -1.25, 1279.0, 0.095, 0.0736, 26.9, 0x03u, 5u, 0.0812);
-        static const uint8_t want[APP_LIVE_LEN] = {2, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F,
+        app_live_encode(v, 0x1234u, -1.25, 1279.0, 0.095, 0.0736, 26.9, 0x03u, 5u, 0.0812, -55.6);
+        static const uint8_t want[APP_LIVE_LEN] = {3, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F,
                                                    0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05,
-                                                   0x00, 0x00, 0x03, 0x2C};
+                                                   0x00, 0x00, 0x03, 0x2C, 0xF5, 0x24};
         ok("묶기: 정해진 바이트와 같음 (서버 풀기 대조용)", memcmp(v, want, APP_LIVE_LEN) == 0);
+        app_live_encode(v, 0x1234u, -1.25, 1279.0, 0.095, 0.0736, 26.9, 0x03u, 5u, 0.0812, NAN);
+        ok("묶기: SDP810 값이 없으면(NaN) 0x8000", v[21] == 0x80u && v[22] == 0x00u && memcmp(v + 1, want + 1, 20) == 0);
 
         const uint16_t seq_used = A.live_seq;
         app_set_live(&A, 0u);
-        ok("끄면 쉴 때 다시 10 s", A.live_s == 0u && app_step(&A) == 10000u);
+        ok("끄면 빠른 보고만 꺼짐 · 측정은 그대로 1 s (12/17)", A.live_s == 0u && app_step(&A) == 1000u);
         (void)seq_used;
         run_ack(7);
         A.live_seq = 7u;                                 /* 꺼진 동안의 값과 상관없이 */
@@ -3793,11 +5291,11 @@ int main(int argc, char **argv)
         ok("갱신을 안 붙인 빌드: 명령 07 을 모르는 명령으로 돌려줌 · 아무것도 안 시작", A.ota == NULL && !app_downlink(&A, APP_CFG_PORT, cmd, 9) &&
            !A.ota_lora_pending && !A.ota_lte_pending);
         ota_run(30);
-        ok("LTE 안 켬 · 포트 7 안 올림 · 쉴 때 10 s 그대로", !lte_busy(&LT) && !FL.on && lora7_n == 0 && ota_ms == 10000u);
+        ok("LTE 안 켬 · 포트 7 안 올림 · 평소 간격(1 s) 그대로", !lte_busy(&LT) && !FL.on && lora7_n == 0 && ota_ms == 1000u);
 
         ota_fresh(100, NEW, RUN);
         ota_run(30);
-        ok("붙이기만 해선 아무것도 안 함", !lte_busy(&LT) && !FL.on && OT.state == OTA_IDLE && ota_ms == 10000u && OF.erases == 0);
+        ok("붙이기만 해선 아무것도 안 함", !lte_busy(&LT) && !FL.on && OT.state == OTA_IDLE && ota_ms == 1000u && OF.erases == 0);
 
         printf("내려받기(LoRa 포트 10)로 명령 07 → LTE 를 켜고 줄을 받음 (서버가 처음엔 7줄에 하나 빼고 · 11줄에 하나 깨서 줌)\n");
         SV.lossy = true;
@@ -3851,7 +5349,7 @@ int main(int argc, char **argv)
         ok("받는 동안에도 1분 보고는 그대로 (LoRa · LTE)", A.reports >= rep0 + 2u && FL.lines_p1 >= 2 && SV.other_lines >= 2);
         idle_gas();
         ota_run(180);
-        ok("끝나면 쉴 때 10 s 로 돌아감", ota_ms == 10000u && !ota_active(&OT));
+        ok("끝나면 평소 간격(1 s)", ota_ms == 1000u && !ota_active(&OT));
         ok("못 보낸 1분 기록 없음 (갱신 상태 송신이 링 표시를 안 건드림)", t_find_unsent(10, &u) == RING_E_MISSING);
 
         printf("안 받는 경우: 상태 5(실패) + 까닭을 올림 · 아무것도 시작 안 함\n");
@@ -3880,8 +5378,8 @@ int main(int argc, char **argv)
         ok("길이가 48 의 배수가 아님 → 시작 안 함", app_downlink(&A, APP_CFG_PORT, c2, 9) && OT.state == OTA_IDLE);
         ota_run(20);
         ok("  까닭 1 (길이 틀림)", lora7_has(st_hex(NEW, 5, 1, 0, RUN)) == 1 && lora7_n == 5);
-        ok("어느 것도 지우기 · LTE 를 시작하지 않음 · 10 s 간격 그대로", OF.erases == 0 && !lte_busy(&LT) && !FL.on && A.lte_link_starts == starts1 &&
-           ota_ms == 10000u);
+        ok("어느 것도 지우기 · LTE 를 시작하지 않음 · 평소 간격(1 s) 그대로", OF.erases == 0 && !lte_busy(&LT) && !FL.on && A.lte_link_starts == starts1 &&
+           ota_ms == 1000u);
 
         printf("받는 중에 온 명령들\n");
         ota_fresh(200, NEW, RUN);
@@ -3933,8 +5431,8 @@ int main(int argc, char **argv)
         ok("다 받았지만 서명 검사에서 실패 (까닭 7)", OT.state == OTA_FAILED && OT.err == OTA_E_SIG && OT.got == 60u && memcmp(OF.mem, SV.file, SV.size) == 0);
         ota_run(90);
         printf("       (LTE 로 간 상태 %d개 · 실패 상태가 LTE 로 감: %d)\n", SV.st_n, srv_has(st_hex(NEW, 5, 7, 100, RUN)));
-        ok("은행 안 바꿈 · 실패 상태(5 · 7)를 LoRa 로 · LTE 닫고 끔 · 10 s 간격", OF.activates == 0 && lora7_has(st_hex(NEW, 5, 7, 100, RUN)) == 1 &&
-           !lte_busy(&LT) && !FL.on && ota_ms == 10000u);
+        ok("은행 안 바꿈 · 실패 상태(5 · 7)를 LoRa 로 · LTE 닫고 끔 · 평소 간격(1 s)", OF.activates == 0 && lora7_has(st_hex(NEW, 5, 7, 100, RUN)) == 1 &&
+           !lte_busy(&LT) && !FL.on && ota_ms == 1000u);
         ota_run(120);
         ok("그 뒤로도 안 바꿈", OF.activates == 0 && OT.state == OTA_FAILED);
 
@@ -3989,8 +5487,8 @@ int main(int argc, char **argv)
                LT.link_dropped == 0u);
             const unsigned pct = (unsigned)OT.got;       /* 100줄이라 받은 줄 수 = % */
             ota_run(90);
-            ok("실패 상태(5 · 8 · 받은 %)를 LoRa 로 · 은행 안 바꿈 · LTE 닫고 끔 · 10 s 간격", lora7_has(st_hex(NEW, 5, 8, pct, RUN)) == 1 &&
-               OF.activates == 0 && !lte_busy(&LT) && !FL.on && ota_ms == 10000u);
+            ok("실패 상태(5 · 8 · 받은 %)를 LoRa 로 · 은행 안 바꿈 · LTE 닫고 끔 · 평소 간격(1 s)", lora7_has(st_hex(NEW, 5, 8, pct, RUN)) == 1 &&
+               OF.activates == 0 && !lte_busy(&LT) && !FL.on && ota_ms == 1000u);
         }
 
         printf("LTE 연결을 아예 못 엶 (TLS 579)\n");
@@ -4012,7 +5510,7 @@ int main(int argc, char **argv)
             ok("900 s 뒤 그만둠 (까닭 8) · 그동안 LTE 를 다시 켜 봄", OT.state == OTA_FAILED && OT.err == OTA_E_STALL && B.now - t0 <= OTA_STALL_S + 10u &&
                A.lte_link_starts - st0 >= 2u);
             ota_run(120);
-            ok("실패 상태(5 · 8 · 0 %)를 LoRa 로 · LTE 꺼짐 · 10 s 간격", lora7_has(st_hex(NEW, 5, 8, 0, RUN)) == 1 && !lte_busy(&LT) && !FL.on && ota_ms == 10000u);
+            ok("실패 상태(5 · 8 · 0 %)를 LoRa 로 · LTE 꺼짐 · 평소 간격(1 s)", lora7_has(st_hex(NEW, 5, 8, 0, RUN)) == 1 && !lte_busy(&LT) && !FL.on && ota_ms == 1000u);
         }
 
         printf("받는 중에 셀이 낮아 쉬러 감 → 그만두고 LTE 를 끔\n");
@@ -4030,7 +5528,7 @@ int main(int argc, char **argv)
             const uint16_t got1 = OT.got;
             ok("쉬러 간 그 걸음에 그만둠 (까닭 9)", A.batt_off && got1 >= 50u && got1 < 600u && OT.state == OTA_FAILED && OT.err == OTA_E_ABORT);
             ota_run(60);
-            ok("LTE 닫고 끔 · 은행 안 바꿈 · 쉬어도 평소 간격(10 s)", !lte_busy(&LT) && !FL.on && OF.activates == 0 && ota_ms == lp_tick_ms(false));
+            ok("LTE 닫고 끔 · 은행 안 바꿈 · 쉬어도 평소 간격(1 s)", !lte_busy(&LT) && !FL.on && OF.activates == 0 && ota_ms == lp_tick_ms(false));
             ok("쉬는 동안엔 상태를 안 올림 (마지막 보고만)", lora7_has(st_hex(NEW, 5, 9, (unsigned)got1 * 100u / 600u, RUN)) == 0);
             B.batt = 3700;
             ota_run(12 * 60);
@@ -4104,6 +5602,42 @@ int main(int argc, char **argv)
             }
             ota_run(5);
             ok("  09 0 0 0 → 기본값으로", app_batt_off_mv(&A) == 3250u);
+            {
+                /* 교정 명령 05 (a 0.95 · b −150 · Re 최소 1800): HTTPS 본문으로 오면 버리고, 서명 확인된 UDP 대답 줄일 때만 받음 (12/17 유섭님) */
+                const char *c05 = cline("05013F73333302C31600000344E10000");
+                const int cal0 = SV.cal_lines;
+                SV.offer = c05;
+                for (int g = 0; g < 100 && SV.offer != NULL; g++) {
+                    ota_tick(true);
+                }
+                ota_run(5);
+                ok("HTTPS 본문으로 온 교정 명령 05 는 CRC 가 맞아도 무시 (12/1 검수 그대로)", app_cal_value(&A, CAL_C_RE_A) == 0.97739 && A.lte_cmd_len == 0u &&
+                   !LT.line_signed);
+                LT.line_signed = true;               /* lte.c 가 서명 확인된 UDP 대답 줄을 넘길 때 켬 */
+                LT.on_line(LT.on_line_ctx, c05);
+                LT.line_signed = false;
+                ota_run(70);
+                ok("서명 확인된 UDP 대답으로 온 교정 명령 05 는 받음 (12/17 유섭님) — a · b · Re 최소가 한 번에",
+                   fabs(app_cal_value(&A, CAL_C_RE_A) - 0.95) < 1e-6 && app_cal_value(&A, CAL_C_RE_B) == -150.0 && app_cal_value(&A, CAL_C_RE_MIN) == 1800.0);
+                uint8_t cb[APP_CAL_LEN];
+                (void)app_cal_encode(&A, cb);
+                char ch[2 * APP_CAL_LEN + 1];
+                for (unsigned k = 0; k < APP_CAL_LEN; k++) {
+                    snprintf(ch + 2u * k, 3, "%02X", cb[k]);
+                }
+                ok("  바꾼 교정값을 LTE 로도 보고 (포트 4 줄) — LTE 전용 판에서 서버가 확인", SV.cal_lines > cal0 && strcmp(SV.last_cal, ch) == 0 && !A.cal_lte_pending);
+                const int cal1 = SV.cal_lines;
+                LT.line_signed = true;
+                LT.on_line(LT.on_line_ctx, cline("05FF"));
+                LT.line_signed = false;
+                ota_run(70);
+                ok("  05 FF (지금 값 알려 줘) → 값은 그대로 · 보고 한 줄 더", fabs(app_cal_value(&A, CAL_C_RE_A) - 0.95) < 1e-6 && SV.cal_lines == cal1 + 1);
+                LT.line_signed = true;
+                LT.on_line(LT.on_line_ctx, cline("0500"));
+                LT.line_signed = false;
+                ota_run(70);
+                ok("  05 00 → 기본값으로", app_cal_value(&A, CAL_C_RE_A) == 0.97739 && SV.cal_lines == cal1 + 2);
+            }
             SV.offer = "C,076B0E60000012C002,0000";  /* CRC 틀림 */
             for (int g = 0; g < 100 && SV.offer != NULL; g++) {
                 ota_tick(true);
@@ -4192,7 +5726,7 @@ int main(int argc, char **argv)
             ota_tick(false);
             ok("1분 기록 N 송신 실패 → 링에 '안 보냄' 으로 남음 · 다음 차례로 갱신 상태(포트 7)가 나감", flying && A.send_fail == fail0 + 1u &&
                A.tx_live && A.tx_is_ota && t_find_unsent(5, &u) == RING_OK && u == seq_n && lora7_has(st_hex(NEW, 7, 0, 0, RUN)) == 1);
-            for (int g = 0; g < 10 && A.reports == rep + 1u; g++) {     /* 송신 끝 소식 없이 다음 분 경계를 넘김 */
+            for (int g = 0; g < 100 && A.reports == rep + 1u; g++) {    /* 송신 끝 소식 없이 다음 분 경계를 넘김 (1 s 마다 깸 — 12/17) */
                 ota_tick(false);
             }
             ok("갱신 상태가 나가는 중에 1분 기록 N+1 이 생겨 뒤에서 기다림", A.reports == rep + 2u && A.fresh_pending && A.fresh_seq == seq_n + 1u &&
@@ -4320,7 +5854,7 @@ int main(int argc, char **argv)
         ok("LTE 는 8번 거절 뒤 닫고(오류 404), 받기는 900 s 뒤 그만둠 (까닭 8)", OT.state == OTA_FAILED && OT.err == OTA_E_STALL && OT.got == 0u &&
            A.lte_last.data == LTE_D_HTTP_FAIL && A.lte_last.link_err == 404u);
         ota_run(APP_OTA_STATUS_HOLD_S + 30u);         /* 실패 상태가 200 을 못 받아 연결을 2분(HOLD)까지 열어 둠 (12/1 검수 c-7) */
-        ok("LTE 꺼짐 · 10 s 간격", !lte_busy(&LT) && !FL.on && ota_ms == 10000u);
+        ok("LTE 꺼짐 · 평소 간격(1 s)", !lte_busy(&LT) && !FL.on && ota_ms == 1000u);
 
         printf("한 대답에 명령 줄이 둘 (지금 규칙: 한 걸음에 하나만 받음 — 서버는 한 대답에 한 줄만 실을 것)\n");
         ota_fresh(100, NEW, RUN);
@@ -4387,7 +5921,7 @@ int main(int argc, char **argv)
             ota_run(20);
             ok("검사 · 은행 바꾸기", OF.activates == 1 && memcmp(OF.mem, SV.file, SV.size) == 0);
             ota_run(90);
-            ok("LTE 닫고 끔 · 10 s 간격", !lte_busy(&LT) && !FL.on && ota_ms == 10000u);
+            ok("LTE 닫고 끔 · 평소 간격(1 s)", !lte_busy(&LT) && !FL.on && ota_ms == 1000u);
         }
         (void)took;
 
@@ -4574,7 +6108,7 @@ int main(int argc, char **argv)
         const int l0 = S2.lte_n;
         const uint32_t res0 = A.resends;
         const int p0 = S2.posts;
-        for (int g = 0; g < 2000 && A.hb_sessions == 2u; g++) {
+        for (int g = 0; g < 20000 && A.hb_sessions == 2u; g++) {
             sq_tick();
         }
         for (int g = 0; g < 600 && A.hb_on; g++) {
@@ -4611,7 +6145,7 @@ int main(int argc, char **argv)
         sq_run(70 * 60);
         ok("쉬는 동안 LTE 안 켬", A.batt_off && A.hb_sessions == se0 && !SQ.lte_seen_on);
         B.batt = 3700;
-        for (int g = 0; g < 400 && A.hb_sessions == se0; g++) {
+        for (int g = 0; g < 4000 && A.hb_sessions == se0; g++) {
             sq_tick();
         }
         for (int g = 0; g < 600 && A.hb_on; g++) {
@@ -4650,6 +6184,9 @@ int main(int argc, char **argv)
     test_udp_ctr();
     test_udp_boot_totals();
     test_udp_hourly_ctr_fail();
+    test_1217();
+    test_1217b();
+    test_1217c();
 
     printf("\n%d / %d 통과\n", checks - fails, checks);
     if (g_vec != NULL) {

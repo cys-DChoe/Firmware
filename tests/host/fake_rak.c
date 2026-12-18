@@ -9,6 +9,16 @@
 void push(fake_t *f, const char *s)
 {
     size_t n = strlen(s);
+    if (f->tail + n > sizeof(f->rxq)) {
+        /* 앱이 모듈을 안 읽는 동안(LoRa 를 안 켠 채 · 리셋 대기) 시험이 줄을 계속 밀어 넣으면 넘침 — 12/17 측정이 늘 1 s 가 되어
+         * 미는 횟수가 10배. 읽은 앞부분을 당기고, 그래도 안 들어가면 새 줄을 버림 (진짜 UART 도 넘치면 잃음) */
+        memmove(f->rxq, f->rxq + f->head, f->tail - f->head);
+        f->tail -= f->head;
+        f->head = 0;
+        if (f->tail + n > sizeof(f->rxq)) {
+            return;
+        }
+    }
     memcpy(f->rxq + f->tail, s, n);
     f->tail += n;
 }
@@ -109,6 +119,8 @@ static void handle(fake_t *f, const char *cmd)
             status(f, "AT_BUSY_ERROR");
         } else if (!f->joined) {
             status(f, "AT_NO_NETWORK_JOINED");
+        } else if (f->max_app > 0u && strchr(cmd, ':') != NULL && strlen(strchr(cmd, ':') + 1) > 2u * f->max_app) {
+            status(f, f->long_at_err ? "AT_ERROR" : "AT_PARAM_ERROR");
         } else {
             status(f, "OK");
         }

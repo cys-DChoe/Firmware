@@ -124,6 +124,8 @@ static void test_flow_examples(void)
     near("영점 0.2 를 빼면 예제 1 유량", m.last_flow_m3h, q * 3600.0, 1e-9);
 }
 
+static bool is_true_quiet_ok;
+
 static void test_event_example3(void)
 {
     printf("예제 3: 68분 · 0.45 m³/h 조리 → 0.51 m³ (4절)\n");
@@ -159,6 +161,37 @@ static void test_event_example3(void)
     run(&a, dp, 300.0, 600, 1, &ca);
     run(&b, dp, 300.0, 600, 10, &cb);
     near("1 s 와 10 s 의 누적 차이 m³", a.total_m3 - b.total_m3, 0.0, 1e-12);
+
+    /* 12/17 PCB3_3 실물: 조리가 끝난 뒤 HSC 차압이 0 둘레에서 흔들리는데, 1 s 값이 끝 문턱(0.03 m³/h)은 가끔 넘고 컷오프(0.05)는 안 넘음.
+     * 12/17 검수 뒤: 조리 끝 판정은 옛 판처럼 자르기 전 유량으로 (HSC 만 읽히는 PCB3_2 가 옛 판과 똑같게) —
+     * 센서가 둘인 판(PCB3_3)은 한쪽만 보는 흐름을 안 치므로 SDP810 이 조용하면 조리가 끝남 */
+    printf("조리 뒤 HSC 잡음(끝 문턱 0.03 과 컷오프 0.05 사이로 가끔 튐): 보이는 유량 0 · 안 셈 · SDP810 이 조용하면 조리가 끝남\n");
+    const double dp_noise = dp_for_flow(&c, 0.04, 300.0);
+    for (int two = 0; two < 2; two++) {
+        meter_init(&m, &c);
+        meter_sample_t s = ex_sample(dp, 300.0);
+        s.dp2_ok = two != 0;
+        s.dp2_pa = dp;
+        for (int i = 0; i < 600; i++) {
+            meter_step(&m, &s, 1.0);
+        }
+        is_true(two ? "조리 중 (센서 둘)" : "조리 중 (HSC 만)", m.evt_active && meter_is_flowing(&m));
+        const double tot_n = m.total_m3;
+        is_true_quiet_ok = true;
+        for (int i = 0; i < 300; i++) {
+            s.dp_raw_pa = (i % 10 == 0) ? dp_noise : 0.0;   /* 10 s 에 한 번 HSC 만 0.04 m³/h 로 튐 */
+            s.dp2_pa = 0.0;
+            meter_step(&m, &s, 1.0);
+            is_true_quiet_ok = is_true_quiet_ok && m.last_flow_m3h == 0.0;
+        }
+        is_true("컷오프 아래 값은 유량 0 으로 보임", is_true_quiet_ok);
+        near("잡음은 사용량에 안 더함", m.total_m3 - tot_n, 0.0, 1e-12);
+        if (two) {
+            is_true("센서 둘: 조리 끝남 · 흐름 없음", m.events.count == 1 && !m.evt_active && !meter_is_flowing(&m));
+        } else {
+            is_true("HSC 만: 옛 판 그대로 — 0.03 을 넘는 값이 60 s 안에 또 오면 조리가 이어짐", m.events.count == 0 && m.evt_active);
+        }
+    }
 }
 
 static void test_depletion_example4(void)
@@ -544,6 +577,463 @@ static void test_event_times(void)
                                                            isnan(e.m3) && isnan(e.nm3) && e.dur_s == 0.0);
 }
 
+
+/* ---------- 12/17 유섭님 결정: 차압 센서 둘 · 흐름 시작 문턱 · 방출 배우기 ---------- */
+
+/* 두 센서가 다 읽힌 값 (HSC 원값 · SDP810) */
+static meter_sample_t ex2(double dp_h, double dp_d, double pg)
+{
+    meter_sample_t s = ex_sample(dp_h, pg);
+    s.dp2_ok = true;
+    s.dp2_pa = dp_d;
+    return s;
+}
+
+/* 예제 조건에서 그 차압의 유량 m³/h — HSC 계수 · SDP810 계수 */
+static double q_hsc(const meter_cfg_t *c, double dp, double pg) { return flow_at(c, dp, pg); }
+static double q_sdp(const meter_cfg_t *c, double dp, double pg)
+{
+    const meter_sample_t s = ex_sample(dp, pg);
+    const double t_k = 22.0 + METER_T_STD_K;
+    const double rho = meter_gas_density(s.patm_pa + pg, t_k, c->gas_molar_kg_mol);
+    return 3600.0 * meter_flow_m3s(dp, rho, meter_discharge_c_sdp(c, dp, rho, t_k, NULL), c->throat_d_m, c->inlet_d_m);
+}
+
+/* 같은 값을 n 분 넣고 분마다 1분 요약 */
+static void run2(meter_t *m, const meter_sample_t *s, int minutes, meter_minute_t *last)
+{
+    for (int k = 0; k < minutes * 60; k++) {
+        meter_step(m, s, 1.0);
+        if ((k + 1) % 60 == 0) {
+            meter_minute(m, last);
+        }
+    }
+}
+
+static void test_two_sensors(void)
+{
+    printf("차압 센서 둘 (12/17): 센서마다 제 C(Re) · 평균 · 서로 대신\n");
+    meter_cfg_t c;
+    meter_default_cfg(&c);
+    is_true("기본: SDP810 식 a 0.93671 · b −134.55 · Re 최소 1774 · 범위 ±480 Pa · 평균",
+            c.sdp_c_re_a == 0.93671 && c.sdp_c_re_b == -134.55 && c.sdp_c_re_min == 1774.0 && c.sdp_range_pa == 480.0 &&
+            c.flow_src == METER_SRC_AVG);
+    meter_t m;
+    meter_minute_t r;
+    const double qh = q_hsc(&c, 32.4, 300.0), qd = q_sdp(&c, 32.4, 300.0), qd30 = q_sdp(&c, 30.0, 300.0);
+    is_true("같은 차압이어도 두 식의 유량은 다름 (계수가 다름)", fabs(qh - qd) > 0.001);
+
+    meter_init(&m, &c);
+    meter_sample_t s = ex_sample(32.4, 300.0);            /* SDP810 없음 = PCB3_2 */
+    meter_step(&m, &s, 1.0);
+    is_true("SDP810 이 없으면 전과 똑같이 HSC 식 그대로 (비트까지)", m.last_flow_m3h == qh && m.src_last == METER_SRC_HSC && !m.sdp_seen);
+
+    meter_init(&m, &c);
+    s = ex2(32.4, 30.0, 300.0);
+    meter_step(&m, &s, 1.0);
+    near("둘 다 있으면 두 유량의 평균", m.last_flow_m3h, 0.5 * (qh + qd30), 1e-12);
+    is_true("쓴 센서 = 평균", m.src_last == METER_SRC_AVG && m.sdp_seen);
+    near("적산도 평균 유량으로", m.total_m3, 0.5 * (qh + qd30) / 3600.0, 1e-15);
+
+    meter_init(&m, &c);
+    m.cfg.flow_src = METER_SRC_HSC;
+    meter_step(&m, &s, 1.0);
+    is_true("flow_src 1 = HSC 만", m.last_flow_m3h == qh && m.src_last == METER_SRC_HSC);
+    m.cfg.flow_src = METER_SRC_SDP;
+    meter_step(&m, &s, 1.0);
+    near("flow_src 2 = SDP810 만", m.last_flow_m3h, qd30, 1e-12);
+    meter_sample_t nosdp = ex_sample(32.4, 300.0);
+    meter_step(&m, &nosdp, 1.0);
+    is_true("SDP810 만으로 해 뒀어도 SDP810 이 없으면 HSC 로", m.last_flow_m3h == qh && m.src_last == METER_SRC_HSC);
+
+    printf("한쪽이 없거나 범위 밖이면 남은 쪽으로\n");
+    meter_init(&m, &c);
+    meter_sample_t hbad = ex2(999.0, 30.0, 300.0);
+    hbad.dp_bad = true;                                   /* HSC 못 읽음 — 원값은 뜻 없음 */
+    for (int k = 0; k < 60; k++) {
+        meter_step(&m, &hbad, 1.0);
+    }
+    near("HSC 를 못 읽으면 SDP810 만으로 계량", m.last_flow_m3h, qd30, 1e-12);
+    meter_minute(&m, &r);
+    is_true("그 분의 보고 차압(HSC 평균)은 NAN · SDP810 평균 30 · '범위 밖' 아님", isnan(r.dp_mean_pa) && isnan(r.dp_hsc_pa) &&
+            fabs(r.dp_sdp_pa - 30.0) < 1e-12 && !r.out_of_range);
+    near("1분 유량은 SDP810 것", r.flow_m3h, qd30, 1e-9);
+    meter_init(&m, &c);
+    meter_sample_t big = ex2(600.0, 499.0, 300.0);        /* SDP810 이 480 Pa 를 넘음 */
+    meter_step(&m, &big, 1.0);
+    is_true("|SDP810| > 480 Pa 면 HSC 만", m.last_flow_m3h == q_hsc(&c, 600.0, 300.0) && m.src_last == METER_SRC_HSC);
+    meter_sample_t hclip = ex2(990.0, 200.0, 300.0);      /* HSC 가 만점 95 % 를 넘음 */
+    meter_step(&m, &hclip, 1.0);
+    near("HSC 가 범위 밖이면 SDP810 만", m.last_flow_m3h, q_sdp(&c, 200.0, 300.0), 1e-12);
+    meter_init(&m, &c);
+    meter_set_zero(&m, 0.4);
+    meter_sample_t z = ex2(32.8, 32.4, 300.0);
+    for (int k = 0; k < 60; k++) {
+        meter_step(&m, &z, 1.0);
+    }
+    meter_minute(&m, &r);
+    is_true("센서별 1분 평균: HSC 는 영점 뺀 값 · SDP810 은 그대로 · 보고 차압 = HSC", fabs(r.dp_hsc_pa - 32.4) < 1e-9 &&
+            fabs(r.dp_sdp_pa - 32.4) < 1e-12 && r.dp_mean_pa == r.dp_hsc_pa);
+    meter_sample_t zb = ex2(0.9, 0.0, 300.0);
+    zb.dp_bad = true;
+    const double z0 = m.zero_pa;
+    meter_step(&m, &zb, 1.0);
+    is_true("HSC 를 못 읽은 값으로는 영점을 안 따라감", m.zero_pa == z0);
+
+    printf("두 센서가 어긋남: 1분 평균 차 > max(3 Pa, 평균의 20 %%) 가 3분 → 작은 쪽 유량, 3분 맞으면 풀림\n");
+    meter_init(&m, &c);
+    meter_sample_t okp = ex2(32.0, 30.0, 300.0);          /* 차 2 Pa — 맞음 */
+    run2(&m, &okp, 5, &r);
+    is_true("차 2 Pa 는 안 어긋남", !m.mm_on && !r.sens_mismatch && m.mm_streak == 0);
+    meter_sample_t ok20 = ex2(100.0, 85.0, 300.0);        /* 차 15 < 평균 92.5 의 20 % = 18.5 */
+    run2(&m, &ok20, 5, &r);
+    is_true("100 · 85 Pa (16 %) 도 안 어긋남", !m.mm_on);
+    meter_sample_t mis = ex2(40.0, 30.0, 300.0);          /* 차 10 > max(3, 7) */
+    run2(&m, &mis, 2, &r);
+    is_true("어긋난 분 2번으로는 아직", !m.mm_on && m.mm_streak == 2);
+    near("그동안은 평균", m.last_flow_m3h, 0.5 * (q_hsc(&c, 40.0, 300.0) + qd30), 1e-12);
+    run2(&m, &mis, 1, &r);
+    is_true("3번 이어지면 어긋남 상태", m.mm_on && r.sens_mismatch && m.mm_count == 1u);
+    near("그 분의 센서별 평균을 남김 (HSC 40)", m.last_dp_hsc, 40.0, 1e-9);
+    near("(SDP810 30)", m.last_dp_sdp, 30.0, 1e-12);
+    meter_step(&m, &mis, 1.0);
+    near("어긋남 상태에선 작은 쪽 유량 (SDP810 30 Pa)", m.last_flow_m3h, qd30, 1e-12);
+    is_true("쓴 센서 = 작은 쪽", m.src_last == METER_SRC_MIN);
+    meter_sample_t mis2 = ex2(20.0, 30.0, 300.0);
+    meter_step(&m, &mis2, 1.0);
+    near("HSC 쪽이 작으면 HSC", m.last_flow_m3h, q_hsc(&c, 20.0, 300.0), 1e-12);
+    meter_sample_t mis3 = mis;
+    mis3.dp2_ok = false;
+    meter_step(&m, &mis3, 1.0);
+    is_true("어긋남 상태여도 한쪽을 못 읽으면 남은 쪽", m.last_flow_m3h == q_hsc(&c, 40.0, 300.0) && m.src_last == METER_SRC_HSC);
+    m.cfg.flow_src = METER_SRC_HSC;
+    meter_step(&m, &mis, 1.0);
+    is_true("센서를 정해 둔 설정이면 어긋나도 그 센서", m.last_flow_m3h == q_hsc(&c, 40.0, 300.0));
+    m.cfg.flow_src = METER_SRC_AVG;
+    run2(&m, &okp, 2, &r);
+    is_true("맞는 분 2번으로는 아직 어긋남", m.mm_on);
+    run2(&m, &okp, 1, &r);
+    is_true("3번 이어지면 풀림 → 다시 평균", !m.mm_on && !r.sens_mismatch);
+    meter_step(&m, &okp, 1.0);
+    near("풀린 뒤 평균", m.last_flow_m3h, 0.5 * (q_hsc(&c, 32.0, 300.0) + qd30), 1e-12);
+    meter_sample_t idle = ex2(2.5, 0.0, 300.0);           /* 쉴 때 영점이 2.5 Pa 틀림 — 3 Pa 안 */
+    run2(&m, &idle, 5, &r);
+    is_true("쉴 때 차 2.5 Pa 는 안 어긋남", !m.mm_on);
+    idle = ex2(4.0, 0.0, 300.0);
+    m.cfg.zero_track_tau_s = 0.0;
+    run2(&m, &idle, 3, &r);
+    is_true("쉴 때 차 4 Pa 가 3분이면 어긋남 (영점이 틀린 것)", m.mm_on && m.mm_count == 2u);
+
+    printf("둘 다 나쁨: 쓸 센서가 없는 분이 3분 → 상태, 3분 읽히면 풀림\n");
+    meter_init(&m, &c);
+    run2(&m, &okp, 2, &r);
+    const double tot0 = m.total_m3;
+    for (int mi = 0; mi < 2; mi++) {
+        for (int k = 0; k < 60; k++) {
+            meter_miss(&m);                               /* 읽기는 했는데 둘 다 못 읽음 — meter_step 에 안 넣음 */
+        }
+        meter_minute(&m, &r);
+    }
+    is_true("못 읽은 분 2번으로는 아직", !m.bad_on && m.bad_streak == 2);
+    for (int k = 0; k < 60; k++) {
+        meter_miss(&m);
+    }
+    meter_minute(&m, &r);
+    is_true("3번 이어지면 둘 다 나쁨 · 까닭 = 둘 다 못 읽음", m.bad_on && r.sens_bad && m.bad_count == 1u &&
+            m.bad_why == (METER_BAD_HSC_READ | METER_BAD_SDP_READ));
+    is_true("그동안 적산 0 · 센서별 평균 없음", m.total_m3 == tot0 && isnan(m.last_dp_hsc) && isnan(m.last_dp_sdp));
+    meter_minute(&m, &r);
+    is_true("읽기가 아예 없던 분은 셈을 그대로 둠", m.bad_on && m.bad_ok == 0);
+    run2(&m, &okp, 2, &r);
+    is_true("읽힌 분 2번으로는 아직 · 그래도 읽힌 값은 바로 계량", m.bad_on && m.total_m3 > tot0);
+    run2(&m, &okp, 1, &r);
+    is_true("3번 이어지면 풀림", !m.bad_on && !r.sens_bad);
+
+    meter_init(&m, &c);
+    meter_sample_t both_oor = ex2(990.0, 495.0, 300.0);   /* 둘 다 범위 밖 */
+    run2(&m, &both_oor, 3, &r);
+    is_true("둘 다 범위 밖 3분 → 둘 다 나쁨 · 까닭 = 둘 다 범위 밖", m.bad_on && m.bad_why == (METER_BAD_HSC_RANGE | METER_BAD_SDP_RANGE));
+    const double tot1 = m.total_m3;
+    is_true("그 전 3분은 전처럼 HSC 값으로 셈", tot1 > 0.0);
+    run2(&m, &both_oor, 2, &r);
+    is_true("상태가 선 뒤엔 유량 0 (모를 땐 덜 셈)", m.total_m3 == tot1 && m.last_flow_m3h == 0.0 && m.src_last == METER_SRC_NONE);
+    meter_sample_t back = ex2(32.0, 30.0, 300.0);
+    meter_step(&m, &back, 1.0);
+    is_true("범위 안 값이 오면 상태가 서 있어도 바로 계량", m.last_flow_m3h > 0.0);
+
+    meter_init(&m, &c);
+    meter_sample_t h_oor = ex_sample(990.0, 300.0);       /* SDP810 없는 판에서 HSC 가 만점 넘음 */
+    run2(&m, &h_oor, 3, &r);
+    const double tot2 = m.total_m3;
+    run2(&m, &h_oor, 2, &r);
+    is_true("SDP810 없는 판(PCB3_2): 상태는 서지만 계량은 전과 똑같이 계속 (만점으로 셈)", m.bad_on && r.out_of_range &&
+            fabs((m.total_m3 - tot2) - q_hsc(&c, 990.0, 300.0) * 120.0 / 3600.0) < 1e-9);
+
+    printf("누설 B 도 유량에 쓴 차압 · 그 센서의 C 로\n");
+    c.zero_track_tau_s = 0.0;                             /* 영점 따라가기를 끄고 봄 (켜 두면 HSC 가 SDP810 쪽으로 끌려감) */
+    meter_init(&m, &c);
+    meter_sample_t lk = ex2(0.5, 0.3, 300.0);             /* 평균 0.4 Pa */
+    run2(&m, &lk, 4 * 30, &r);
+    const double t_k = 22.0 + METER_T_STD_K;
+    const double rho = meter_gas_density(lk.patm_pa + 300.0, t_k, c.gas_molar_kg_mol);
+    const double c_mix = 0.5 * (meter_discharge_c(&c, 0.4, rho, t_k, NULL) + meter_discharge_c_sdp(&c, 0.4, rho, t_k, NULL));
+    is_true("두 센서 평균 0.4 Pa 가 2시간 → 누설 판정", m.leak_active);
+    near("누설 유량 = 평균한 차압 0.4 Pa · 두 식 C 의 평균", m.leak_flow_m3h,
+         3600.0 * meter_flow_m3s(0.4, rho, c_mix, c.throat_d_m, c.inlet_d_m), 1e-12);
+    meter_init(&m, &c);
+    meter_sample_t lk2 = ex2(0.0, 0.4, 300.0);
+    lk2.dp_bad = true;
+    run2(&m, &lk2, 4 * 30, &r);
+    near("HSC 가 없으면 SDP810 차압 · SDP810 식으로", m.leak_flow_m3h, q_sdp(&c, 0.4, 300.0), 1e-12);
+}
+
+static void test_q_start(void)
+{
+    printf("흐름 시작 문턱 q_start (12/17): 기본 0 = 끔, 켜면 2번 이어 넘어야 흐름\n");
+    meter_cfg_t c;
+    g_cfg(&c);
+    is_true("기본 0 (끔) · 2번", c.q_start_m3h == 0.0 && c.q_start_n == 2);
+    c.q_start_m3h = 0.20;
+    meter_t m;
+    uint32_t clk = 0;
+    const double dp10 = dp_for_flow(&c, 0.10, 300.0), dp25 = dp_for_flow(&c, 0.25, 300.0), dp04 = dp_for_flow(&c, 0.04, 300.0);
+
+    meter_init(&m, &c);
+    run(&m, dp10, 300.0, 3 * 3600, 1, &clk);
+    is_true("0.10 m³/h 가 3시간이어도 흐름으로 안 침: 유량 0 · 적산 0 · 조리 0", m.total_m3 == 0.0 && m.last_flow_m3h == 0.0 &&
+            m.events.count == 0u && !m.evt_active && !meter_is_flowing(&m));
+    is_true("문턱 아래 흐름은 누설 B 평균에는 들어감 → 누설 판정", m.leak_active && m.leaks == 1u);
+    near("누설 유량 = 평균한 그 차압의 유량 (0.10 m³/h)", m.leak_flow_m3h, 0.10, 1e-6);
+
+    meter_init(&m, &c);
+    clk = 0;
+    run(&m, dp25, 300.0, 1, 1, &clk);
+    is_true("한 번 넘은 것으로는 아직", !m.rec_on && m.total_m3 == 0.0 && m.last_flow_m3h == 0.0);
+    run(&m, 0.0, 300.0, 1, 1, &clk);
+    run(&m, dp25, 300.0, 1, 1, &clk);
+    is_true("사이에 끊기면 다시 셈", !m.rec_on && m.rec_n == 1);
+    meter_sample_t rf = ex_sample(dp25, 300.0);
+    rf.refill = true;
+    meter_step(&m, &rf, 5.0);
+    is_true("빈 간격을 채우는 지난 값은 '이어 2번' 에 안 셈", !m.rec_on && m.rec_n == 1 && m.total_m3 == 0.0);
+    run(&m, dp25, 300.0, 1, 1, &clk);
+    is_true("2번 이어 넘으면 그 읽기부터 흐름", m.rec_on && fabs(m.last_flow_m3h - 0.25) < 1e-6);
+    near("그 두 번째 읽기 1 s 치만 적산 (앞은 안 셈)", m.total_m3, 0.25 / 3600.0, 1e-9);
+    const double t0 = m.total_m3;
+    run(&m, dp10, 300.0, 600, 1, &clk);
+    near("친 뒤엔 문턱 아래여도 컷오프 이상이면 그대로 셈 (0.10 m³/h 10분)", m.total_m3 - t0, 0.10 * 600.0 / 3600.0, 1e-6);
+    is_true("아직 흐름", m.rec_on);
+    run(&m, dp04, 300.0, 59, 1, &clk);
+    is_true("컷오프 아래 59 s 로는 안 풀림", m.rec_on);
+    run(&m, dp10, 300.0, 1, 1, &clk);
+    run(&m, dp04, 300.0, 59, 1, &clk);
+    is_true("다시 넘으면 60 s 를 처음부터", m.rec_on);
+    run(&m, dp04, 300.0, 1, 1, &clk);
+    is_true("컷오프 아래로 60 s 이어지면 풀림", !m.rec_on);
+    const double t1 = m.total_m3;
+    run(&m, dp10, 300.0, 600, 1, &clk);
+    is_true("풀린 뒤 0.10 m³/h 는 다시 안 셈", m.total_m3 == t1 && m.last_flow_m3h == 0.0);
+
+    meter_init(&m, &c);
+    clk = 0;
+    run(&m, 0.0, 300.0, 120, 1, &clk);
+    run(&m, dp_for_flow(&c, 0.45, 300.0), 300.0, 600, 1, &clk);
+    run(&m, 0.0, 300.0, 300, 1, &clk);
+    is_true("문턱을 켜도 보통 조리는 그대로 한 번", m.events.count == 1u && !m.evt_active && !m.rec_on);
+    near("조리 부피: 첫 1 s 만 빠짐 (0.45 × 599 s)", m.total_m3, 0.45 * 599.0 / 3600.0, 1e-6);
+
+    meter_init(&m, &c);
+    m.cfg.q_start_m3h = 0.0;
+    clk = 0;
+    run(&m, dp10, 300.0, 3600, 1, &clk);
+    near("문턱 0 이면 전처럼 0.10 m³/h 를 그대로 셈", m.total_m3, 0.10, 1e-6);
+}
+
+/* 1분 평균 정압을 분마다 하나씩 넣음 (dp 는 흐름 없음) */
+static void pg_minutes(meter_t *m, double pg, int minutes, uint32_t *clk)
+{
+    run(m, 0.0, pg, minutes * 60.0, 10, clk);
+}
+
+static void test_vent_learn(void)
+{
+    printf("방출 평탄 조건 (12/17): 구간 전체의 최대 − 최소 < 10 Pa\n");
+    meter_cfg_t c;
+    g_cfg(&c);
+    is_true("기본: 평탄 10 Pa · 10분 · 배우기는 앱이 켬(계산 모듈 기본 끔) · 30분 앞", c.vent_flat_pa == 10.0 && c.vent_flat_min == 10 &&
+            !c.vent_learn && c.vent_rise_min == 30);
+    meter_t m;
+    uint32_t clk = 0;
+    meter_init(&m, &c);
+    for (int k = 0; k < 30; k++) {
+        pg_minutes(&m, (k % 10) < 5 ? 1950.0 : 1965.0, 1, &clk);   /* 10분 주기로 15 Pa 오르내림 — 10분 전 한 점과는 차 0 */
+    }
+    is_true("10분 전과 같아도 그 사이 15 Pa 오르내리면 방출 아님 (전엔 방출로 셌음)", m.vent_minutes == 0u);
+    meter_init(&m, &c);
+    clk = 0;
+    for (int k = 0; k < 30; k++) {
+        pg_minutes(&m, (k & 1) ? 1958.0 : 1962.0, 1, &clk);         /* 4 Pa 흔들림 */
+    }
+    is_true("4 Pa 흔들림은 평탄 → 11분째부터 20분", m.vent_minutes == 20u);
+
+    printf("방출 높이를 스스로 배움 (P_vent 를 명령으로 안 넣은 동안)\n");
+    c.vent_learn = true;
+    meter_init(&m, &c);
+    clk = 0;
+    pg_minutes(&m, 1000.0, 60, &clk);
+    is_true("켠 뒤 내내 평평한 압력은 방출 아님 (30분 앞보다 안 높음)", m.vent_minutes == 0u);
+    for (int k = 1; k <= 20; k++) {
+        pg_minutes(&m, 1000.0 + 25.0 * k, 1, &clk);                 /* 20분 동안 1500 Pa 까지 오름 */
+    }
+    is_true("오르는 중엔 방출 아님", m.vent_minutes == 0u);
+    pg_minutes(&m, 1500.0, 9, &clk);
+    is_true("꼭대기 10분(오른 마지막 분 + 9분)으로는 아직", m.vent_minutes == 0u);
+    pg_minutes(&m, 1500.0, 20, &clk);                               /* 꼭대기 1 + 9 분 뒤 20분 */
+    is_true("꼭대기에서 10분 넘게 평탄 → 방출 (11분째부터 20분)", m.vent_minutes == 20u && m.plat_on && m.plat_rise);
+    pg_minutes(&m, 1500.0, 60, &clk);
+    is_true("이어지는 동안 계속 방출 (평탄 구간이 시작될 때 한 번만 견줌)", m.vent_minutes == 80u);
+    pg_minutes(&m, 1200.0, 3, &clk);
+    meter_ev_t e;
+    is_true("내려가면 끝 → 방출 기록 하나 (80분)", pop_kind(&m, METER_EV_VENT, &e) && fabs(e.dur_s - 4800.0) < 1e-6);
+    pg_minutes(&m, 1200.0, 60, &clk);
+    is_true("24시간 최댓값(1500)보다 한참 낮은 평탄은 방출 아님", m.vent_minutes == 80u);
+
+    printf("조리로 내려갔다 제자리로 돌아온 정압은 '올라옴' 이 아님\n");
+    meter_init(&m, &c);
+    clk = 0;
+    pg_minutes(&m, 1500.0, 60, &clk);
+    run(&m, dp_for_flow(&c, 0.45, 1200.0), 1200.0, 35 * 60, 1, &clk);   /* 조리 35분 — 그동안 정압 1200 */
+    pg_minutes(&m, 1500.0, 40, &clk);
+    is_true("조리 1번 · 방출 0분 (견준 분 = 조리 앞 1500 Pa)", m.events.count == 1u && m.vent_minutes == 0u);
+
+    meter_init(&m, &c);
+    clk = 0;
+    pg_minutes(&m, 1500.0, 20, &clk);
+    is_true("기록이 40분이 안 되면 견줄 분이 없어 방출로 안 침", m.vent_minutes == 0u && m.plat_on && !m.plat_rise);
+
+    c.vent_learn = false;
+    meter_init(&m, &c);
+    clk = 0;
+    pg_minutes(&m, 1960.0, 20, &clk);
+    is_true("P_vent 를 넣은 판은 전처럼: 켠 뒤 내내 1960 Pa 면 11분째부터 방출", m.vent_minutes == 10u);
+}
+
+static void test_sampling(void)
+{
+    printf("측정 1 s · 1분 기록 = 60개 평균 · 이벤트는 낱 읽기로 (12/17)\n");
+    meter_cfg_t c;
+    ex_cfg(&c);
+    meter_t m;
+    meter_init(&m, &c);
+    double sum_dp = 0.0, sum_pg = 0.0;
+    for (int k = 0; k < 60; k++) {
+        const meter_sample_t s = ex_sample(30.0 + 0.1 * k, 300.0 + k);
+        sum_dp += s.dp_raw_pa;
+        sum_pg += s.pg_pa;
+        meter_step(&m, &s, 1.0);
+    }
+    meter_minute_t r;
+    meter_minute(&m, &r);
+    near("1분 차압 = 1 s 값 60개의 평균", r.dp_mean_pa, sum_dp / 60.0, 1e-9);
+    near("1분 정압 = 60개의 평균", r.pg_mean_pa, sum_pg / 60.0, 1e-9);
+    near("측정 시간 60 s", r.secs, 60.0, 1e-12);
+    is_true("조리 시작은 낱 읽기로: 30 s 이어 넘은 그 읽기에서 바로", m.evt_active && r.flowing);
+}
+
+/* 12/17 검수 뒤 고침: 한쪽 센서만 떠 있을 때 · 유한하지 않은 값 */
+static void test_review_1217(void)
+{
+    meter_cfg_t c;
+    meter_t m;
+    meter_minute_t r;
+
+    printf("12/17 검수: 한 센서만 2.5–3.2 Pa 떠 있음(어긋남 문턱 3 Pa 둘레) → 평균 모드에서 안 셈 · 조리 아님\n");
+    bool none = true, mm29 = true;
+    for (int k = 0; k <= 7; k++) {
+        const double off = 2.5 + 0.1 * k;
+        meter_default_cfg(&c);
+        c.zero_track_tau_s = 0.0;               /* 영점 따라가기가 지워 주지 않는 경우 */
+        meter_init(&m, &c);
+        meter_sample_t s = {.dp_raw_pa = off, .dp2_ok = true, .dp2_pa = 0.0, .pg_pa = 600.0, .t_gas_c = 25.0, .patm_pa = 82500.0};
+        run2(&m, &s, 60, &r);
+        none = none && m.total_m3 == 0.0 && m.total_nm3 == 0.0 && m.events.count == 0u && !m.evt_active && !meter_is_flowing(&m) &&
+               m.last_flow_m3h == 0.0 && !r.flowing;
+        if (k == 4) {
+            mm29 = !m.mm_on && m.src_last == METER_SRC_AVG;     /* 2.9 Pa: 어긋남 상태는 아님 (문턱 그대로) */
+        }
+    }
+    is_true("HSC 만 2.5 · 2.6 · … · 3.2 Pa 로 1시간씩: 적산 0 · 조리 0 · '흐름 있음' 아님", none);
+    is_true("2.9 Pa 는 어긋남 상태가 아님 (판정은 그대로) — 그래도 안 셈", mm29);
+    {
+        meter_default_cfg(&c);
+        c.zero_track_tau_s = 0.0;
+        meter_init(&m, &c);
+        meter_sample_t s = {.dp_raw_pa = 0.0, .dp2_ok = true, .dp2_pa = 2.9, .pg_pa = 600.0, .t_gas_c = 25.0, .patm_pa = 82500.0};
+        run2(&m, &s, 60, &r);
+        is_true("SDP810 만 2.9 Pa 떠 있어도 같음", m.total_m3 == 0.0 && m.events.count == 0u && !m.evt_active);
+        /* 두 센서가 다 컷오프 위(1.5 · 1.4 Pa)면 전처럼 평균 */
+        meter_init(&m, &c);
+        const meter_sample_t e = ex2(1.5, 1.4, 300.0);
+        const double qa = 0.5 * (q_hsc(&c, 1.5, 300.0) + q_sdp(&c, 1.4, 300.0));
+        meter_step(&m, &e, 1.0);
+        is_true("두 센서가 다 컷오프 위면 약한 흐름도 전처럼 평균으로 셈", q_sdp(&c, 1.4, 300.0) >= c.cutoff_m3h && fabs(m.last_flow_m3h - qa) < 1e-12 &&
+                                                                         fabs(m.total_m3 - qa / 3600.0) < 1e-15);
+        /* 한쪽은 뚜렷한 흐름(5 Pa), 한쪽은 컷오프 아래(0.3 Pa) → 안 셈. 누설 B 평균 차압에는 전처럼 두 차압의 평균이 들어감 */
+        meter_init(&m, &c);
+        const meter_sample_t o = ex2(5.0, 0.3, 300.0);
+        meter_step(&m, &o, 1.0);
+        is_true("한쪽 5 Pa · 한쪽 0.3 Pa(컷오프 아래): 유량 0 · 적산 0", q_sdp(&c, 0.3, 300.0) < c.cutoff_m3h && m.last_flow_m3h == 0.0 &&
+                                                                     m.total_m3 == 0.0 && m.src_last == METER_SRC_AVG);
+        near("누설 B 평균 차압은 그대로 (두 차압의 평균)", m.lw_dp_acc, 0.5 * (5.0 + 0.3), 1e-12);
+        /* 조리 끝: 고른 유량에 옛 기준(0.03 m³/h 아래 60 s) — 두 센서가 같이 0.04 m³/h 쯤이면 조리는 이어지고 적산은 안 늚 */
+        meter_init(&m, &c);
+        const meter_sample_t cook = ex2(30.0, 30.0, 300.0);
+        run2(&m, &cook, 2, &r);
+        const double t0 = m.total_m3;
+        const meter_sample_t weak = ex2(dp_for_flow(&c, 0.04, 300.0), dp_for_flow(&c, 0.04, 300.0), 300.0);
+        run2(&m, &weak, 3, &r);
+        is_true("두 센서가 같이 0.03–0.05 m³/h: 조리는 이어짐(끝 기준 0.03) · 적산은 안 늚", m.evt_active && r.flowing && m.total_m3 == t0);
+        const meter_sample_t off2 = ex2(0.0, 0.0, 300.0);
+        run2(&m, &off2, 1, &r);
+        is_true("0.03 아래로 60 s 면 끝남", !m.evt_active && m.events.count == 1u);
+    }
+
+    printf("12/17 검수: 유한하지 않은 값(NaN · 무한대)은 못 읽은 것으로 — 누적은 늘 유한\n");
+    meter_default_cfg(&c);
+    meter_init(&m, &c);
+    meter_sample_t s = ex_sample(32.4, 300.0);
+    meter_step(&m, &s, 1.0);
+    const double t1 = m.total_m3, qh = q_hsc(&c, 32.4, 300.0);
+    s.dp_raw_pa = NAN;
+    meter_step(&m, &s, 1.0);
+    is_true("HSC 값이 NaN(센서 하나뿐): 그 읽기는 유량 0 · 누적 그대로", m.total_m3 == t1 && isfinite(m.total_nm3) && m.last_flow_m3h == 0.0 &&
+                                                                    m.src_last == METER_SRC_NONE);
+    s = ex2(32.4, NAN, 300.0);
+    meter_step(&m, &s, 1.0);
+    is_true("SDP810 값이 NaN: SDP810 을 못 읽은 것으로 → HSC 만으로 셈", m.src_last == METER_SRC_HSC && m.last_flow_m3h == qh &&
+                                                                   fabs(m.total_m3 - 2.0 * t1) < 1e-15);
+    s = ex2(INFINITY, 30.0, 300.0);
+    meter_step(&m, &s, 1.0);
+    is_true("HSC 값이 무한대: SDP810 만으로 셈", m.src_last == METER_SRC_SDP && isfinite(m.total_m3) && m.total_m3 > 2.0 * t1);
+    const double t3 = m.total_m3, secs3 = m.m_s, clk3 = m.clock_s;
+    s = ex2(32.4, 30.0, NAN);
+    meter_step(&m, &s, 1.0);
+    s = ex2(32.4, 30.0, 300.0);
+    s.t_gas_c = NAN;
+    meter_step(&m, &s, 1.0);
+    s.t_gas_c = 22.0;
+    s.patm_pa = INFINITY;
+    meter_step(&m, &s, 1.0);
+    meter_step(&m, &s, NAN);
+    is_true("정압 · 온도 · 기압 · 간격이 NaN/무한대인 읽기는 통째로 안 셈 (읽기 실패처럼)", m.total_m3 == t3 && m.m_s == secs3 && m.clock_s == clk3);
+    s = ex2(32.4, 30.0, 300.0);
+    meter_step(&m, &s, 1.0);
+    meter_minute(&m, &r);
+    is_true("그 뒤 정상 값은 그대로 셈 · 누적 · 1분 값이 다 유한", m.total_m3 > t3 && isfinite(m.total_m3) && isfinite(m.total_nm3) &&
+                                                             isfinite(r.flow_m3h) && isfinite(r.pg_mean_pa) && isfinite(r.dp_mean_pa) &&
+                                                             isfinite(r.dp_sdp_pa));
+}
+
 int main(void)
 {
     test_c_re();
@@ -556,6 +1046,11 @@ int main(void)
     test_event_times();
     test_minute_summary();
     test_cutoff();
+    test_two_sensors();
+    test_q_start();
+    test_vent_learn();
+    test_sampling();
+    test_review_1217();
 
     printf("\n== 판정 시험을 보드 기본값으로 다시 (벤치 벤투리 4 · 16 mm + C(Re), 11/24 검수 4번) ==\n");
     g_cfg = meter_default_cfg;
@@ -566,6 +1061,8 @@ int main(void)
     test_leak_example6();
     test_event_times();
     test_cutoff();
+    test_q_start();
+    test_vent_learn();
     printf("\n%d / %d 통과\n", checks - fails, checks);
     return fails ? 1 : 0;
 }

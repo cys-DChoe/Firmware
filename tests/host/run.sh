@@ -9,12 +9,34 @@ CFLAGS=(-std=c11 -O1 -Wall -Wextra -Werror -ICore/Inc)
 echo "== 계산 모듈 (meter)"
 cc $CFLAGS -o "$OUT/test_meter" Core/Src/meter.c tests/host/test_meter.c -lm
 "$OUT/test_meter"
+# 12/17 검수: SDP810 이 없는 판(PCB3_2)은 12/17 앞 계산 모듈과 누적 · 조리 · '흐름 있음' · 고갈 · 누설까지 글자째 같아야 함
+# — 그때의 meter.c · meter.h 를 git 에서 꺼내 같은 흐름(meter_stream.c)을 돌려 맞대 봄. (방출 규칙은 일부러 바꾼 것이라 이 흐름에 없음)
+METER_OLD=324ef834c9e83289e59b97b58d2efec36cc1af37
+if git cat-file -e "$METER_OLD:Core/Src/meter.c" 2>/dev/null; then
+  mkdir -p "$OUT/meter_old"
+  git show "$METER_OLD:Core/Src/meter.c" > "$OUT/meter_old/meter.c"
+  git show "$METER_OLD:Core/Inc/meter.h" > "$OUT/meter_old/meter.h"
+  cc -std=c11 -O1 -Wall -Wextra -Werror -I"$OUT/meter_old" -o "$OUT/stream_old" "$OUT/meter_old/meter.c" tests/host/meter_stream.c -lm
+  cc $CFLAGS -DNEWM -o "$OUT/stream_new" Core/Src/meter.c tests/host/meter_stream.c -lm
+  "$OUT/stream_old" > "$OUT/stream_old.txt"
+  "$OUT/stream_new" > "$OUT/stream_new.txt"
+  if cmp -s "$OUT/stream_old.txt" "$OUT/stream_new.txt" && [ "$(wc -l < "$OUT/stream_new.txt")" -gt 3000 ]; then
+    echo "  ok   HSC 만 읽히는 판: 옛 계산 모듈(${METER_OLD[1,7]})과 같음 — $(tail -1 "$OUT/stream_new.txt")"
+  else
+    echo "  FAIL HSC 만 읽히는 판이 옛 계산 모듈(${METER_OLD[1,7]})과 다름: diff $OUT/stream_old.txt $OUT/stream_new.txt"
+    diff "$OUT/stream_old.txt" "$OUT/stream_new.txt" | head -6 || true
+    exit 1
+  fi
+else
+  echo "  (git 에 커밋 ${METER_OLD[1,7]} 없음 — 옛 계산 모듈 대조 건너뜀)"
+fi
 
 echo "\n== 1분 보고 묶기 (report)"
 cc $CFLAGS -o "$OUT/test_report" Core/Src/report.c tests/host/test_report.c -lm
 "$OUT/test_report" "$OUT/report_vectors.txt"
 python3 tools/report_decode.py --selftest "$OUT/report_vectors.txt"
 python3 tools/report_decode.py --event-selftest   # 포트 9 이벤트 기록 (12/1)
+python3 tools/report_decode.py --cal-selftest     # 포트 4 교정값 보고 형식 1 · 2 (12/17)
 
 echo "\n== 센서 드라이버 (HSC · ABP2 · BMP280)"
 cc $CFLAGS -o "$OUT/test_sensors" Core/Src/hsc.c Core/Src/abp2.c Core/Src/bmp280.c Core/Src/sdp810.c Core/Src/ds18b20.c Core/Src/sensors.c \
@@ -96,11 +118,16 @@ import sys
 sys.path.insert(0, "tools")
 import report_decode as d
 # test_app.c '묶기: 정해진 바이트' 와 같은 값 — C 로 묶은 바이트를 파이썬으로 풀어 맞대 봄
-v = d.decode_live(bytes([2, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F, 0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05,
-                         0x00, 0x00, 0x03, 0x2C]))
+LB = [0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F, 0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05, 0x00, 0x00, 0x03, 0x2C]
+v = d.decode_live(bytes([3] + LB + [0xF5, 0x24]))
 want = {"live_seq": 0x1234, "dp_pa": -1.25, "pg_pa": 1279.0, "flow_nm3h": 0.095, "total_nm3": 0.0736, "t_c": 26.9,
-        "flowing": True, "zero_unset": True, "read_miss": False, "n": 5, "total_m3": 0.0812}
+        "flowing": True, "zero_unset": True, "read_miss": False, "n": 5, "total_m3": 0.0812, "sdp810_pa": -55.6}
 bad = [k for k, w in want.items() if abs(v[k] - w) > 1e-9]
+if d.decode_live(bytes([3] + LB + [0x80, 0x00]))["sdp810_pa"] is not None:
+    bad.append("형식 3 SDP 없음")
+v2 = d.decode_live(bytes([2] + LB))            # 옛 판(형식 2, 21 B)도 그대로 풀림
+if v2["sdp810_pa"] is not None or abs(v2["total_m3"] - 0.0812) > 1e-9:
+    bad.append("형식 2")
 v1 = d.decode_live(bytes([1, 0x12, 0x34, 0xFF, 0xE7, 0x04, 0xFF, 0x00, 0x5F, 0x00, 0x00, 0x02, 0xE0, 0x01, 0x0D, 0x03, 0x05]))
 if v1["total_m3"] is not None or abs(v1["total_nm3"] - 0.0736) > 1e-9:
     bad.append("형식 1")

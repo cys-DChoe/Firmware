@@ -89,6 +89,7 @@ static void link_note(lte_t *l)
             if (h != NULL) {
                 *h = '\0';
             }
+            l->line_signed = false;             /* HTTPS 본문: 인증서를 확인하지 않는 길 */
             l->on_line(l->on_line_ctx, s);
             if (h != NULL) {
                 *h = keep;
@@ -1258,7 +1259,9 @@ static bool udp_packet(lte_t *l, const uint8_t *p, size_t len)
             if (c == '\n') {
                 if (k >= 2u && (ln[0] == 'F' || ln[0] == 'C' || ln[0] == 'A' || ln[0] == 'T') && ln[1] == ',') {
                     ln[k] = '\0';
+                    l->line_signed = true;      /* gmudp_open 이 서명 · ctr 을 확인한 대답 */
                     l->on_line(l->on_line_ctx, ln);
+                    l->line_signed = false;
                 }
                 k = 0;
             } else if (c != '\r' && k < sizeof(ln) - 1u) {

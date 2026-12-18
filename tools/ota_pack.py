@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""원격 갱신 파일(.ota) 만들기 — ELF → bin → 판 번호 찾기 → 서명 → <out>/gasmeter_pcb3_<보드>-<판 8 hex>.ota
+"""원격 갱신 파일(.ota) 만들기 — ELF → bin → 판 번호 찾기 → 서명 → <out>/gasmeter_pcb3_<보드>-<판 8 hex>-<DevEUI 끝 4글자>.ota
 
 형식은 bench/server/ota_srv.py (= Core/Inc/ota.h): bin(0xFF 로 채움) + 설명 16 B + 서명 64 B(ECDSA P-256 r‖s).
 서명은 OpenSSL 명령으로 함 (파이썬 cryptography 모듈 없이). 비밀 키는 저장소 밖에 둠.
 
 쓰는 법 (먼저 source ~/toolchains/env.sh — arm-none-eabi-objcopy 를 씀):
     python3 tools/ota_pack.py --keygen                                   # 키가 없으면 만들고 Core/Inc/ota_pubkey.h 를 다시 씀
-    python3 tools/ota_pack.py --elf build.nosync/gasmeter_pcb3_2.elf --board 2
-    python3 tools/ota_pack.py --bin fw.bin --board 3 --ver 1A2B3C4D      # bin 을 바로 (시험용)
+    python3 tools/ota_pack.py --elf build.nosync/gasmeter_pcb3_2.elf --board 2 --eui <그 기기 DevEUI 16진 16글자>
+    python3 tools/ota_pack.py --bin fw.bin --board 3 --ver 1A2B3C4D --no-eui-check      # bin 을 바로 (시험용)
 
 옵션: --key <pem>(기본 ~/bench/server/ota_key.pem) · --out <폴더>(기본 ~/bench/server/ota) · --ver <hex>(bin 안 표 대신)
       --pubkey-out <경로>(--keygen 이 쓰는 머리 파일, 기본 Core/Inc/ota_pubkey.h)
 판 번호: bin 안의 글자 표 "GMFWVER:XXXXXXXX" (16진 8자리). 없으면 --ver 로 줘야 함.
+기기 확인 (12/17): 기기마다 키 · DevEUI 가 펌웨어에 들어 있어(secrets.h) 한 기기의 파일을 다른 기기가 받으면 그 기기 행세를 함.
+    --eui <DevEUI> 를 꼭 줌 → bin 안에 그 8 바이트(16진 글자 차례 그대로)가 없으면 안 묶음. 시험용 파일만 --no-eui-check 로 건너뜀
+    (수신기 lora_rx.py 도 같은 것을 확인해, DevEUI 가 없는 파일은 그 기기에 안 알림).
+파일 이름 (12/17): gasmeter_pcb3_<보드>-<판>-<DevEUI 소문자 끝 4글자>.ota (예: gasmeter_pcb3_3-6B239F2B-c92a.ota) — 파일마다 그 기기의 키가 들어 있어
+    같은 판을 두 기기용으로 묶어도 서로 덮어쓰지 않게. --no-eui-check 로 묶은 시험용 파일만 옛 이름 gasmeter_pcb3_<보드>-<판>.ota.
+    수신기는 offer.json 에 적힌 이름을 그대로 읽으므로 옛 이름의 파일도 전처럼 알림.
 만든 뒤 계량기에 알리려면 <out>/offer.json 에 {"<DevEUI 소문자>": "<파일 이름>"} 을 적음 (수신기 lora_rx.py 가 읽음).
 """
 import argparse
@@ -148,6 +154,12 @@ def verify(key, ota, d):
         raise Stop("만든 서명이 검사에서 틀림 — 파일을 안 씀") from e
 
 
+def ota_name(board, ver, eui=None):
+    """만드는 파일 이름. eui(DevEUI 16진 16글자)를 주면 그 끝 4글자(소문자)를 붙임 (12/17) — 기기마다 파일이 따로 (내용에 그 기기의 키가 있음).
+    안 주면(--no-eui-check 시험용) 옛 이름 그대로."""
+    return "gasmeter_pcb3_%d-%08X%s.ota" % (board, ver, "-" + eui.lower()[-4:] if eui else "")
+
+
 def pack(a):
     key = os.path.expanduser(a.key)
     out_dir = os.path.expanduser(a.out)
@@ -167,6 +179,17 @@ def pack(a):
     m = re.search(r"pcb3_(\d)", os.path.basename(src))
     if m and int(m.group(1)) != a.board:
         raise Stop(f"파일 이름은 PCB3_{m.group(1)} 인데 --board {a.board} — 다른 보드용으로 묶지 않음")
+    # 이 기기용으로 빌드한 펌웨어인지 (12/17 유섭님): bin 안에 그 기기 DevEUI 8 바이트가 있어야 함. 없으면 다른 기기의 secrets.h 로 빌드한 것 →
+    # 받은 기기가 그 기기의 키 · DevEUI 로 켜짐. 수신기(lora_rx.py _ota_same_dev)도 같은 것을 보고 안 알림
+    eui = eui_n = None
+    if a.no_eui_check:
+        print("주의: 기기 DevEUI 확인을 건너뜀 (--no-eui-check, 시험용) — 수신기는 DevEUI 가 안 든 파일을 그 기기에 안 알림", file=sys.stderr)
+    else:
+        eui = a.eui.strip().lower()
+        eui_n = raw.count(bytes.fromhex(eui))
+        if eui_n == 0:
+            raise Stop(f"bin 안에 DevEUI {eui} 8 바이트가 없음 — 다른 기기용으로 빌드한 펌웨어(secrets.h 의 DevEUI)이거나 --eui 가 틀림. "
+                       "그 기기가 받으면 다른 기기의 키 · DevEUI 로 켜지므로 안 묶음")
     tag = find_ver(raw)
     if a.ver is not None:
         try:
@@ -207,7 +230,7 @@ def pack(a):
     if (inf["ver"], inf["board"]) != (ver, a.board):
         raise Stop("만든 파일의 꼬리가 넣은 값과 다름")
     os.makedirs(out_dir, exist_ok=True)
-    name = "gasmeter_pcb3_%d-%08X.ota" % (a.board, ver)
+    name = ota_name(a.board, ver, eui)
     path = os.path.join(out_dir, name)
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:      # 수신기가 읽는 폴더라 다 쓴 뒤 이름을 바꿈
@@ -217,7 +240,11 @@ def pack(a):
     print(f"  크기 {inf['size']} B (bin {len(raw)} B) · {inf['lines']}줄 · 판 {inf['ver']:08X} · 보드 PCB3_{inf['board']}")
     print(f"  sha256(bin+설명) {inf['sha256']}")
     print(f"  sha256(파일)     {hashlib.sha256(ota).hexdigest()}")
-    print(f'  알리려면 {os.path.join(out_dir, "offer.json")} 에 {{"<DevEUI 소문자>": "{name}"}}')
+    if eui:
+        print(f"  기기 DevEUI {eui} 확인함 (bin 안에 {eui_n}번) — 이 기기에만 알릴 것")
+    else:
+        print("  기기 DevEUI 확인 안 함 (--no-eui-check)")
+    print(f'  알리려면 {os.path.join(out_dir, "offer.json")} 에 {{"{eui or "<DevEUI 소문자>"}": "{name}"}}')
 
 
 def main(argv=None):
@@ -229,6 +256,8 @@ def main(argv=None):
     ap.add_argument("--out", default=OUT_DEFAULT, help="만든 파일을 둘 폴더 (기본 %(default)s)")
     ap.add_argument("--ver", help="판 번호 16진 (bin 안의 GMFWVER 표 대신)")
     ap.add_argument("--allow-no-ota", action="store_true", help="펌웨어에 이 키의 공개 키가 없어도 묶음 (OTA 를 끄는 마지막 판을 일부러 낼 때만)")
+    ap.add_argument("--eui", help="이 파일을 받을 기기의 DevEUI 16진 16글자 — bin 안에 그 8 바이트가 없으면 안 묶음 (묶을 때 꼭 줌)")
+    ap.add_argument("--no-eui-check", action="store_true", help="기기 DevEUI 확인을 건너뜀 (DevEUI 가 안 든 시험용 파일만)")
     ap.add_argument("--keygen", action="store_true", help="키가 없으면 만들고 공개 키 머리 파일을 다시 씀")
     ap.add_argument("--pubkey-out", default=PUBKEY_DEFAULT, help="--keygen 이 쓰는 머리 파일 (기본 Core/Inc/ota_pubkey.h)")
     a = ap.parse_args(argv)
@@ -238,6 +267,12 @@ def main(argv=None):
         ap.error("--elf 가 필요함 (키만 만들려면 --keygen)")
     if (a.elf or a.bin) and a.board is None:
         ap.error("--board 2|3 가 필요함")
+    if a.eui and a.no_eui_check:
+        ap.error("--eui 와 --no-eui-check 는 하나만")
+    if a.eui and not re.fullmatch(r"[0-9A-Fa-f]{16}", a.eui.strip()):
+        ap.error("--eui 는 DevEUI 16진 16글자")
+    if (a.elf or a.bin) and not (a.eui or a.no_eui_check):
+        ap.error("--eui <받을 기기 DevEUI 16진 16글자> 가 필요함 — 그 기기용으로 빌드한 펌웨어인지 확인함 (시험용 파일이면 --no-eui-check)")
     try:
         if a.keygen:
             keygen(os.path.expanduser(a.key), os.path.expanduser(a.pubkey_out))

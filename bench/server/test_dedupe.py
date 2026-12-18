@@ -51,6 +51,7 @@ def _load(name):
 report_decode = _load("report_decode")
 _load("ota_srv")
 lora_rx = _load("lora_rx")
+lora_rx._lte_known = lambda eui: True   # HTTPS 길 '아는 기기만'(12/17)은 test_admit.py 에서 — 여기 시험 기기는 다 아는 것으로
 assert os.path.dirname(os.path.abspath(lora_rx.__file__)) == SRV
 
 T0 = int(time.mktime((2026, 12, 1, 9, 0, 0, 0, 0, -1)) * 1000)   # 맥 시간대 12/1 09:00 (하루 안에서 끝나게)

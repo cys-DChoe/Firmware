@@ -23,8 +23,9 @@
 /* 전원을 켠 뒤 기다리는 시간: 센서 시작 시간(HSC 3 · ABP2 2.5 · BMP280 2 ms)에
  * 센서 전원(U9 승압) 안정 여유를 더함 — 보드에서 재고 줄일 수 있음 */
 #define SENSORS_POWER_ON_MS  15u
-/* 기압 센서(BMP280)가 설정 안 된 채면 이만큼 읽을 때마다 다시 설정해 봄 (평소 10 s × 6 = 1분, 조리 중 6 s) */
-#define SENSORS_BMP_RETRY    6u
+/* 기압 센서(BMP280)가 설정 안 된 채면 이만큼 읽을 때마다 다시 설정해 봄.
+ * 12/17: 측정이 늘 1 s 가 되어 6 → 60 (1분에 한 번 — 전엔 평소 10 s × 6 = 1분. 기압계 자리가 없는 PCB3_2 가 6 s 마다 헛 설정하지 않게) */
+#define SENSORS_BMP_RETRY    60u
 
 typedef struct {
     const i2c_bus_t *bus_dp;        /* I2C2: HSC */
@@ -59,7 +60,7 @@ typedef struct {
     double t_board_c;               /* BMP280 칩 온도 = 함체 안 (참고, 기압 실패면 0) */
     sens_err_t e_sdp, e_probe;      /* 다음 판 센서 (없으면 SENS_E_BUS) */
     double t_sdp_c;                 /* SDP810 칩 온도 (참고) */
-    bool usable;                    /* 차압 · 정압을 믿을 수 있어 meter_step 에 넣어도 됨 */
+    bool usable;                    /* 정압과 차압(HSC 또는 SDP810 — sample.dp_bad · dp2_ok)을 믿을 수 있어 meter_step 에 넣어도 됨 */
     bool clipped;                   /* 차압 · 정압이 센서 범위를 벗어나 끝값으로 자름 */
 } sensors_result_t;
 
@@ -72,7 +73,7 @@ void sensors_power_off(sensors_t *s);   /* SENS_EN 만 내림 = HSC 레일. ABP2
 
 /* 한 번 읽기 (약 20 ms: ABP2 5 ms + BMP280 최대 14 ms. SDP810 이 있으면 그 측정 50 ms 까지 늘어남).
  * 가스 온도: DS18B20 이 있으면 그 값, 없으면 BMP280 온도(함체 안 온도라 근사값 — 계산식 문서 "우리 부품" 메모).
- * SDP810 은 매번 깨워 재고 다시 재움(잠 1 µA). 값은 비교용으로 sample.dp2_pa 에만 — 사용량 계산은 HSC 로.
+ * SDP810 은 매번 깨워 재고 다시 재움(잠 1 µA). 값은 sample.dp2_pa 에 — 12/17 부터 사용량 계산에도 씀(HSC 와 평균 · 서로 대신, meter.h).
  * 기압이 실패하면 마지막 정상 기압으로 대신하고 e_baro 와 sample.patm_held 에 남김.
  * 켤 때 기압 센서가 답이 없었으면 SENSORS_BMP_RETRY 번 읽을 때마다 다시 설정해 봄 (11/18 검수:
  * 전엔 한 번 실패하면 계속 해수면 값으로 계산 — 나이로비 높이면 사용량 +11 %). */

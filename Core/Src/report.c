@@ -167,10 +167,117 @@ size_t report_event_encode(const report_event_t *e, uint8_t out[REPORT_EVENT_LEN
         memset(&out[15], 0xFF, 5);
         return REPORT_EVENT_LEN;
     }
+    if (e->kind >= REPORT_EV_SENS_MISMATCH && e->kind <= REPORT_EV_MAX) {
+        memcpy(&out[8], e->ext, REPORT_EV_EXT_LEN);     /* 12/17: report_ev_* 가 채운 12 B (종류 8–14) */
+        return REPORT_EVENT_LEN;
+    }
     put32(&out[8], e->dur_s);
     put32(&out[12], ev_vol(e->nm3));
     put32(&out[16], ev_vol(e->m3));
     return REPORT_EVENT_LEN;
+}
+
+uint16_t report_pa16(double pa)
+{
+    if (isnan(pa)) {
+        return REPORT_EV_NONE16;
+    }
+    const double r = round(pa * 100.0);
+    return (uint16_t)(int16_t)(r < -32767.0 ? -32767.0 : r > 32767.0 ? 32767.0 : r);
+}
+
+double report_unpa16(uint16_t v)
+{
+    return v == REPORT_EV_NONE16 ? NAN : (int16_t)v / 100.0;
+}
+
+static void ev_head(report_event_t *e, uint8_t kind, uint32_t start_s, uint32_t dur_s)
+{
+    memset(e, 0, sizeof(*e));
+    e->kind = kind;
+    e->start_s = start_s;
+    e->dur_s = dur_s;
+    e->nm3 = NAN;
+    e->m3 = NAN;
+}
+
+void report_ev_sens(report_event_t *e, uint8_t kind, uint32_t start_s, uint32_t dur_s, double dp_hsc_pa, double dp_sdp_pa,
+                    uint8_t info, uint8_t phase)
+{
+    ev_head(e, kind, start_s, dur_s);
+    put32(&e->ext[0], dur_s);
+    put16(&e->ext[4], report_pa16(dp_hsc_pa));
+    put16(&e->ext[6], report_pa16(dp_sdp_pa));
+    e->ext[8] = info;
+    e->ext[9] = phase;
+    e->ext[10] = e->ext[11] = 0xFFu;
+}
+
+void report_ev_zero(report_event_t *e, uint32_t unix_s, double old_pa, double new_pa, uint8_t method, uint8_t result,
+                    double sdp_pa, double meas_pa, double spread_pa, uint8_t by)
+{
+    ev_head(e, REPORT_EV_ZERO, unix_s, 0u);
+    put16(&e->ext[0], report_pa16(old_pa));
+    put16(&e->ext[2], report_pa16(new_pa));
+    e->ext[4] = method;
+    e->ext[5] = result;
+    put16(&e->ext[6], report_pa16(sdp_pa));
+    put16(&e->ext[8], report_pa16(meas_pa));
+    const double sp = round(spread_pa * 10.0);
+    e->ext[10] = isnan(spread_pa) ? 0xFFu : sp < 0.0 ? 0u : sp > 254.0 ? 254u : (uint8_t)sp;
+    e->ext[11] = by;
+}
+
+void report_ev_cal(report_event_t *e, uint32_t unix_s, uint16_t changed, uint8_t field, uint8_t via, float old_v, float new_v)
+{
+    ev_head(e, REPORT_EV_CAL, unix_s, 0u);
+    put16(&e->ext[0], changed);
+    e->ext[2] = field;
+    e->ext[3] = via;
+    uint32_t uo = 0xFFFFFFFFu, un = 0xFFFFFFFFu;
+    if (field != 0u) {
+        memcpy(&uo, &old_v, 4);
+        memcpy(&un, &new_v, 4);
+    }
+    put32(&e->ext[4], uo);
+    put32(&e->ext[8], un);
+}
+
+void report_ev_clock(report_event_t *e, uint32_t old_s, uint32_t new_s, bool unsynced, uint8_t via)
+{
+    ev_head(e, REPORT_EV_CLOCK, new_s, 0u);
+    put32(&e->ext[0], old_s);
+    put32(&e->ext[4], new_s);
+    e->ext[8] = unsynced ? 1u : 0u;
+    e->ext[9] = via;
+    e->ext[10] = e->ext[11] = 0xFFu;
+}
+
+void report_ev_boot(report_event_t *e, uint32_t unix_s, uint8_t reason, uint8_t boot_cause, uint8_t code, uint32_t streak, uint8_t flags,
+                    uint8_t mark_run, uint32_t pc, uint32_t fw_ver)
+{
+    ev_head(e, REPORT_EV_BOOT, unix_s, 0u);
+    e->ext[0] = (uint8_t)((reason & 0x0Fu) | ((boot_cause & 0x0Fu) << 4));
+    e->ext[1] = code;
+    e->ext[2] = streak > 255u ? 255u : (uint8_t)streak;
+    e->ext[3] = (uint8_t)((flags & 0x0Fu) | ((mark_run > 15u ? 15u : mark_run) << 4));
+    put32(&e->ext[4], pc);
+    put32(&e->ext[8], fw_ver);
+}
+
+void report_ev_lte(report_event_t *e, uint32_t unix_s, uint32_t fails, uint32_t streak, uint8_t step, uint8_t flags, uint8_t code,
+                   uint8_t data, uint16_t err, uint8_t csq, uint32_t on_s)
+{
+    ev_head(e, REPORT_EV_LTE, unix_s, 0u);
+    put16(&e->ext[0], fails > 65535u ? 65535u : (uint16_t)fails);
+    e->ext[2] = streak > 255u ? 255u : (uint8_t)streak;
+    e->ext[3] = (uint8_t)((step & 0x0Fu) | (flags & 0xF0u));
+    e->ext[4] = code;
+    e->ext[5] = data;
+    put16(&e->ext[6], err);
+    e->ext[8] = csq;
+    e->ext[9] = 0xFFu;
+    put16(&e->ext[10], on_s > 65535u ? 65535u : (uint16_t)on_s);
 }
 
 bool report_event_decode(const uint8_t *in, size_t len, report_event_t *e)
@@ -189,13 +296,22 @@ bool report_event_decode(const uint8_t *in, size_t len, report_event_t *e)
         e->thr_mv[1] = get16(&in[10]);
         e->thr_mv[2] = get16(&in[12]);
         e->thr_set = in[14];
+        memset(e->ext, 0, sizeof(e->ext));
+        return true;
+    }
+    memset(e->ext, 0, sizeof(e->ext));
+    e->thr_mv[0] = e->thr_mv[1] = e->thr_mv[2] = 0u;
+    e->thr_set = 0u;
+    if (e->kind >= REPORT_EV_SENS_MISMATCH) {
+        memcpy(e->ext, &in[8], REPORT_EV_EXT_LEN);
+        e->dur_s = e->kind <= REPORT_EV_SENS_BAD ? get32(&in[8]) : 0u;
+        e->nm3 = NAN;
+        e->m3 = NAN;
         return true;
     }
     e->dur_s = get32(&in[8]);
     e->nm3 = ev_unvol(get32(&in[12]));
     e->m3 = ev_unvol(get32(&in[16]));
-    e->thr_mv[0] = e->thr_mv[1] = e->thr_mv[2] = 0u;
-    e->thr_set = 0u;
     return true;
 }
 

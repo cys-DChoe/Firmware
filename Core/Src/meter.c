@@ -29,27 +29,38 @@ double meter_gas_viscosity(const meter_cfg_t *c, double t_k)
     return c->visc_20c_pa_s * pow(t_k / 293.15, 1.5) * (293.15 + s) / (t_k + s);
 }
 
-/* C(Re) — Re 는 고정 C(discharge_c, 0.97)로 낸 유량 Q₀ 로 잡음: 시험에서 C 를 그렇게 맞췄으므로 되풀이 계산이 필요 없음 */
-double meter_discharge_c(const meter_cfg_t *c, double dp_pa, double rho, double t_k, double *re_out)
+/* C(Re) — Re 는 고정 C(discharge_c, 0.97)로 낸 유량 Q₀ 로 잡음: 시험에서 C 를 그렇게 맞췄으므로 되풀이 계산이 필요 없음.
+ * 계수 a · b · Re 최소는 센서마다 (12/17: HSC = c_re_*, SDP810 = sdp_c_re_*) */
+static double c_of(const meter_cfg_t *c, double a, double b, double re_min, double dp_pa, double rho, double t_k, double *re_out)
 {
     if (re_out != NULL) {
         *re_out = 0.0;
     }
-    if (c->c_re_a <= 0.0) {
+    if (a <= 0.0) {
         return c->discharge_c;
     }
     const double q0 = meter_flow_m3s(dp_pa, rho, c->discharge_c, c->throat_d_m, c->inlet_d_m);
     const double mu = meter_gas_viscosity(c, t_k);
     double re = (q0 > 0.0 && mu > 0.0) ? 4.0 * rho * q0 / (M_PI * c->throat_d_m * mu) : 0.0;
-    if (re < c->c_re_min) {
-        re = c->c_re_min;                   /* 시험 범위 아래는 끝 값 (흐름 0 이어도 같은 C) */
+    if (re < re_min) {
+        re = re_min;                        /* 시험 범위 아래는 끝 값 (흐름 0 이어도 같은 C) */
     }
     if (re_out != NULL) {
         *re_out = re;
     }
-    const double cd = re > 0.0 ? c->c_re_a + c->c_re_b / re : c->discharge_c;
+    const double cd = re > 0.0 ? a + b / re : c->discharge_c;
     /* 벤치 venturi.py 처럼 0.5–1.05 밖이면 식을 믿지 않고 고정 C (계수를 잘못 넣었을 때 · 검수 9번) */
     return (cd < METER_C_MIN || cd > METER_C_MAX) ? c->discharge_c : cd;
+}
+
+double meter_discharge_c(const meter_cfg_t *c, double dp_pa, double rho, double t_k, double *re_out)
+{
+    return c_of(c, c->c_re_a, c->c_re_b, c->c_re_min, dp_pa, rho, t_k, re_out);
+}
+
+double meter_discharge_c_sdp(const meter_cfg_t *c, double dp_pa, double rho, double t_k, double *re_out)
+{
+    return c_of(c, c->sdp_c_re_a, c->sdp_c_re_b, c->sdp_c_re_min, dp_pa, rho, t_k, re_out);
 }
 
 /* 3절: Qₙ = Q × (P_abs ÷ 101,325) × (273.15 ÷ T) — 그 곱하는 몫 */
@@ -98,6 +109,12 @@ void meter_default_cfg(meter_cfg_t *c)
     c->c_re_a = 0.97739;
     c->c_re_b = -158.91;
     c->c_re_min = 1725.0;
+    /* SDP810 식 (12/17 유섭님: 센서마다 제 계수) — 같은 11월 벤치 시험의 SDP810 맞춤 (inv) */
+    c->sdp_c_re_a = 0.93671;
+    c->sdp_c_re_b = -134.55;
+    c->sdp_c_re_min = 1774.0;
+    c->sdp_range_pa = 480.0;        /* SDP810-500Pa: ±500 Pa 중 480 까지만 믿음 */
+    c->flow_src = METER_SRC_AVG;
     /* 바이오가스(CH₄ 60 % · CO₂ 40 %) 점성: 문헌값 CH₄ 1.10e-5 · CO₂ 1.47e-5 Pa·s(20 °C)를 Wilke 식으로 섞음 → 1.318e-5,
      * 0–50 °C 에 맞춘 S 220 K (오차 0.003 % 미만). 현장 가스 조성이 다르면 바꿈. 공기(벤치)는 1.8133e-5 · 110.4 */
     c->visc_20c_pa_s = 1.318e-5;
@@ -109,6 +126,8 @@ void meter_default_cfg(meter_cfg_t *c)
     c->event_start_hold_s = 30.0;
     c->event_end_m3h = 0.03;
     c->event_end_hold_s = 60.0;
+    c->q_start_m3h = 0.0;           /* 끔 — 켤 땐 0.20 (차압 15 Pa 쯤, meter.h) */
+    c->q_start_n = 2;
 
     c->depl_p_ratio = 0.3;
     c->depl_flow_ratio = 0.5;
@@ -118,8 +137,10 @@ void meter_default_cfg(meter_cfg_t *c)
     c->vent_p_pa = 98.1 * 20.0;     /* 물트랩 20 cm 가정 — 설치 때 입력 */
     c->vent_delta_min_pa = 50.0;
     c->vent_delta_frac = 0.05;
-    c->vent_flat_pa = 5.0;
+    c->vent_flat_pa = 10.0;         /* 12/17: 평탄 구간 전체의 (최대 − 최소). 전엔 10분 전 한 점과 5 Pa */
     c->vent_flat_min = 10;
+    c->vent_learn = false;          /* 앱이 P_vent 를 명령으로 안 받은 동안 켬 */
+    c->vent_rise_min = 30;
 
     c->leak_window_min = 30;
     c->leak_windows = 4;
@@ -128,7 +149,12 @@ void meter_default_cfg(meter_cfg_t *c)
     c->dp_full_scale_pa = 1000.0;   /* HSC ±10 mbar */
     c->pg_full_scale_pa = 6000.0;   /* ABP2DRNT006KG: 0–6 kPa 게이지 (스펙 시트대로 확정 11/17, 다른 품번은 설정 명령으로) */
 
-    c->zero_track_tau_s = 600.0;    /* 10분 — 10 s 간격 한 번 읽기 흔들림(0.24 Pa)이 영점에 약 0.02 Pa 로 남음 */
+    c->sens_mm_abs_pa = 3.0;
+    c->sens_mm_frac = 0.20;
+    c->sens_pair_min_s = 30.0;
+    c->sens_minutes = 3;
+
+    c->zero_track_tau_s = 600.0;    /* 10분 — 한 번 읽기 흔들림(0.24 Pa)이 영점에 1 s 간격이면 약 0.007 Pa(10 s 간격 0.02 Pa)로 남음 */
     c->zero_track_band_pa = 1.0;    /* 벤치 HSC_TRACK_BAND_PA */
     c->zero_track_diff_pa = 5.0;    /* 벤치와 같음 — 더 다르면 한쪽만 압력을 받는 중 */
     c->zero_track_max_pa = 1.0;     /* 버튼 영점 ±1 Pa 안에서만 (검수 7번) */
@@ -144,6 +170,19 @@ void meter_init(meter_t *m, const meter_cfg_t *cfg)
     }
     if (m->cfg.vent_flat_min >= METER_FLAT_SLOTS) {
         m->cfg.vent_flat_min = METER_FLAT_SLOTS - 1;
+    }
+    if (m->cfg.vent_flat_min + m->cfg.vent_rise_min >= METER_FLAT_SLOTS) {
+        m->cfg.vent_rise_min = (uint16_t)(METER_FLAT_SLOTS - 1 - m->cfg.vent_flat_min);
+    }
+    m->last_dp_hsc = NAN;
+    m->last_dp_sdp = NAN;
+    m->src_last = METER_SRC_NONE;
+}
+
+void meter_miss(meter_t *m)
+{
+    if (m->m_miss < UINT16_MAX) {
+        m->m_miss++;
     }
 }
 
@@ -341,12 +380,22 @@ static void depl_step(meter_t *m, double pg, double q_h, double dv, double dvn, 
 void meter_step(meter_t *m, const meter_sample_t *s, double dt)
 {
     const meter_cfg_t *c = &m->cfg;
-    if (dt <= 0.0) {
+    if (!(dt > 0.0) || !isfinite(dt)) {
         return;
     }
+    /* 유한하지 않은 값(NaN · 무한대)은 못 읽은 것으로 (12/17 검수) — 한 번이라도 누적에 들어가면 영영 NaN.
+     * 정압 · 온도 · 기압이 그러면 계산을 못 하니 읽기 실패처럼 이 읽기를 통째로 안 셈 */
+    if (!isfinite(s->pg_pa) || !isfinite(s->t_gas_c) || !isfinite(s->patm_pa)) {
+        return;
+    }
+    const bool h_ok = !s->dp_bad && isfinite(s->dp_raw_pa);    /* HSC 가 읽힘 (범위 밖으로 잘린 값도) */
+    const bool d_ok = s->dp2_ok && isfinite(s->dp2_pa);        /* SDP810 이 읽힘 */
     m->clock_s += dt;                       /* 이벤트 시각용 (이 읽기 구간의 뒤) */
+    if (d_ok) {
+        m->sdp_seen = true;
+    }
     /* HSC 영점 따라가기 — SDP810 이 있고 흐름이 없을 때만 (meter_cfg_t 설명). 이번 값부터 새 영점으로 계산 */
-    if (c->zero_track_tau_s > 0.0 && s->dp2_ok && !m->evt_active && s->dp2_pa > -c->zero_track_band_pa &&
+    if (c->zero_track_tau_s > 0.0 && h_ok && d_ok && !m->evt_active && s->dp2_pa > -c->zero_track_band_pa &&
         s->dp2_pa < c->zero_track_band_pa) {
         const double diff = (s->dp_raw_pa - m->zero_pa) - s->dp2_pa;
         if (diff > -c->zero_track_diff_pa && diff < c->zero_track_diff_pa) {
@@ -361,33 +410,128 @@ void meter_step(meter_t *m, const meter_sample_t *s, double dt)
             m->zero_track_s += dt;
         }
     }
-    const double dp = s->dp_raw_pa - m->zero_pa;           /* 5절: ΔP = ΔP_raw − Z */
+    const double dp_h = h_ok ? s->dp_raw_pa - m->zero_pa : 0.0;    /* 5절: ΔP = ΔP_raw − Z */
+    const double dp_d = d_ok ? s->dp2_pa : 0.0;                    /* SDP810 은 제 영점이 맞아 그대로 */
+    const bool h_in = h_ok && !(fabs(s->dp_raw_pa) > 0.95 * c->dp_full_scale_pa);
+    const bool d_in = d_ok && !(fabs(s->dp2_pa) > c->sdp_range_pa);
     const double t_k = s->t_gas_c + METER_T_STD_K;
     const double p_abs = s->patm_pa + s->pg_pa;
     const double rho = meter_gas_density(p_abs, t_k, c->gas_molar_kg_mol);
-    const double cd = meter_discharge_c(c, dp, rho, t_k, NULL);
-    const double q = meter_flow_m3s(dp, rho, cd, c->throat_d_m, c->inlet_d_m);
+    /* 센서마다 제 C(Re) 로 유량 (12/17 유섭님) */
+    const double q_h = h_ok ? meter_flow_m3s(dp_h, rho, meter_discharge_c(c, dp_h, rho, t_k, NULL), c->throat_d_m, c->inlet_d_m) : 0.0;
+    const double q_d = d_ok ? meter_flow_m3s(dp_d, rho, meter_discharge_c_sdp(c, dp_d, rho, t_k, NULL), c->throat_d_m, c->inlet_d_m) : 0.0;
+    /* 어느 센서로: 둘 다 범위 안이면 설정대로(기본 평균 · 어긋남 상태면 작은 쪽), 하나만 범위 안이면 그쪽.
+     * 범위 안인 것이 없어도 읽힌 값이 있으면 전처럼 그 값으로 셈 (HSC 만점 넘음 = 만점으로 세고 '범위 밖' 비트 — PCB3_2 와 같음).
+     * 단 두 센서가 다 있는 판에서 '둘 다 나쁨' 상태가 서 있으면 0 (모를 땐 덜 셈) */
+    uint8_t src;
+    if (h_in && d_in) {
+        src = c->flow_src == METER_SRC_HSC ? METER_SRC_HSC : c->flow_src == METER_SRC_SDP ? METER_SRC_SDP
+              : m->mm_on ? METER_SRC_MIN : METER_SRC_AVG;
+    } else if (h_in) {
+        src = METER_SRC_HSC;
+    } else if (d_in) {
+        src = METER_SRC_SDP;
+    } else if (m->bad_on && m->sdp_seen) {
+        src = METER_SRC_NONE;
+    } else {
+        src = h_ok ? METER_SRC_HSC : d_ok ? METER_SRC_SDP : METER_SRC_NONE;
+    }
+    m->src_last = src;
+    if (src == METER_SRC_MIN) {
+        src = q_h <= q_d ? METER_SRC_HSC : METER_SRC_SDP;
+    }
+    double q_calc = 0.0, dp = 0.0, w_h = 0.0, w_d = 0.0;    /* dp = 유량에 쓴 차압 (누설 B 평균용) */
+    if (src == METER_SRC_HSC) {
+        q_calc = q_h;
+        dp = dp_h;
+        w_h = 1.0;
+    } else if (src == METER_SRC_SDP) {
+        q_calc = q_d;
+        dp = dp_d;
+        w_d = 1.0;
+    } else if (src == METER_SRC_AVG) {
+        /* 평균은 두 센서가 다 흐름을 볼 때만 (12/17 검수): 한쪽이라도 제 유량이 컷오프 아래면 작은 쪽 유량으로 → 아래 컷오프에서 0.
+         * 평균에 컷오프를 대면 한 센서만 2.85–3 Pa 떠 있을 때(어긋남 문턱 3 Pa 바로 아래) 그 반이 컷오프에 닿아 영영 셌음 — 한쪽만 보는 흐름은 안 셈 */
+        const double q_lo = q_h <= q_d ? q_h : q_d;
+        q_calc = (q_lo * 3600.0 < c->cutoff_m3h) ? q_lo : 0.5 * (q_h + q_d);
+        dp = 0.5 * (dp_h + dp_d);
+        w_h = w_d = 0.5;
+    }
+    /* 흐름 시작 문턱 (12/17, meter_cfg_t q_start_m3h): 안 친 동안은 유량 0 — 누설 B 평균(아래 dp)에는 그대로 들어감 */
+    if (c->q_start_m3h > 0.0) {
+        const double qh = q_calc * 3600.0;
+        if (!m->rec_on) {
+            if (qh >= c->q_start_m3h) {
+                if (!s->refill && ++m->rec_n >= c->q_start_n) {
+                    m->rec_on = true;       /* 이 읽기부터 셈 */
+                    m->rec_below_s = 0.0;
+                }
+            } else {
+                m->rec_n = 0;
+            }
+        } else if (qh < c->cutoff_m3h) {
+            m->rec_below_s += dt;
+            if (m->rec_below_s >= c->event_end_hold_s) {
+                m->rec_on = false;
+                m->rec_n = 0;
+            }
+        } else {
+            m->rec_below_s = 0.0;
+        }
+        if (!m->rec_on) {
+            q_calc = 0.0;
+        }
+    } else {
+        m->rec_on = false;
+        m->rec_n = 0;
+    }
+    /* 보이는 유량(last_flow_*)은 컷오프 아래를 0 으로 (12/17 — 빠른 보고에 0.2 Pa 가 유량 0.02 로 보이던 것).
+     * 조리 · 고갈 판정에는 전처럼 자르기 전 값 q_evt 를 넘김 (12/17 검수): 자른 값을 넘기면 조리 끝이 0.03 이 아니라 0.05 m³/h 에서 나
+     * HSC 만 쓰는 판(PCB3_2)의 조리 횟수 · '흐름 있음' 분이 옛 판과 달라짐. 센서가 둘이면 고른 유량(q_calc)에 같은 기준 */
+    const double q_evt = q_calc * 3600.0;
+    const double q = (q_evt < c->cutoff_m3h) ? 0.0 : q_calc;
     const double nf = meter_normal_factor(p_abs, t_k);
-    const double q_h = q * 3600.0;
+    const double q_h3 = q * 3600.0;
 
     m->last_rho = rho;
     m->last_t_k = t_k;
-    m->last_flow_m3h = q_h;
-    m->last_flow_nm3h = q_h * nf;
+    m->last_flow_m3h = q_h3;
+    m->last_flow_nm3h = q_h3 * nf;
     m->last_nf = nf;
 
     /* 4절: 사용량 = Σ Qₙ × Δt — 컷오프 아래는 잡음으로 보고 0 */
-    const double dv = (q_h < c->cutoff_m3h) ? 0.0 : q * dt;
-    const double dvn = dv * nf;
+    double dv = (q_evt < c->cutoff_m3h) ? 0.0 : q_calc * dt;
+    double dvn = dv * nf;
+    if (!isfinite(dv) || !isfinite(dvn)) {
+        dv = dvn = 0.0;                     /* 누적에는 유한한 값만 (12/17 검수) */
+    }
     m->total_m3 += dv;
     m->total_nm3 += dvn;
 
-    evt_step(m, q_h, dv, dvn, dt);
-    depl_step(m, s->pg_pa, q_h, dv, dvn, dt);
+    evt_step(m, q_evt, dv, dvn, dt);
+    depl_step(m, s->pg_pa, q_evt, dv, dvn, dt);
 
-    /* 1분 누적 (시간 가중 평균) */
+    /* 1분 누적 (시간 가중 평균) — 차압은 센서별로 그 센서가 읽힌 시간만 */
     m->m_s += dt;
-    m->m_dp += dp * dt;
+    if (h_ok) {
+        m->m_dp += dp_h * dt;
+        m->m_dp_s += dt;
+    }
+    if (d_ok) {
+        m->m_dp2 += dp_d * dt;
+        m->m_dp2_s += dt;
+    }
+    if (h_in) {
+        m->m_h_in_s += dt;
+    }
+    if (d_in) {
+        m->m_d_in_s += dt;
+    }
+    if (h_in && d_in) {
+        m->m_pair_s += dt;
+        m->m_pair_h += dp_h * dt;
+        m->m_pair_d += dp_d * dt;
+    }
     m->m_pg += s->pg_pa * dt;
     m->m_t += s->t_gas_c * dt;
     m->m_patm += s->patm_pa * dt;
@@ -399,13 +543,17 @@ void meter_step(meter_t *m, const meter_sample_t *s, double dt)
     if (m->depl_latched) {
         m->m_depl = true;
     }
-    if (fabs(s->dp_raw_pa) > 0.95 * c->dp_full_scale_pa || s->pg_pa > 0.95 * c->pg_full_scale_pa) {
+    if ((h_ok && fabs(s->dp_raw_pa) > 0.95 * c->dp_full_scale_pa) || s->pg_pa > 0.95 * c->pg_full_scale_pa) {
         m->m_oor = true;
     }
 
-    /* 8절: 누설 B 는 30분 평균 차압 — 차압을 먼저 평균, 유량은 나중 */
-    m->lw_dp_acc += dp * dt;
-    m->lw_s += dt;
+    /* 8절: 누설 B 는 30분 평균 차압 — 차압을 먼저 평균, 유량은 나중. 쓸 센서가 없던 읽기는 뺌 */
+    if (w_h + w_d > 0.0) {
+        m->lw_dp_acc += dp * dt;
+        m->lw_s += dt;
+        m->lw_w_h += w_h * dt;
+        m->lw_w_d += w_d * dt;
+    }
 }
 
 /* ---------- 1분마다 ---------- */
@@ -417,8 +565,10 @@ void meter_minute(meter_t *m, meter_minute_t *out)
     memset(&r, 0, sizeof(r));
     r.minute = m->minute_index;
     r.secs = m->m_s;
+    r.dp_hsc_pa = m->m_dp_s > 0.0 ? m->m_dp / m->m_dp_s : NAN;
+    r.dp_sdp_pa = m->m_dp2_s > 0.0 ? m->m_dp2 / m->m_dp2_s : NAN;
     if (m->m_s > 0.0) {
-        r.dp_mean_pa = m->m_dp / m->m_s;
+        r.dp_mean_pa = r.dp_hsc_pa;         /* 보고의 차압 칸 = HSC 평균 그대로 (이 분에 HSC 가 한 번도 안 읽혔으면 NAN → 보고에 0 + '잘림') */
         r.pg_mean_pa = m->m_pg / m->m_s;
         r.t_mean_c = m->m_t / m->m_s;
         r.patm_mean_pa = m->m_patm / m->m_s;
@@ -434,17 +584,59 @@ void meter_minute(meter_t *m, meter_minute_t *out)
     m->idle_ok[m->idle_head] = (m->m_s > 0.0) && !r.flowing;
     m->idle_head = (uint16_t)((m->idle_head + 1u) % METER_IDLE_SLOTS);
 
-    /* 7절: 방출 분 — ① 정압 ≥ P_vent − δ  ② 10분 전과 변화 5 Pa 미만  ③ 유량 0
-     * (④ 1초 압력 흔들림은 보조 조건이라 아직 안 넣음 — 센서 잡음을 벤치에서 잰 뒤) */
+    /* 7절: 방출 분 — ① 정압 ≥ 기준 − δ  ② 이 분과 그 앞 10분의 1분 평균 정압이 (최대 − 최소) 10 Pa 미만  ③ 유량 0
+     *   기준 = P_vent(명령 03 으로 넣음) 또는, 안 넣었으면 최근 24시간 1분 평균 정압의 최댓값(스스로 배움 — 그때는
+     *   ④ 평탄 구간 시작 30분 앞의 흐름 없던 분보다 δ 넘게 높아야 함). 12/17 유섭님
+     * (1초 압력 흔들림은 보조 조건이라 아직 안 넣음 — 센서 잡음을 벤치에서 잰 뒤) */
     if (m->m_s > 0.0) {
         bool venting = false;
-        if (c->vent_p_pa > 0.0 && m->flat_n >= c->vent_flat_min) {
-            const uint16_t ago = (uint16_t)((m->flat_head + METER_FLAT_SLOTS - c->vent_flat_min) % METER_FLAT_SLOTS);
-            const double delta = fmax(c->vent_delta_min_pa, c->vent_delta_frac * c->vent_p_pa);
-            const bool high = r.pg_mean_pa >= c->vent_p_pa - delta;
-            const bool flat = fabs(r.pg_mean_pa - m->flat_pg[ago]) < c->vent_flat_pa;
+        const double pg = r.pg_mean_pa;
+        double p_ref = c->vent_p_pa;
+        if (c->vent_learn) {
+            p_ref = pg;
+            if (m->vmax_cur_n > 0u && (double)m->vmax_cur > p_ref) {
+                p_ref = (double)m->vmax_cur;
+            }
+            for (uint16_t k = 0; k < m->vmax_n; k++) {
+                const double v = (double)m->vmax[(m->vmax_head + METER_VMAX_SLOTS - 1u - k) % METER_VMAX_SLOTS];
+                if (v > p_ref) {
+                    p_ref = v;
+                }
+            }
+        }
+        if (p_ref > 0.0 && m->flat_n >= c->vent_flat_min) {
+            const double delta = fmax(c->vent_delta_min_pa, c->vent_delta_frac * p_ref);
+            const bool high = pg >= p_ref - delta;
+            double lo = pg, hi = pg;
+            for (uint16_t k = 1; k <= c->vent_flat_min; k++) {      /* k 분 전 (flat_pg[head] 가 이 분 자리) */
+                const double v = m->flat_pg[(m->flat_head + METER_FLAT_SLOTS - k) % METER_FLAT_SLOTS];
+                lo = v < lo ? v : lo;
+                hi = v > hi ? v : hi;
+            }
+            const bool flat = hi - lo < c->vent_flat_pa;
             const bool no_flow = !r.flowing && r.flow_m3h < c->event_end_m3h;
-            venting = high && flat && no_flow;
+            bool rise = true;
+            if (c->vent_learn) {
+                if (high && flat) {
+                    if (!m->plat_on) {
+                        /* 평탄 구간에 막 들어섬(구간 시작 = vent_flat_min 분 전): 그 vent_rise_min 분 앞에서 가장 가까운 '흐름 없던 분' 과 견줌.
+                         * 조리 중엔 흐름 때문에 정압이 내려가 있어, 조리가 끝나 제자리로 돌아온 것을 '올라옴' 으로 보지 않게 */
+                        m->plat_on = true;
+                        m->plat_rise = false;
+                        for (uint16_t k = (uint16_t)(c->vent_flat_min + c->vent_rise_min); k <= m->flat_n && k < METER_FLAT_SLOTS; k++) {
+                            const uint16_t i = (uint16_t)((m->flat_head + METER_FLAT_SLOTS - k) % METER_FLAT_SLOTS);
+                            if (!m->flat_fl[i]) {
+                                m->plat_rise = pg - m->flat_pg[i] > delta;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    m->plat_on = false;
+                }
+                rise = m->plat_on && m->plat_rise;
+            }
+            venting = high && flat && no_flow && rise;
         }
         r.venting = venting;
         if (venting) {
@@ -459,11 +651,24 @@ void meter_minute(meter_t *m, meter_minute_t *out)
             m->vent_m3 += m->m_m3;
             m->vent_nm3 += m->m_nm3;
         }
-        /* flat_pg[head] = 지금 분, head 를 하나 밀면 vent_flat_min 칸 뒤가 10분 전 */
-        m->flat_pg[m->flat_head] = r.pg_mean_pa;
+        /* flat_pg[head] = 지금 분, head 를 하나 밀면 k 칸 뒤가 k 분 전 */
+        m->flat_pg[m->flat_head] = pg;
+        m->flat_fl[m->flat_head] = r.flowing;
         m->flat_head = (uint16_t)((m->flat_head + 1u) % METER_FLAT_SLOTS);
         if (m->flat_n < METER_FLAT_SLOTS) {
             m->flat_n++;
+        }
+        /* 24시간 최댓값 (배우기): 10분 칸마다 가장 큰 1분 평균 */
+        if (m->vmax_cur_n == 0u || (float)pg > m->vmax_cur) {
+            m->vmax_cur = (float)pg;
+        }
+        if (++m->vmax_cur_n >= METER_VMAX_MIN) {
+            m->vmax[m->vmax_head] = m->vmax_cur;
+            m->vmax_head = (uint16_t)((m->vmax_head + 1u) % METER_VMAX_SLOTS);
+            if (m->vmax_n < METER_VMAX_SLOTS) {
+                m->vmax_n++;
+            }
+            m->vmax_cur_n = 0u;
         }
     }
 
@@ -484,9 +689,13 @@ void meter_minute(meter_t *m, meter_minute_t *out)
             const double dp_avg = m->lw_dp_acc / m->lw_s;
             if (dp_avg >= c->leak_dp_min_pa) {
                 m->leak_streak++;
-                const double c_leak = c->c_re_a > 0.0
-                                          ? meter_discharge_c(c, dp_avg, m->last_rho, m->last_t_k, NULL)
-                                          : c->discharge_c_low;
+                /* 평균한 그 차압으로, 그 차압을 낸 센서의 C 로 (둘이 섞였으면 쓰인 몫대로) — HSC 만이면 전과 같은 식 */
+                const double c_hsc = c->c_re_a > 0.0 ? meter_discharge_c(c, dp_avg, m->last_rho, m->last_t_k, NULL) : c->discharge_c_low;
+                const double c_sdp = c->sdp_c_re_a > 0.0 ? meter_discharge_c_sdp(c, dp_avg, m->last_rho, m->last_t_k, NULL)
+                                                         : c->discharge_c_low;
+                const double c_leak = !(m->lw_w_d > 0.0) ? c_hsc
+                                      : !(m->lw_w_h > 0.0) ? c_sdp
+                                      : (m->lw_w_h * c_hsc + m->lw_w_d * c_sdp) / (m->lw_w_h + m->lw_w_d);
                 m->leak_flow_m3h = 3600.0 * meter_flow_m3s(dp_avg, m->last_rho, c_leak, c->throat_d_m, c->inlet_d_m);
                 if (m->leak_streak == 1u) {
                     m->leak_run_clk = m->lw_start_clk;      /* 새 연속: 이 구간 앞이 시작 */
@@ -518,14 +727,60 @@ void meter_minute(meter_t *m, meter_minute_t *out)
         }
         m->lw_dp_acc = 0.0;
         m->lw_s = 0.0;
+        m->lw_w_h = m->lw_w_d = 0.0;
         m->lw_minutes = 0;
         m->lw_valid = true;
         m->lw_start_clk = m->clock_s;
     }
 
+    /* 두 차압 센서 견주기 (12/17, meter_cfg_t sens_*) — 읽기가 하나도 없던 분은 셈을 그대로 둠 */
+    const bool any = m->m_s > 0.0 || m->m_miss > 0u;
+    if (any) {
+        m->last_dp_hsc = r.dp_hsc_pa;
+        m->last_dp_sdp = r.dp_sdp_pa;
+        bool mism = false;
+        if (m->m_pair_s > 0.0 && m->m_pair_s >= c->sens_pair_min_s) {
+            const double mh = m->m_pair_h / m->m_pair_s, md = m->m_pair_d / m->m_pair_s;
+            mism = fabs(mh - md) > fmax(c->sens_mm_abs_pa, c->sens_mm_frac * fabs(0.5 * (mh + md)));
+        }
+        if (mism) {
+            m->mm_ok = 0;
+            m->mm_streak = (uint8_t)(m->mm_streak < 255u ? m->mm_streak + 1u : 255u);
+        } else {
+            m->mm_streak = 0;
+            m->mm_ok = (uint8_t)(m->mm_ok < 255u ? m->mm_ok + 1u : 255u);
+        }
+        if (!m->mm_on && m->mm_streak >= c->sens_minutes) {
+            m->mm_on = true;
+            m->mm_count++;
+        } else if (m->mm_on && m->mm_ok >= c->sens_minutes) {
+            m->mm_on = false;
+        }
+        if (m->m_h_in_s > 0.0 || m->m_d_in_s > 0.0) {
+            m->bad_streak = 0;
+            m->bad_ok = (uint8_t)(m->bad_ok < 255u ? m->bad_ok + 1u : 255u);
+        } else {
+            m->bad_ok = 0;
+            m->bad_streak = (uint8_t)(m->bad_streak < 255u ? m->bad_streak + 1u : 255u);
+            m->bad_why = (uint8_t)((m->m_dp_s > 0.0 ? METER_BAD_HSC_RANGE : METER_BAD_HSC_READ) |
+                                   (m->m_dp2_s > 0.0 ? METER_BAD_SDP_RANGE : METER_BAD_SDP_READ));
+        }
+        if (!m->bad_on && m->bad_streak >= c->sens_minutes) {
+            m->bad_on = true;
+            m->bad_count++;
+        } else if (m->bad_on && m->bad_ok >= c->sens_minutes) {
+            m->bad_on = false;
+        }
+    }
+    r.sens_mismatch = m->mm_on;
+    r.sens_bad = m->bad_on;
+
     /* 다음 분 준비 */
     m->minute_index++;
     m->m_s = m->m_dp = m->m_pg = m->m_t = m->m_patm = m->m_m3 = m->m_nm3 = 0.0;
+    m->m_dp_s = m->m_dp2 = m->m_dp2_s = m->m_h_in_s = m->m_d_in_s = 0.0;
+    m->m_pair_s = m->m_pair_h = m->m_pair_d = 0.0;
+    m->m_miss = 0u;
     m->m_flowing = m->evt_active;
     m->m_oor = false;
     m->m_depl = m->depl_latched;

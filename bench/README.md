@@ -54,6 +54,87 @@
 > - 길 · 간격은 굽지 않고도 ChirpStack Queue(포트 10)로: `06 pp ssss` — `0603003C` 둘 다 1분 · `06030258` 둘 다 10분 · `06030005` 둘 다 5초 · `06010000` LoRa 만 · `06000000` 끔. 다시 켜면 빌드 값으로.
 > - 모듈 쪽은 TLS 소켓(`AT+QSSLOPEN` · 인증서 확인 안 함 · SNI 켬)을 열어 두고 HTTP/1.1 POST. SSL AT 문법은 원문(로그인 필요)을 못 보고 같은 계열 문법 · 포럼 글로 짰음 → **보드에서 첫 시험 때 확인**. LTE 가 켜진 동안 MCU 는 Stop 대신 얕은 잠(USART6 가 Stop 에서 글자를 못 받음).
 > - 구간 적산 타이머: 계량기 누적의 차(시작 뒤 첫 보고 → 끝 시각 뒤 첫 보고). 5초 빠른 보고(형식 2)엔 실제 부피 누적도 있어 가스계량기 L 과 바로 비교함.
+>
+> **수신기 12/17 바뀐 것** (`server/lora_rx.py` · `claude-page/meter_server.py` · `tools/ota_pack.py` — 자세한 것은 각 파일 머리 설명. 실행본 `~/bench/server` 에는 `deploy_mac.sh` 를 돌려야 반영됨)
+> - **시계 맞춤은 한 시간에 한 번.** 대답의 시각 줄 `T,…` 을 시계가 맞은 계량기에도 50분 간격으로 실음(전엔 하루 한 번) — 매시간 묶음(3599–3609초)마다 한 번. 안 맞은 계량기는 전처럼 10분마다.
+> - **시각 맞춤 기록** `logs/lora/timesync-YYYY-MM-DD.csv`: `T` 줄을 실을 때마다 한 줄. 칸 `time, dev_eui, name, kind, reason, path, sent_unix, old_unix, new_unix, diff_s` — `kind` = `sent`(reason `unsynced` · `periodic`, path `udp` · `https`) · `stepped`(계량기가 시계를 고쳤다고 알림 — 아래 셋째 묶음, 칸 3개가 늘었음).
+> - **교정 이력** `logs/lora/cal-history.jsonl`: 한 줄에 JSON 하나, 뒤에 보태기만 함. `kind` = `command_set`(바꿀 것을 적음) · `command_sent`(보냄) · `applied`(계량기 보고로 들어간 것 확인, 칸마다 옛 값 → 새 값) · `changed`(명령 없이 값이 바뀜) · `cancelled`(들어가기 전에 없어짐) · `first_report`(처음 본 값). 페이지 도구 `set_cal` 에 `who` · `why` 를 주면 줄마다 남음. 읽기는 `get_cal_history(dev_eui, limit)` · `get_meter` 의 기기마다 `cal_history`(최근 20줄).
+> - **갱신 파일은 그 기기 것만.** 기기마다 키 · DevEUI 가 펌웨어에 들어 있어서, 묶을 때 `python3 tools/ota_pack.py --elf … --board 3 --eui <그 기기 DevEUI>` (bin 안에 그 8 바이트가 없으면 안 묶음 · 시험용만 `--no-eui-check`). 수신기도 `offer.json` 에 적힌 파일 안에 그 기기 DevEUI 가 없으면 알리지 않고 로그에 한 줄 남김.
+> - **HTTPS 길(`/lte/<토큰>`)은 아는 기기만.** DevEUI 가 `latest.json` 에 이미 있거나 · `lora_rx.py` 의 `LOCAL_NAMES` 에 있거나 · UDP 키가 있을 때만 받음. 모르는 기기의 줄은 버리고 `logs/lora/lte_unknown.json` 에 셈(로그는 기기마다 1시간에 한 줄). LoRa(ChirpStack) · UDP 길은 그대로 — 새 기기는 LoRa 로 한 번 붙거나 `LOCAL_NAMES` · UDP 키에 올리면 됨.
+>
+> **수신기 12/17 둘째 묶음** (펌웨어 12/17 판의 새 통신 약속 — 교정값 14칸 · 원격 영점 · 이벤트 종류 8–11. 시험: `python3 bench/server/test_cal14.py` · `test_zero.py` · `test_ota_srv.py`)
+> - **교정 명령 14칸.** `logs/lora/cmd/<DevEUI>.cal.json` 의 `fields` 에 새 칸 `sdp_c_re_a` · `sdp_c_re_b` · `sdp_c_re_min`(SDP810 식) · `q_start_m3h`(흐름 시작 문턱) · `flow_src`(정수 0 평균 · 1 HSC · 2 SDP810) · `zero_mode`(정수 0–15 영점 방식 비트)도 받음. 값이 `null` 인 칸 = 그 칸만 펌웨어 기본값으로(명령의 칸 번호 | 0x80). 범위 검사는 펌웨어 `cal_command` · `cal_ok` 와 같음(정수만 받는 칸 · 깎기 전 값으로 보기 · HSC 식과 SDP810 식 각각 C 0.5–1.05).
+>   - LTE 명령 줄 하나에 6칸까지라, **칸이 6개를 넘으면 명령 둘**: 옛 칸(01–08) 먼저 → 계량기의 교정값 보고로 확인되면 새 칸(09–0E). 대답 하나에 명령 하나. `cal_want` 에 `part`(지금 차례) · `parts[{fields, sent_n, sent_ms, done_ms}]`, 교정 이력에 `parts` · `part` · `part_applied` 줄.
+>   - **옛 펌웨어(마지막 교정값 보고가 형식 1)에는 새 칸이 든 명령을 안 보냄**: `cal_want.blocked`(까닭 글) · 로그 한 줄 · 이력 `blocked`. 펌웨어를 올려 형식 2 보고가 오면 알아서 나감. 수신기가 아직 안 본 파일은 `get_meter` 의 `cal_file_blocked`.
+>   - 형식 2 보고의 영점(`zero_pa` · `zero_src`)은 기기 칸 `cal` 에 그대로. 영점만 달라진 보고는 이력에 안 적음(따라가며 움직임) — 영점이 바뀐 것은 아래 `zero` 줄로.
+> - **원격 영점(명령 0A).** `logs/lora/cmd/<DevEUI>.zero.json` `{"set_ms", "who", "why"}` → 서명되는 UDP 길 대답에만 `C,0A,40BA`, 차례는 맨 끝(갱신 알림 → 셀 문턱 → 교정 → 영점 · 걸려 있는 교정 명령이 끝난 뒤), 2분마다. 계량기가 이벤트 종류 10(누가 = 원격 명령, 시각이 명령을 처음 보낸 뒤)으로 결과를 알리면 끝 — **잡았든 거절됐든 한 번으로 끝**(거절은 다시 안 보냄). 보내는 중 `zero_want`(`sent_n` · `sent_ms` · `blocked` · `waiting`), 결과 `zero_done`(`done_ms, ok, result, result_name, old_pa, new_pa, method_name, sdp_pa, meas_pa, spread_pa` …). 옛 펌웨어(형식 1)에는 안 보냄.
+> - **이벤트 종류 8–11.** `events` 줄 · `events-날짜.csv`(끝 칸 `text`)에 읽는 글과 함께 남음. 종류 8(두 차압 센서 어긋남) · 9(둘 다 나쁨) → 기기 칸 `sens` `{state: ok · mismatch · both_bad, since_unix, dp_hsc_pa, dp_sdp_pa, used_name / why_names, phase, rx_ms}` (둘 다 서 있으면 `both_bad` · 한 상태의 기록들은 `events` 한 줄로 이음 · 기록 없이 1분 보고만 180개면 풀린 것으로 봄). 종류 10(영점) → 기기 칸 `zero_last` + 교정 이력 `zero`, 종류 11(교정값 바뀜) → 교정 이력 `cal_event` — 두 길로 · 다시 와도 한 번만. 새 종류는 `lora_rx.py` 의 `EVENT_TEXT` · `EVENT_ACT` 표에 함수를 보태면 됨(모르는 종류는 전처럼 줄만 남김).
+> - **페이지 도구**(`claude-page/meter_server.py`): `set_cal` 에 새 칸 6개 + `reset_fields`(그 칸만 기본값으로), 새 도구 `zero_now(dev_eui, cancel, who, why)`, `get_meter` 의 기기마다 `sens` · `zero_last` · `zero_want` · `zero_done` · `zero_file` · `cal_file_blocked` · `zero_file_blocked`, `get_cal_history` 에 새 줄 종류(`part_applied` · `blocked` · `zero` · `cal_event` · `zero_set` · `zero_sent` · `zero_cancelled` · `zero_blocked`).
+> - **갱신 파일 이름에 기기 표시.** `tools/ota_pack.py --eui <DevEUI>` 가 만드는 이름 = `gasmeter_pcb3_<보드>-<판>-<DevEUI 끝 4글자>.ota` (예 `gasmeter_pcb3_3-6B239F2B-c92a.ota`) — 같은 판을 두 기기용으로 묶어도 서로 안 덮어씀(파일마다 그 기기의 키가 들어 있음). 옛 이름(`…-<판>.ota`)의 파일도 `offer.json` 에 적힌 대로 전처럼 알림.
+>
+> **수신기 12/17 셋째 묶음** (펌웨어 둘째 묶음 — 이벤트 종류 12 시계 맞춤 · 13 켜짐 · 14 LTE 연결 요약 · LTE 묶음 간격 늘리기. 시험: `python3 bench/server/test_ev12.py` · `test_contact.py` · `test_time.py`)
+> - **종류 12 시계 맞춤.** 처음 온 기록마다 `logs/lora/timesync-YYYY-MM-DD.csv` 에 `stepped` 한 줄 (같은 기록이 두 길로 · 다시 와도 한 번). 칸이 끝에 3개 늘었음: `unsynced_before`(1 = 앞 시계가 안 맞춘 시계) · `set_via`(계량기가 시각을 받은 길 `lora` · `lte`) · `event_seq`. `reason` = `unsynced` · `drift`, `path` = 그 기록이 온 길. **칸을 늘린 날 하루**는 그날 파일이 옛 칸 이름(10칸)으로 시작돼 있으므로 그 파일은 그대로 두고 `timesync-YYYY-MM-DD-c13.csv` 에 씀(다음 날부터 다시 보통 이름). 기기 칸 `clock_last`.
+> - **안 맞춘 시계로 만든 1분 보고의 시각 고치기.** 전원이 완전히 나갔다 온 계량기는 시계를 맞출 때까지 2000년 시각 + `TIME_UNSYNCED` 표시로 기록함. 종류 12 가 '앞 시계가 안 맞춘 시계였음'으로 앞(old) → 새(new) 시각을 알리면 그 켜짐의 기록에 `unix_s + (new − old)` 를 닮.
+>   - 고치는 범위(조심스럽게): 맞춘 뒤 첫 1분 보고(표시 없음 · 시각이 new 뒤 80초 안)의 순번 − 1 에서 시작해 **순번이 하나씩 이어지는** 표시 있는 기록만 (`unix_s` ≤ old · old − 8일 안 · 뒤로 갈수록 시각이 같거나 작음), **BOOT 표시 기록까지** (그 앞은 다른 켜짐). 순번이 비면 멈추고 그 기록이 늦게 오면 이어서 고침. 맞춘 뒤 첫 보고가 올 때까지는 안 고침(LTE 한 시간 묶음이면 다음 묶음까지 걸릴 수 있음) · 그 보고가 BOOT 면 고칠 것 없음.
+>   - 원래 값은 그대로: `날짜.csv` · `lte-날짜.csv` 의 줄과 `unix_s` 는 안 바꿈. `latest.json` 의 `recent` · `last` 줄에 `unix_fix_s`(정수) · `time_fixed: true` 가 붙고, 고친 기록마다 `logs/lora/timefix-YYYY-MM-DD.csv`(날짜 = 고친 날)에 한 줄: `time, dev_eui, name, seq, unix_s, unix_fix_s, diff_s, event_seq` — 밀린 기록이 많아 `recent`(4시간치)에서 밀려난 것도 여기에는 남음. 진행 상태는 기기 칸 `timefix`(`fixes[].state` = `wait` · `open` · `done` · `none`, `end` 에 까닭).
+>   - 못 고치는 것: 한 시간에 한 줄만 오는 판(링 못 씀 — 순번이 안 이어짐) · 맞춘 뒤 첫 보고가 안 온 것 · 이벤트 기록(켜짐 등)의 2000년 시각.
+> - **종류 13 켜짐 → 켜짐 · 펌웨어 판 이력** `logs/lora/boot-history.jsonl`: 한 줄에 JSON 하나, **뒤에 보태기만 함**(고치거나 지우지 않음). `kind` = `boot` `{ms, time, eui, name, event_seq, start_unix, start, reason, reason_name, boot_cause, boot_cause_name, periodic, fault_code, abnormal_streak, lte_mark, lte_mark_counted, ring_dead, ota_trial, lte_mark_run, fault_pc, fw_version, fw(16진 8글자), text, via}` · `fw_change` `{old, new, event_seq, start_unix, via}`(판이 바뀔 때). 기기 칸 `boot`(가장 새 켜짐 기록 + `start_unix` · `rx_ms` · `text`) · `fw` `{ver, since_ms, prev}`. 워치독 · 오류 · LTE 를 켜다 꺼진 켜짐은 로그에 `이상 재시작: …` 한 줄(추적 사건 `boot_abnormal`).
+> - **종류 14 LTE 연결 요약.** 기기 칸 `lte_sum`(풀어 낸 칸 + `start_unix` · `rx_ms` · `text`) · 로그 한 줄 · `logs/lora/lte-summary-YYYY-MM-DD.csv` (`time, dev_eui, name, event_seq, start, fails, streak, backoff_step, backoff_h, periodic, backoff_on, udp, last_code, last_code_name, last_data, last_data_name, last_err, csq, dbm, on_s, via, text` — 예/아니오 칸은 1 · 0).
+> - **연락 간격은 기기마다.** LTE 전용 판(간격 늘리기를 켠 빌드 — 종류 14 의 `backoff_on` 으로 앎)은 묶음이 실패할 때마다 다음 묶음을 1 → 1 → 2 → 4 → 6시간으로 늦추므로 조용한 6시간이 정상일 수 있음. 수신기는 기기 칸 `contact_st` `{ms, lora_ms, lte_ms, mode}` 만 남기고, 지금 값은 읽는 쪽이 셈(`lora_rx.contact_state` = `meter_server._contact_state`):
+>
+>   | `mode` | 어떤 기기 | `expect_gap_s` | `contact` |
+>   |---|---|---|---|
+>   | `min` | LoRa 가 한 시간 안에 온 기기(PCB3_2) · 묶음이 아닌 LTE | 60 | 3분 넘으면 `lost` (전과 같음) |
+>   | `hourly` | LTE 한 시간 묶음만 오고 간격 늘리기 알림이 없음 | 3600 | 75분 넘으면 `lost` (전과 같음) |
+>   | `backoff` | 간격 늘리기를 켠 LTE 전용 판(PCB3_3) | 놓친 묶음 수 0 · 1 → 3600, 2 → 7200, 3 → 14400, 4 이상 → 21600 | `ok` · `late`(묶음을 놓쳤지만 7시간 안) · `lost`(7시간 넘음) |
+>
+>   묶음 예정 = 마지막 연락 뒤 1 · 2 · 4 · 8 · 14 · 20시간 …, 예정 + 15분을 넘기면 하나 놓친 것. 추적 사건도 같이 바뀜: 한 시간 묶음 기기(`hourly` · `backoff`)는 평소 묶음마다 내던 `60분 끊겼었음`을 안 내고, 75분을 넘겨 오면 `늦게 들어옴`(`mcu_late` · `lte_late` — backoff 기기가 7시간 안에) 또는 `끊겼었음`. PCB3_2 는 그대로.
+>   - **받은 순번 시계는 안 늘림.** hold(3시간) · 빈 칸 건너뛰기(6시간)가 '연락이 이어졌다'고 보는 한도는 전과 같은 75분(`_ack_contact_ms`) — 간격 늘리기로 조용했던 시간은 계량기가 다시 보낼 기회가 없던 시간이라 세지 않음(돌아온 첫 줄에서 빈 칸을 건너뛰지 않음).
+> - **페이지 도구**(`claude-page/meter_server.py`): `get_meter` 의 기기마다 `boot` · `fw` · `lte_sum` · `clock_last` · `expect_gap_s` · `contact` · `contact_st`(+ `age_s` · `missed` · `next_ms`), 1분 보고 줄에 `unix_fix_s` · `time_fixed`(나중에 고쳐진 줄은 `since_ms` 뒤여도 다시 실림), `events` 줄에 `clock` · `boot` · `lte`.
+
+**12/18 바뀐 것 — 기록 찾아보기 도구 · 페이지 탭 · PCB3_3 2호** (`claude-page/meter_server.py` · `claude-page/web/meter.tpl.html` → `meter.html` · 저장소 `CMakeLists.txt`. 페이지 서버는 Claude 앱이 저장소 파일을 그대로 돌리므로 `deploy_mac.sh` 는 필요 없음)
+- **새 도구 `get_logs(kind, date, q, dev_eui, offset, limit, newest_first)`** — 수신기가 이 맥에 남기는 기록 파일을 줄 단위로 돌려줌. 읽기만 함. `kind` 를 비우면 종류 목록 `kinds[{kind, label, form, dates, files, bytes}]`, 주면 `{ok, kind, label, form, columns, rows, total, offset, limit, truncated, dates, files}`. 종류는 `LOG_KINDS` 표의 12가지:
+
+  | `kind` | 내용 | 꼴 | 파일 (기록 폴더 `~/bench/server/logs` 아래) |
+  |---|---|---|---|
+  | `min_lte` · `min_lora` | 1분 기록 (LTE · LoRa) | csv | `lora/lte-날짜.csv` · `lora/날짜.csv` |
+  | `events` | 이벤트 | csv | `lora/events-날짜.csv` |
+  | `live_lte` · `live_lora` | 빠른 보고 (LTE · LoRa) | csv | `lora/live-lte-날짜.csv` · `lora/live-날짜.csv` |
+  | `timesync` | 시계 맞춤 | csv | `lora/timesync-날짜.csv` (`-c13` 처럼 끝이 붙은 것도) |
+  | `timefix` · `lte_sum` | 시각 고침 · LTE 연결 요약 | csv | `lora/timefix-날짜.csv` · `lora/lte-summary-날짜.csv` |
+  | `boot` · `cal` | 켜짐 이력 · 교정 · 영점 이력 | jsonl | `lora/boot-history.jsonl` · `lora/cal-history.jsonl` |
+  | `rx` · `rxerr` | 수신기 로그 · 수신기 오류 로그 | text | `lora_rx.out.log` · `lora_rx.err.log` |
+
+  - `date` = `YYYY-MM-DD` (날짜별 파일은 그 날 파일만 · jsonl 은 줄에 그 날짜 글이 있는 것만 · 글 로그 `rx` · `rxerr` 는 줄에 날짜가 안 찍혀 있어 날짜를 안 봄) · `q` = 찾을 글(빈칸으로 나눈 낱말이 모두 든 줄 · 대소문자 안 가림 · 120글자까지) · `dev_eui` = 그 기기 줄만(글 로그에는 DevEUI 대신 이름이 찍히므로 기기 이름으로도 찾음) · `offset` · `limit` = 조건에 맞는 줄 가운데 몇 번째부터 몇 줄 · `newest_first`(기본 True = 새 줄부터).
+  - 한도: 한 번에 500줄(`LOG_LIMIT_MAX`, 기본 200) · 칸 하나 160글자(`LOG_CELL_MAX`) · 글 줄과 jsonl 의 `내용` 칸 600글자(`LOG_TEXT_MAX`) — 넘으면 자르고 `…` · 응답 전체 300 × 1024 글자 어림(`LOG_RESP_MAX`) — 넘으면 거기서 끊고 `truncated: true`. `total` 은 잘린 것과 상관없이 조건에 맞는 줄 수.
+  - **파일 이름은 밖에서 받지 않음.** 부르는 쪽은 종류만 고르고, 서버는 표의 정규식에 맞는 파일만 읽음. 터널 주소 · 토큰 · 키가 든 것(`tunnel.log` · `credentials` · `lte_token` · `udp_keys` · `cmd/`)은 일부러 표에 안 넣었음. `latest.json` 도 이 도구로는 못 봄. 링크 파일과 기록 폴더 밖을 가리키는 파일도 안 읽음.
+  - **가림**(`_log_redact`): `scheme://…` 주소 · 터널 주소 꼴 → `(주소 가림)` · `/lte/<토큰>` → `/lte/…` · `Bearer …` · 이름에 `token` · `key` · `password` · `passwd` · `secret` · `authorization` 이 든 `이름=값`(따옴표 · JSON 꼴 포함)과 `host=값` → `이름=(가림)` · `/Users/<이름>` → `~` · IPv4(포트 포함) → `(IP 가림)` · 글 로그와 jsonl 의 60자 넘는 16진 덩이 → `(16진 가림)` · CSV 에서 `hex` 칸이 아닌데 통째로 32자 넘는 16진인 칸과, 머리 이름이 비밀 꼴인 칸 → `(가림)`. **찾기 · `total` 도 가린 뒤의 글로 셈** (가려진 글을 찾을 글로 맞혀 보지 못하게). 12/18 기준 실제 기록에서 가려지는 것은 수신기 로그의 집 폴더 경로와 IP 뿐임.
+  - `columns` 는 읽은 파일들의 머리 칸을 모은 것이라 쪽마다 같음. 머리보다 칸이 많은 옛 파일의 줄은 `+1` · `+2` … 칸에 나옴 (예: 머리가 생긴 뒤 칸이 늘어난 `live-lte-2026-12-17.csv` 의 SDP810 칸). 같은 날 파일이 둘이면(시계 맞춤의 `-c13`) 나중에 쓴 파일이 새것.
+  - 새 도구는 **Claude 데스크톱 앱을 완전히 껐다 켜야** 뜸. 또 아티팩트의 쓰는 도구 선언에 서버 `host:gasmeter-lora` 의 `get_logs` 가 올라 있어야 페이지가 부를 수 있음 — 어느 쪽이 빠져도 로그 탭은 같은 글("기록 도구(get_logs)가 아직 없음")을 보임.
+- **페이지 탭 = PCB3_2 · PCB3_3 1호 · PCB3_3 2호 · 로그 · 할 일.**
+  - **탭은 기기 번호(DevEUI)로 기기를 고름** (`BOARDS` 의 `eui`, `boardOwns`). 이름 규칙(`match`)은 번호가 어느 탭에도 안 적힌 기기에만 쓰는 예비. 새 보드를 붙이면 `BOARDS` 에 번호를 적어 탭을 만들 것 — 이름만 맞춰서는 다른 탭의 명령(교정 · 영점 · 셀 문턱)과 섞일 수 있음.
+  - 로그 탭의 **원본 내려받기**: 지금 고른 조건에 맞는 줄 전부를 `get_logs(full=True, limit=2000)` 로 이어 받아 한 파일로 저장(csv 종류는 BOM 붙은 CSV, jsonl · 글 로그는 원래 줄 그대로, 가림은 화면과 같음). 한 번에 300,000줄까지.
+  - 타이머 CSV: 파일 이름 끝에 판 이름(`…_PCB3_3-2호.csv`), 내용 맨 끝에 `Device,<판>,<기기 이름>,<DevEUI>` 한 줄.
+  - 브레드보드 탭은 이제 안 보임. 조각 `web/bb.css` · `bb.body.html` · `bb.app.js` 는 `build_page.py` 가 전처럼 `meter.html` 에 넣지만(`tpl-bb` · `bbApp`) 띄우는 곳이 없음.
+  - 2호 탭(`pcb3_3_2`)은 기기 이름이 `pcb3-3-02` 로 끝나는 기기를 잡음 (지금 `gasmeter-pcb3-3-02` · DevEUI `8d8c4436300e3ae7`, 이름은 `lora_rx.py` 의 `LOCAL_NAMES`). 1호 탭은 이름에 `pcb3-3` 이 들어가되 `-02`–`-09` 로 끝나지 않는 기기.
+  - 2호가 따로 쓰는 것: 공유 문서 `live/lora-pcb3_3-2` · 타이머 `live/timer2-pcb3_3-2` · 타이머 명령 `live/timer2-cmd-pcb3_3-2` · 교정 `live/cal2-pcb3_3-2`, localStorage 이름 앞머리 `meter.pcb3_3_2` (1호는 `live/lora-pcb3_3` · `live/timer2-pcb3_3` · `live/timer2-cmd-pcb3_3` · `live/cal2-pcb3_3` · `meter.pcb3_3`).
+  - 셀 용량 기본값(`BOARDS` 의 `cap`): PCB3_3 1호는 3,100 mAh, PCB3_3 2호(12/18 에 5,100 mAh 셀을 끼움)와 PCB3_2 는 5,100 mAh. 화면에서 바꿔 그 브라우저에 저장된 값(`<앞머리>.cap2`)이 있으면 그 값이 이김.
+  - 로그 탭은 처음 열 때 종류 목록과 첫 쪽을 한 번 읽고, 그 뒤로는 종류 · 날짜 · 기기 · 순서 · 줄 수를 고르거나 쪽을 넘기거나 **찾기**를 누를 때만 `get_logs` 를 부름 (자동 갱신 없음 — 새 줄을 보려면 찾기). 기록 파일이 이 맥에 있으므로 **페이지 주인이 이 맥에서 연 화면에서만** 됨. 공유받은 화면 · 다른 기기에서는 안내 글만 나옴.
+- **PCB3_3 2호 빌드 폴더** (`SECRETS_UNIT=u2` → `boards/pcb3_3/u2/secrets.h` 의 2호 키. 두 폴더의 bin 에 2호 DevEUI 만 들어 있는 것 확인함):
+
+  | 폴더 | 캐시 값 | 무엇 |
+  |---|---|---|
+  | `build.nosync/lte_hourly_ota_u2` | `OTA_ENABLE=ON` · `LIVE_REPORT_S=0` · `LTE_MINUTE=OFF` · `LIVE_PATHS=2` | 평소 판: 한 시간마다 LTE 묶음 + 원격 갱신 |
+  | `build.nosync/lte_live2_u2` | `OTA_ENABLE=ON` · `LIVE_REPORT_S=2` · `LTE_MINUTE=ON` · `LIVE_PATHS=2` | 시험 판: 빠른 보고 + 1분 보고를 LTE 로. LTE 를 켜 둬서 셀을 훨씬 많이 씀 — 끝나면 한 시간 판으로 다시 구울 것 |
+
+  - **`lte_live2_u2` 를 2초로 만들려면 두 가지가 다 필요함.** ① `CMAKE_C_FLAGS` 에 `-DAPP_LIVE_MIN_S=2u` (1호 폴더 `lte_live2` 의 값을 베낌) ② 빌드하는 동안만 `app.h` 의 `#define APP_LIVE_MIN_S 5u` 를 `#ifndef APP_LIVE_MIN_S … #endif` 로 감쌈 — 빌드 뒤 되돌리고 **커밋하지 않음**. 하나라도 빠지면 `app_set_live` 가 2 를 5 로 올려 5초마다 보냄 (12/18 10:24–10:32 의 2호가 그랬음). 10:33 에 둘 다 넣어 다시 구운 뒤로는 2초 간격으로 옴 (`live-lte-2026-12-18.csv`).
+  - **`LTE_ONLY` 는 CMake 옵션이 아님.** 캐시의 `CMAKE_C_FLAGS` 끝에 `-DLTE_ONLY` 로 들어가 있어서, 폴더를 새로 만들면 오류 없이 빠짐 → LoRa 를 시작하고 묶음 간격 늘리기(1 · 2 · 4 · 6시간)도 안 켜진 판이 됨. 새 폴더는 있던 폴더의 값을 그대로 베껴 `-DCMAKE_C_FLAGS="…"` 로 줄 것 (보기 `grep '^CMAKE_C_FLAGS:' build.nosync/lte_hourly_ota/CMakeCache.txt`), 만든 뒤 `grep -c DLTE_ONLY <폴더>/build.ninja` 가 0 이 아닌지 봄.
+  - 캐시의 `LTE_POST_HOST` · `LTE_POST_PATH` · `LTE_UDP_HOST` · `LTE_UDP_PORT` 값은 비밀(주소 · 토큰)임 — 문서 · 로그 · 채팅에 붙이지 말 것. 캐시를 볼 때도 이 네 줄은 빼고 봄.
+- **갱신 파일은 호기마다 따로.** 2호 것은 `_u2` 폴더의 ELF 로 묶음: `python3 tools/ota_pack.py --elf build.nosync/lte_hourly_ota_u2/gasmeter_pcb3_3.elf --board 3 --eui 8d8c4436300e3ae7` → 이름 끝이 `-3ae7.ota`. 1호 파일(`-c92a.ota`)에는 1호의 키 · DevEUI 가 들어 있으므로 **2호에 알리지 말 것**.
+- **PCB3_3 3호 (12/18, 공동 작업자 시험용으로 전달).** 키 `boards/pcb3_3/u3/secrets.h`(git 밖 — 이 맥에만 있음), 빌드 폴더 `build.nosync/lte_hourly_ota_u3` (2호 평소 판과 같은 캐시 값 + `SECRETS_UNIT=u3`), DevEUI `49ebd6c9997875c3`, UDP 키는 `udp_keys.json` 에 올림. `LOCAL_NAMES` 와 페이지 탭에는 안 넣음 (LTE 칩 없이 전달해 보고가 안 옴 — 칩을 넣으면 이름 · 탭부터 넣을 것). 새 호기 키 만들기: `u2/secrets.h` 를 베껴 DevEUI · AppKey 를 새로 뽑고 UDP 키 블록을 지운 뒤 `GM_SECRETS_H=boards/pcb3_3/u3/secrets.h python3 bench/server/gm_udp.py newkey <DevEUI>`.
+- **2호 교정값 (12/18, 공기 · 2호 전용 · 가스계량기에 맞춘 임시 값).** HSC `c_re_a 0.899 · c_re_b −59.3 · c_re_min 2000`, SDP810 `0.912 · −32.9 · 1950`, 기체 설정 = 공기(점성 18.133 · S 110.4 · 몰 28.965), `zero_mode 13`(SDP810 따라가기 끔). 오전 시험대에 **분당 약 0.7 L 누설**이 있었고(계량기가 벤투리보다 더 셈), 그 자료로 맞춘 13:30 · 14:04 값은 버림 — 지금 값은 누설을 없앤 뒤 2점 + 앞 11점을 누설량과 함께 맞춘 것. **유량 시험 전에는 출구를 막고 계량기가 움직이는지부터 볼 것.** 현장(바이오가스)에 내기 전: 기체 설정 되돌리기 · SDP810 계수는 바이오가스로 따로. 보고서 = Claude Docs '벤투리 유량계 오차 시험 보고서 (3차, 2호 보드)'.
+- **페이지 12/18.** 주인 화면의 "계량기 서버를 … 못 읽음" 띠를 없애고 제목 줄 오른쪽 알약에만 적음 (`state.pollErr` · `setConn(s, label, tip)` — 까닭은 알약에 마우스를 올리면). 허용이 필요하다는 띠 · 수신기에 보고가 안 온다는 띠 · 공유 화면의 띠는 그대로. 읽기 간격 `POLL_MS` 는 1000 (시험 동안 500 으로 썼다 되돌림).
+- **PCB3_3 첫 켜기 (12/18 벤치에서 잰 대로 — 코드로는 확인할 수 없는 내용).** 배터리를 꽂으면 셀 보호 칩이 잠긴 채라 보드가 안 켜짐 (STLINK 가 읽는 타깃 전압 0.00 V). J_PV 에 5 V 를 한 번 주면 풀리고, 그 뒤로는 5 V 를 빼도 배터리만으로 켜져 있음. J_PV 는 벤치에 놓인 방향으로 아래 핀 = PV_IN(+) · 위 핀 = GND.
 
 ---
 

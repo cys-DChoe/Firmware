@@ -202,7 +202,7 @@ int main(int argc, char **argv)
 
     printf("이벤트 기록 (포트 9, 12/1)\n");
     {
-        const report_event_t e = {REPORT_EV_COOK, 0x0A0B, 1794819600u, 754u, 0.1234, 0.13579, {0, 0, 0}, 0};
+        const report_event_t e = {REPORT_EV_COOK, 0x0A0B, 1794819600u, 754u, 0.1234, 0.13579, {0, 0, 0}, 0, {0}};
         uint8_t eb[REPORT_EVENT_LEN];
         ok("20 바이트 · 포트 9", report_event_encode(&e, eb) == 20u && REPORT_EVENT_LEN == 20u && REPORT_EVENT_PORT == 9u);
         /* 1794819600 = 6A FA C6 10 · 754 = 02 F2 · 1234 = 04 D2 · 1358 = 05 4E (0.13579 → 1357.9 반올림) */
@@ -234,9 +234,9 @@ int main(int argc, char **argv)
         bad[1] = 0;
         const bool k0 = !report_event_decode(bad, 20, &d);
         bad[1] = REPORT_EV_MAX + 1u;
-        ok("형식 2 · 종류 0 · 8 거부", v_bad && k0 && !report_event_decode(bad, 20, &d));
+        ok("형식 2 · 종류 0 · 15 거부", v_bad && k0 && !report_event_decode(bad, 20, &d));   /* 12/17: 종류 12–14 가 생겨 끝이 15 */
         /* 배터리 없음 의심 (12/2): 종류 5 = 의심 중 · 6 = 돌아옴, 부피 칸은 뜻 없음(FFFFFFFF) */
-        const report_event_t g = {REPORT_EV_BATT_GONE, 0x0102, 1794819600u, 600u, NAN, NAN, {0, 0, 0}, 0};
+        const report_event_t g = {REPORT_EV_BATT_GONE, 0x0102, 1794819600u, 600u, NAN, NAN, {0, 0, 0}, 0, {0}};
         const uint8_t gw[20] = {1, 5, 0x01, 0x02, 0x6A, 0xFA, 0xC6, 0x10, 0, 0, 0x02, 0x58,
                                 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
         report_event_encode(&g, eb);
@@ -246,15 +246,86 @@ int main(int argc, char **argv)
                                                                               isnan(d.nm3) && isnan(d.m3));
         eb[1] = REPORT_EV_BATT_BACK;
         ok("배터리 돌아옴(종류 6)도 풂 · 종류 번호는 5 · 6 (서버와 약속)", report_event_decode(eb, 20, &d) && d.kind == 6u &&
-                                                                          REPORT_EV_BATT_GONE == 5u && REPORT_EV_MAX == 7u);
+                                                                          REPORT_EV_BATT_GONE == 5u && REPORT_EV_MAX == 14u);   /* 12/17: 11 → 14 */
         /* 셀 문턱 (12/3): 종류 7 — 8–19 바이트 = 멈춤 · 다시 · LTE mV · 넣은 칸 비트 · FF × 5 */
-        const report_event_t t = {REPORT_EV_BATT_THR, 0x012E, 1794819600u, 0u, NAN, NAN, {3000u, 3200u, 3300u}, 3u};
+        const report_event_t t = {REPORT_EV_BATT_THR, 0x012E, 1794819600u, 0u, NAN, NAN, {3000u, 3200u, 3300u}, 3u, {0}};
         const uint8_t tw[20] = {1, 7, 0x01, 0x2E, 0x6A, 0xFA, 0xC6, 0x10, 0x0B, 0xB8, 0x0C, 0x80,
                                 0x0C, 0xE4, 0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
         report_event_encode(&t, eb);
         ok("셀 문턱(종류 7): 바이트 배치 · 풀면 같은 값", memcmp(eb, tw, 20) == 0 && report_event_decode(eb, 20, &d) && d.kind == 7u &&
                                                           d.thr_mv[0] == 3000u && d.thr_mv[1] == 3200u && d.thr_mv[2] == 3300u &&
                                                           d.thr_set == 3u && d.dur_s == 0u && isnan(d.nm3));
+        /* 12/17: 종류 8 · 9 차압 센서 상태 · 10 영점 · 11 교정값 바뀜 — 8–19 바이트를 종류마다 달리 씀 (report.h 표) */
+        report_event_t x;
+        report_ev_sens(&x, REPORT_EV_SENS_MISMATCH, 1794819600u, 3600u, 40.004, -30.0, 3u, REPORT_SENS_ONGOING);
+        x.seq = 0x0130;
+        /* 3600 = 00 00 0E 10 · 40.00 Pa = 4000 = 0F A0 · −30.00 = −3000 = F4 48 */
+        const uint8_t xw8[20] = {1, 8, 0x01, 0x30, 0x6A, 0xFA, 0xC6, 0x10, 0, 0, 0x0E, 0x10, 0x0F, 0xA0, 0xF4, 0x48, 3, 1, 0xFF, 0xFF};
+        report_event_encode(&x, eb);
+        ok("두 센서 어긋남(종류 8): 바이트 배치 · 풀면 길이 · 부피 NAN", memcmp(eb, xw8, 20) == 0 && report_event_decode(eb, 20, &d) &&
+                                                                        d.kind == 8u && d.dur_s == 3600u && isnan(d.nm3) && isnan(d.m3) &&
+                                                                        memcmp(d.ext, &xw8[8], 12) == 0);
+        report_ev_sens(&x, REPORT_EV_SENS_BAD, 1794819600u, 0u, NAN, 400.0, 0x05u, REPORT_SENS_ONSET);
+        x.seq = 0x0131;
+        const uint8_t xw9[20] = {1, 9, 0x01, 0x31, 0x6A, 0xFA, 0xC6, 0x10, 0, 0, 0, 0, 0x80, 0x00, 0x7F, 0xFF, 5, 0, 0xFF, 0xFF};
+        report_event_encode(&x, eb);
+        ok("둘 다 나쁨(종류 9): 없는 값 0x8000 · 327.67 Pa 로 자름", memcmp(eb, xw9, 20) == 0 && report_event_decode(eb, 20, &d) && d.kind == 9u &&
+                                                                     d.dur_s == 0u);
+        ok("0.01 Pa 16비트: −327.67 로 자름 · NAN ↔ 0x8000", report_pa16(-999.0) == 0x8001u && report_pa16(NAN) == 0x8000u &&
+                                                             isnan(report_unpa16(0x8000u)) && fabs(report_unpa16(0xF448u) + 30.0) < 1e-12);
+        report_ev_zero(&x, 1794819600u, NAN, 1.234, REPORT_ZERO_M_SDP, REPORT_ZERO_R_OK, -0.2, 1.234, 0.46, REPORT_ZERO_BY_BOOT);
+        x.seq = 0x0132;
+        /* 앞 영점 없음 80 00 · 새 1.23 = 00 7B · 방법 3 · 결과 0 · SDP −0.20 = FF EC · 잰 값 00 7B · 흔들림 0.5 = 5 · 켤 때 1 */
+        const uint8_t xw10[20] = {1, 10, 0x01, 0x32, 0x6A, 0xFA, 0xC6, 0x10, 0x80, 0x00, 0x00, 0x7B, 3, 0, 0xFF, 0xEC, 0x00, 0x7B, 5, 1};
+        report_event_encode(&x, eb);
+        ok("영점(종류 10): 바이트 배치 · 길이 0", memcmp(eb, xw10, 20) == 0 && report_event_decode(eb, 20, &d) && d.kind == 10u && d.dur_s == 0u &&
+                                                 isnan(d.nm3));
+        report_ev_zero(&x, 1u, -0.5, -0.5, REPORT_ZERO_M_REMOTE, REPORT_ZERO_R_NO_SDP, NAN, NAN, NAN, REPORT_ZERO_BY_REMOTE);
+        report_event_encode(&x, eb);
+        ok("영점 거절: 앞 · 지금 영점 같음 · 없는 값 0x8000 · 흔들림 없음 255", eb[8] == 0xFF && eb[9] == 0xCE && eb[10] == 0xFF && eb[11] == 0xCE &&
+                                                                           eb[12] == 4 && eb[13] == 1 && eb[14] == 0x80 && eb[16] == 0x80 &&
+                                                                           eb[18] == 0xFF && eb[19] == 3);
+        report_ev_zero(&x, 1u, 0.0, 0.0, REPORT_ZERO_M_SDP, REPORT_ZERO_R_SPREAD, 0.0, 0.0, 99.0, REPORT_ZERO_BY_BUTTON);
+        ok("흔들림 25.4 Pa 넘으면 254", x.ext[10] == 254u);
+        report_ev_cal(&x, 1794819600u, 0x1803u, 1u, 2u, 0.97739f, 0.95f);
+        x.seq = 0x0133;
+        /* 바뀐 칸 18 03 · 가장 낮은 칸 1 · LTE 2 · 0.97739f = 3F 7A 36 3B · 0.95f = 3F 73 33 33 */
+        const uint8_t xw11[20] = {1, 11, 0x01, 0x33, 0x6A, 0xFA, 0xC6, 0x10, 0x18, 0x03, 1, 2, 0x3F, 0x7A, 0x36, 0x3B, 0x3F, 0x73, 0x33, 0x33};
+        report_event_encode(&x, eb);
+        ok("교정값 바뀜(종류 11): 바이트 배치", memcmp(eb, xw11, 20) == 0 && report_event_decode(eb, 20, &d) && d.kind == 11u && d.dur_s == 0u);
+        report_ev_cal(&x, 1u, 0u, 0u, 1u, 1.0f, 2.0f);
+        ok("바뀐 칸이 없으면 앞 · 새 값 FFFFFFFF", x.ext[4] == 0xFF && x.ext[7] == 0xFF && x.ext[8] == 0xFF && x.ext[11] == 0xFF && x.ext[2] == 0);
+        /* 12/17 둘째 묶음: 종류 12 시계 맞춤 · 13 켜짐 · 14 LTE 연결 요약 (report.h 표) */
+        report_ev_clock(&x, 946685100u, 1794819600u, true, REPORT_CLOCK_LTE);
+        x.seq = 0x0134;
+        /* 앞 946685100 = 38 6D 44 AC · 새 1794819600 = 6A FA C6 10 (시작도 새 시각) · 안 맞춘 시계 01 · LTE 02 */
+        const uint8_t xw12[20] = {1, 12, 0x01, 0x34, 0x6A, 0xFA, 0xC6, 0x10, 0x38, 0x6D, 0x44, 0xAC, 0x6A, 0xFA, 0xC6, 0x10, 1, 2, 0xFF, 0xFF};
+        report_event_encode(&x, eb);
+        ok("시계 맞춤(종류 12): 바이트 배치 · 시작 = 새 시각 · 길이 0 · 부피 NAN", memcmp(eb, xw12, 20) == 0 && report_event_decode(eb, 20, &d) &&
+                                                                              d.kind == 12u && d.start_s == 1794819600u && d.dur_s == 0u &&
+                                                                              isnan(d.nm3) && memcmp(d.ext, &xw12[8], 12) == 0);
+        report_ev_clock(&x, 1794819637u, 1794819600u, false, REPORT_CLOCK_LORA);
+        ok("시계 맞춤: 뒤로 37 s · 맞춘 시계였음 · LoRa", x.ext[3] == 0x35 && x.ext[7] == 0x10 && x.ext[8] == 0u && x.ext[9] == 1u && x.start_s == 1794819600u);
+        report_ev_boot(&x, 1794819600u, 2u, 2u, 0u, 2u, REPORT_BOOT_F_MARK | REPORT_BOOT_F_COUNTED, 1u, 0u, 0x6941F2A0u);
+        x.seq = 0x0135;
+        /* 까닭 워치독 2 · 켠 까닭 2 → 22 · 코드 0 · 이어서 2 · 표시 03 + 이어서 1 → 13 · 주소 0 · 판 69 41 F2 A0 */
+        const uint8_t xw13[20] = {1, 13, 0x01, 0x35, 0x6A, 0xFA, 0xC6, 0x10, 0x22, 0x00, 0x02, 0x13, 0, 0, 0, 0, 0x69, 0x41, 0xF2, 0xA0};
+        report_event_encode(&x, eb);
+        ok("켜짐(종류 13): 바이트 배치", memcmp(eb, xw13, 20) == 0 && report_event_decode(eb, 20, &d) && d.kind == 13u && d.dur_s == 0u &&
+                                        memcmp(d.ext, &xw13[8], 12) == 0);
+        report_ev_boot(&x, 1u, REPORT_BOOT_PERIODIC, 3u, 2u, 300u, REPORT_BOOT_F_RING_DEAD, 99u, 0x0800C1A4u, 0xFFFFFFFFu);
+        ok("켜짐 주기: 까닭 6 + 켠 까닭 3 = 0x36 · 이어진 수 255 · 표식 이어진 수 15 로 자름 · 주소", x.ext[0] == 0x36 && x.ext[1] == 2u &&
+           x.ext[2] == 255u && x.ext[3] == 0xF4 && x.ext[4] == 0x08 && x.ext[5] == 0x00 && x.ext[6] == 0xC1 && x.ext[7] == 0xA4 && x.ext[11] == 0xFF);
+        report_ev_lte(&x, 1794819600u, 5u, 5u, 3u, REPORT_LTE_F_BACKOFF | REPORT_LTE_F_UDP, 0u, 9u, 3u, 17u, 1140u);
+        x.seq = 0x0136;
+        /* 실패 5 = 00 05 · 이어서 5 · 단계 3 + 20 + 40 = 63 · 결과 0 · 데이터 9 · 오류 00 03 · 신호 17 = 11 · FF · 1140 s = 04 74 */
+        const uint8_t xw14[20] = {1, 14, 0x01, 0x36, 0x6A, 0xFA, 0xC6, 0x10, 0x00, 0x05, 0x05, 0x63, 0x00, 0x09, 0x00, 0x03, 0x11, 0xFF, 0x04, 0x74};
+        report_event_encode(&x, eb);
+        ok("LTE 연결 요약(종류 14): 바이트 배치", memcmp(eb, xw14, 20) == 0 && report_event_decode(eb, 20, &d) && d.kind == 14u && d.dur_s == 0u &&
+                                                 memcmp(d.ext, &xw14[8], 12) == 0);
+        report_ev_lte(&x, 1u, 70000u, 300u, 0u, REPORT_LTE_F_PERIODIC, REPORT_LTE_NONE, REPORT_LTE_NONE, 0xFFFFu, 99u, 70000u);
+        ok("LTE 연결 요약: 실패 수 · 켜 둔 초 65535 · 이어진 수 255 로 자름 · 실패 없음 FF", x.ext[0] == 0xFF && x.ext[1] == 0xFF && x.ext[2] == 255u &&
+           x.ext[3] == 0x10 && x.ext[4] == 0xFF && x.ext[5] == 0xFF && x.ext[6] == 0xFF && x.ext[8] == 99u && x.ext[10] == 0xFF && x.ext[11] == 0xFF);
         uint16_t sq;
         ok("1분 보고로 보지 않음 (순번 엿보기 · 다시 보냄 비트 안 됨)", !report_peek_seq(want, 20, &sq) &&
                                                                       !report_set_resent(bad, 20));
@@ -289,8 +360,8 @@ int main(int argc, char **argv)
                         cv[k].leaks);
             }
             /* 이벤트 기록 — 배터리 없음 의심 · 돌아옴 (12/2): 16진|종류|순번|시작|길이|표준 원값|실제 원값 */
-            const report_event_t ev[2] = {{REPORT_EV_BATT_GONE, 300u, 1794819600u, 1200u, NAN, NAN, {0, 0, 0}, 0},
-                                          {REPORT_EV_BATT_BACK, 301u, 1794819600u, 4260u, NAN, NAN, {0, 0, 0}, 0}};
+            const report_event_t ev[2] = {{REPORT_EV_BATT_GONE, 300u, 1794819600u, 1200u, NAN, NAN, {0, 0, 0}, 0, {0}},
+                                          {REPORT_EV_BATT_BACK, 301u, 1794819600u, 4260u, NAN, NAN, {0, 0, 0}, 0, {0}}};
             for (int k = 0; k < 2; k++) {
                 uint8_t evb[REPORT_EVENT_LEN];
                 report_event_encode(&ev[k], evb);
@@ -300,6 +371,105 @@ int main(int argc, char **argv)
                 }
                 fprintf(vf, "|%u|%u|%lu|%lu|%lu|%lu\n", (unsigned)ev[k].kind, (unsigned)ev[k].seq, (unsigned long)ev[k].start_s,
                         (unsigned long)ev[k].dur_s, (unsigned long)REPORT_EV_NONE32, (unsigned long)REPORT_EV_NONE32);
+            }
+            /* 12/17 종류 8–11 — 줄 머리 S(센서 상태) · Z(영점) · L(교정값 바뀜), 값은 C 에 넣은 그대로 (없음 = nan) */
+            {
+                uint8_t evb[REPORT_EVENT_LEN];
+                report_event_t x;
+                const struct { uint8_t kind; uint32_t dur; double h, d; uint8_t info, phase; } sv[4] = {
+                    {REPORT_EV_SENS_MISMATCH, 0u, 40.0, 30.0, 3u, REPORT_SENS_ONSET},
+                    {REPORT_EV_SENS_MISMATCH, 7380u, -1.25, 3.5, 1u, REPORT_SENS_END},
+                    {REPORT_EV_SENS_BAD, 3600u, NAN, NAN, 0x05u, REPORT_SENS_ONGOING},
+                    {REPORT_EV_SENS_BAD, 180u, 990.0, -495.5, 0x0Au, REPORT_SENS_END}};
+                for (int k = 0; k < 4; k++) {
+                    report_ev_sens(&x, sv[k].kind, 1794819600u + (uint32_t)k, sv[k].dur, sv[k].h, sv[k].d, sv[k].info, sv[k].phase);
+                    x.seq = (uint16_t)(400u + (unsigned)k);
+                    report_event_encode(&x, evb);
+                    fprintf(vf, "S:");
+                    for (size_t i = 0; i < REPORT_EVENT_LEN; i++) {
+                        fprintf(vf, "%02x", evb[i]);
+                    }
+                    fprintf(vf, "|%u|%u|%lu|%lu|%.9g|%.9g|%u|%u\n", (unsigned)sv[k].kind, (unsigned)x.seq, (unsigned long)x.start_s,
+                            (unsigned long)sv[k].dur, sv[k].h, sv[k].d, (unsigned)sv[k].info, (unsigned)sv[k].phase);
+                }
+                const struct { double o, n; uint8_t m, r; double sdp, meas, spread; uint8_t by; } zv[3] = {
+                    {NAN, 1.23, REPORT_ZERO_M_SDP, REPORT_ZERO_R_OK, -0.2, 1.23, 0.5, REPORT_ZERO_BY_BOOT},
+                    {1.23, 1.23, REPORT_ZERO_M_REMOTE, REPORT_ZERO_R_FLOW, 12.5, -3.75, 4.2, REPORT_ZERO_BY_REMOTE},
+                    {-0.4, 7.01, REPORT_ZERO_M_BUTTON, REPORT_ZERO_R_OK, NAN, 7.01, NAN, REPORT_ZERO_BY_BUTTON}};
+                for (int k = 0; k < 3; k++) {
+                    report_ev_zero(&x, 1794819700u + (uint32_t)k, zv[k].o, zv[k].n, zv[k].m, zv[k].r, zv[k].sdp, zv[k].meas, zv[k].spread, zv[k].by);
+                    x.seq = (uint16_t)(410u + (unsigned)k);
+                    report_event_encode(&x, evb);
+                    fprintf(vf, "Z:");
+                    for (size_t i = 0; i < REPORT_EVENT_LEN; i++) {
+                        fprintf(vf, "%02x", evb[i]);
+                    }
+                    fprintf(vf, "|%u|%lu|%.9g|%.9g|%u|%u|%.9g|%.9g|%.9g|%u\n", (unsigned)x.seq, (unsigned long)x.start_s, zv[k].o, zv[k].n,
+                            (unsigned)zv[k].m, (unsigned)zv[k].r, zv[k].sdp, zv[k].meas, zv[k].spread, (unsigned)zv[k].by);
+                }
+                const struct { uint16_t ch; uint8_t f, via; float o, n; } lv[2] = {{0x0803u, 1u, 1u, 0.97739f, 0.95f}, {0u, 0u, 2u, 0.0f, 0.0f}};
+                for (int k = 0; k < 2; k++) {
+                    report_ev_cal(&x, 1794819800u + (uint32_t)k, lv[k].ch, lv[k].f, lv[k].via, lv[k].o, lv[k].n);
+                    x.seq = (uint16_t)(420u + (unsigned)k);
+                    report_event_encode(&x, evb);
+                    fprintf(vf, "L:");
+                    for (size_t i = 0; i < REPORT_EVENT_LEN; i++) {
+                        fprintf(vf, "%02x", evb[i]);
+                    }
+                    fprintf(vf, "|%u|%lu|%u|%u|%u|%.9g|%.9g\n", (unsigned)x.seq, (unsigned long)x.start_s, (unsigned)lv[k].ch, (unsigned)lv[k].f,
+                            (unsigned)lv[k].via, lv[k].f != 0u ? (double)lv[k].o : NAN, lv[k].f != 0u ? (double)lv[k].n : NAN);
+                }
+                /* 12/17 종류 12–14 — 줄 머리 T(시계 맞춤) · B(켜짐) · N(LTE 연결 요약), 정수 값은 C 에 넣은 그대로 */
+                const struct { uint32_t o, n; bool un; uint8_t via; } tv[3] = {{946684805u, 1794819600u, true, REPORT_CLOCK_LTE},
+                                                                               {1794819605u, 1794819600u, false, REPORT_CLOCK_LORA},
+                                                                               {1794816000u, 1794819600u, false, REPORT_CLOCK_LTE}};
+                for (int k = 0; k < 3; k++) {
+                    report_ev_clock(&x, tv[k].o, tv[k].n, tv[k].un, tv[k].via);
+                    x.seq = (uint16_t)(430u + (unsigned)k);
+                    report_event_encode(&x, evb);
+                    fprintf(vf, "T:");
+                    for (size_t i = 0; i < REPORT_EVENT_LEN; i++) {
+                        fprintf(vf, "%02x", evb[i]);
+                    }
+                    fprintf(vf, "|%u|%lu|%lu|%u|%u\n", (unsigned)x.seq, (unsigned long)tv[k].o, (unsigned long)tv[k].n, (unsigned)tv[k].un,
+                            (unsigned)tv[k].via);
+                }
+                const struct { uint8_t reason, cause, code; uint32_t streak; uint8_t fl, run; uint32_t pc, fw; } bv[4] = {
+                    {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x6941F2A0u},
+                    {3u, 3u, 2u, 3u, REPORT_BOOT_F_MARK | REPORT_BOOT_F_COUNTED | REPORT_BOOT_F_TRIAL, 2u, 0x0800C1A5u, 0x6941F2A0u},
+                    {REPORT_BOOT_PERIODIC, 2u, 0u, 1u, REPORT_BOOT_F_RING_DEAD, 0u, 0u, 0xFFFFFFFEu},
+                    {1u, 1u, 0u, 400u, REPORT_BOOT_F_MARK, 20u, 0u, 0u}};
+                for (int k = 0; k < 4; k++) {
+                    report_ev_boot(&x, 1794819900u + (uint32_t)k, bv[k].reason, bv[k].cause, bv[k].code, bv[k].streak, bv[k].fl, bv[k].run,
+                                   bv[k].pc, bv[k].fw);
+                    x.seq = (uint16_t)(440u + (unsigned)k);
+                    report_event_encode(&x, evb);
+                    fprintf(vf, "B:");
+                    for (size_t i = 0; i < REPORT_EVENT_LEN; i++) {
+                        fprintf(vf, "%02x", evb[i]);
+                    }
+                    fprintf(vf, "|%u|%lu|%u|%u|%u|%lu|%u|%u|%lu|%lu\n", (unsigned)x.seq, (unsigned long)x.start_s, (unsigned)bv[k].reason,
+                            (unsigned)bv[k].cause, (unsigned)bv[k].code, (unsigned long)bv[k].streak, (unsigned)bv[k].fl, (unsigned)bv[k].run,
+                            (unsigned long)bv[k].pc, (unsigned long)bv[k].fw);
+                }
+                const struct { uint32_t fails, streak; uint8_t step, fl, code, data; uint16_t err; uint8_t csq; uint32_t on; } nv[4] = {
+                    {3u, 3u, 2u, REPORT_LTE_F_BACKOFF | REPORT_LTE_F_UDP, 5u, 0u, 15u, 99u, 600u},
+                    {0u, 0u, 0u, REPORT_LTE_F_PERIODIC | REPORT_LTE_F_UDP, REPORT_LTE_NONE, REPORT_LTE_NONE, 0xFFFFu, 21u, 2890u},
+                    {1u, 7u, 3u, REPORT_LTE_F_BACKOFF, REPORT_LTE_CODE_MARK, 0u, 0u, 12u, 70000u},
+                    {70000u, 255u, 3u, 0u, 0u, 8u, 579u, 31u, 65535u}};
+                for (int k = 0; k < 4; k++) {
+                    report_ev_lte(&x, 1794820000u + (uint32_t)k, nv[k].fails, nv[k].streak, nv[k].step, nv[k].fl, nv[k].code, nv[k].data,
+                                  nv[k].err, nv[k].csq, nv[k].on);
+                    x.seq = (uint16_t)(450u + (unsigned)k);
+                    report_event_encode(&x, evb);
+                    fprintf(vf, "N:");
+                    for (size_t i = 0; i < REPORT_EVENT_LEN; i++) {
+                        fprintf(vf, "%02x", evb[i]);
+                    }
+                    fprintf(vf, "|%u|%lu|%lu|%lu|%u|%u|%u|%u|%u|%u|%lu\n", (unsigned)x.seq, (unsigned long)x.start_s, (unsigned long)nv[k].fails,
+                            (unsigned long)nv[k].streak, (unsigned)nv[k].step, (unsigned)nv[k].fl, (unsigned)nv[k].code, (unsigned)nv[k].data,
+                            (unsigned)nv[k].err, (unsigned)nv[k].csq, (unsigned long)nv[k].on);
+                }
             }
             fclose(vf);
         }

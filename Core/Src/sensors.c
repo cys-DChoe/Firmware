@@ -87,7 +87,7 @@ void sensors_read(sensors_t *s, sensors_result_t *r)
     /* 정압 측정을 먼저 시작해 두고(5 ms) 그동안 차압을 읽음 */
     r->e_pg = abp2_start(s->bus_pg);
 
-    hsc_reading_t h;
+    hsc_reading_t h = {0};              /* 못 읽으면 0 (12/17: 그래도 SDP810 값으로 계산하므로 쓰레기 값이 안 실리게) */
     r->e_dp = hsc_read(s->bus_dp, &s->hsc, &h);
     r->sample.dp_raw_pa = h.p_pa;
     r->t_hsc_c = h.t_c;
@@ -171,7 +171,9 @@ void sensors_read(sensors_t *s, sensors_result_t *r)
         r->sample.pg_pa = clamp(a.p_pa, s->abp2.p_min_pa, s->abp2.p_max_pa);
         r->clipped = true;
     }
-    /* 차압 · 정압이 정상(또는 이전 값 · 끝값)일 때 사용량 계산에 넣음. 센서 오류 · 응답 없음만 버림 */
-    r->usable = (r->e_dp == SENS_OK || r->e_dp == SENS_STALE || r->e_dp == SENS_E_RANGE) &&
-                (r->e_pg == SENS_OK || r->e_pg == SENS_E_RANGE);
+    /* 차압 · 정압이 정상(또는 이전 값 · 끝값)일 때 사용량 계산에 넣음. 센서 오류 · 응답 없음만 버림.
+     * 12/17 유섭님(두 차압 센서가 서로 대신): HSC 를 못 읽어도 SDP810 값이 있으면 넣음 — 계산 모듈이 dp_bad 를 보고 SDP810 으로 계량 */
+    const bool hsc_ok = r->e_dp == SENS_OK || r->e_dp == SENS_STALE || r->e_dp == SENS_E_RANGE;
+    r->sample.dp_bad = !hsc_ok;
+    r->usable = (hsc_ok || r->sample.dp2_ok) && (r->e_pg == SENS_OK || r->e_pg == SENS_E_RANGE);
 }

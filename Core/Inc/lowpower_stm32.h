@@ -19,5 +19,6 @@ lp_wake_t lp_sleep_ms(uint32_t ms);               /* ms 동안 Stop (최대 32 s
 lp_wake_t lp_nap_ms(uint32_t ms);
 uint32_t lp_time_unix(void);
 uint32_t lp_time_ms(void);                        /* RTC 시각을 ms 로 (32비트라 49일마다 돌아감 — 차이로만 씀, 눈금 약 4 ms) */
+uint32_t lp_subsec_ms(void);                      /* RTC 의 초 아래 ms (0–999, 눈금 약 4 ms) — 1 s 주기를 초 경계에 맞출 때 (lowpower.h lp_align_1s) */
 HAL_StatusTypeDef lp_set_time_unix(uint32_t t);   /* LoRa 망 시각 등으로 맞출 때 */
 extern RTC_HandleTypeDef g_rtc;

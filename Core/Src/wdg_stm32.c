@@ -97,6 +97,18 @@ void wdg_healthy(void)
     TAMP->BKP2R = 0u;
 }
 
+uint32_t wdg_keep_get(void)
+{
+    bkp_access();
+    return TAMP->BKP7R;
+}
+
+void wdg_keep_set(uint32_t v)
+{
+    bkp_access();
+    TAMP->BKP7R = v;
+}
+
 void wdg_fault(uint32_t code, uint32_t info, uint32_t cfsr)
 {
     __disable_irq();

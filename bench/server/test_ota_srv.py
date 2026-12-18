@@ -9,10 +9,12 @@ lora_rx.py · ota_srv.py · report_decode.py 를 임시 폴더로 복사해 거�
 """
 import base64
 import binascii
+import contextlib
 import glob
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 import re
@@ -60,7 +62,8 @@ def _load(name):
 
 ota_srv = _load("ota_srv")
 lora_rx = _load("lora_rx")
-lora_rx.TIME_LINE_DAY_MS = 10 ** 15   # 시각 줄 "T,…"(12/15)은 test_time.py 에서 — 여기 대답 비교엔 안 끼게
+lora_rx.TIME_LINE_HOUR_MS = 10 ** 15   # 시각 줄 "T,…"(12/15)은 test_time.py 에서 — 여기 대답 비교엔 안 끼게
+lora_rx._lte_known = lambda eui: True   # HTTPS 길 '아는 기기만'(12/17)은 test_admit.py 에서 — 여기 시험 기기는 다 아는 것으로
 assert os.path.dirname(os.path.abspath(lora_rx.__file__)) == SRV and lora_rx.ota_srv is ota_srv
 assert lora_rx.OTA_DIR == OTA_DIR and os.path.dirname(lora_rx.TOKEN_FILE) == SRV
 lora_rx.ACK_HOLD_MS = 0   # 처음 보는 기기에도 A 를 바로 (12/1 검수 c-1 의 3시간 기다림은 test_ack.py 에서 봄)
@@ -69,6 +72,8 @@ VER = 0x1A2B3C4D
 BOARD = 2
 EUI = "70b3d57ed0061234"
 EUI2 = "70b3d57ed0065678"
+EUI3 = "70b3d57ed006abcd"               # HTTP 시험의 기기
+EUI_NO = "70b3d57ed0069999"             # 가짜 프로그램에 DevEUI 가 안 든 기기 (12/17 — 그 기기용 파일만 알림)
 T0 = 1_800_000_000_000
 S = 1000
 MIN = 60 * S
@@ -88,8 +93,9 @@ def pack(*args, ok=True):
     return r
 
 
-def fake_bin(n, tag=b"GMFWVER:1A2B3C4D"):
-    """아무 값으로 채운 가짜 프로그램 (늘 같은 값) — 가운데에 판 번호 표"""
+def fake_bin(n, tag=b"GMFWVER:1A2B3C4D", euis=(EUI, EUI2, EUI3)):
+    """아무 값으로 채운 가짜 프로그램 (늘 같은 값) — 가운데에 판 번호 표 · 시험 기기들의 DevEUI 8 바이트 (12/17: 수신기 · 묶는 도구가
+    '그 기기용 파일인가'를 DevEUI 로 봄. 진짜 펌웨어엔 한 기기 것만 들어 있음 — 여기선 흐름 시험이 한 파일을 여러 기기에 쓰려고 셋을 넣음)"""
     out = b""
     i = 0
     while len(out) < n:
@@ -98,6 +104,8 @@ def fake_bin(n, tag=b"GMFWVER:1A2B3C4D"):
     out = bytearray(out[:n])
     if tag:
         out[100:100 + len(tag)] = tag
+    for k, e in enumerate(euis):
+        out[200 + 8 * k:208 + 8 * k] = bytes.fromhex(e)
     return bytes(out)
 
 
@@ -212,9 +220,9 @@ def test_pack():
     fw = os.path.join(WORK, "fw.bin")
     with open(fw, "wb") as f:
         f.write(raw)
-    r = pack("--bin", fw, "--board", str(BOARD), "--out", OTA_DIR)
+    r = pack("--bin", fw, "--board", str(BOARD), "--out", OTA_DIR, "--eui", EUI)
     out = r.stdout.decode()
-    name = "gasmeter_pcb3_2-1A2B3C4D.ota"
+    name = "gasmeter_pcb3_2-1A2B3C4D-1234.ota"               # 12/17: 이름 끝에 그 기기 DevEUI 끝 4글자
     path = os.path.join(OTA_DIR, name)
     ota = open(path, "rb").read()
     assert os.listdir(OTA_DIR) == [name]                     # 임시 파일을 안 남김
@@ -224,7 +232,7 @@ def test_pack():
     assert ota[n:n + 16] == b"GMOT" + struct.pack(">IIBBH", VER, n, BOARD, 1, 0)
     inf = ota_srv.info(ota)
     assert inf == {"ver": VER, "board": BOARD, "size": len(ota), "lines": len(ota) // 48, "sha256": hashlib.sha256(ota[:n + 16]).hexdigest()}
-    for want in (str(len(ota)), "%d줄" % inf["lines"], "1A2B3C4D", inf["sha256"]):
+    for want in (str(len(ota)), "%d줄" % inf["lines"], "1A2B3C4D", inf["sha256"], f"DevEUI {EUI} 확인함 (bin 안에 1번)", f'{{"{EUI}": "{name}"}}'):
         assert want in out, (want, out)
     # 서명: 도구와 따로, openssl 이 직접 해시해서 검사
     pub = sh(["openssl", "pkey", "-in", KEY, "-pubout"]).stdout
@@ -248,35 +256,36 @@ def test_pack():
     out2 = os.path.join(WORK, "out2")
     with open(os.path.join(WORK, "notag.bin"), "wb") as f:
         f.write(fake_bin(3000, tag=None))
-    r = pack("--bin", os.path.join(WORK, "notag.bin"), "--board", "3", "--out", out2, ok=False)
+    r = pack("--bin", os.path.join(WORK, "notag.bin"), "--board", "3", "--out", out2, "--eui", EUI, ok=False)
     assert r.returncode == 1 and "GMFWVER" in r.stderr.decode() and not os.path.exists(out2)
-    pack("--bin", os.path.join(WORK, "notag.bin"), "--board", "3", "--out", out2, "--ver", "00c0ffee")
-    o3 = open(os.path.join(out2, "gasmeter_pcb3_3-00C0FFEE.ota"), "rb").read()
+    pack("--bin", os.path.join(WORK, "notag.bin"), "--board", "3", "--out", out2, "--ver", "00c0ffee", "--eui", EUI2.upper())   # 대문자도 받음
+    o3 = open(os.path.join(out2, "gasmeter_pcb3_3-00C0FFEE-5678.ota"), "rb").read()   # 이름의 DevEUI 끝 4글자는 소문자
     assert ota_srv.info(o3)["ver"] == 0xC0FFEE and ota_srv.info(o3)["board"] == 3 and openssl_verify(o3, pub)
-    r = pack("--bin", fw, "--board", "2", "--out", out2, "--ver", "00000002")
-    assert "주의" in r.stderr.decode() and os.path.exists(os.path.join(out2, "gasmeter_pcb3_2-00000002.ota"))
+    r = pack("--bin", fw, "--board", "2", "--out", out2, "--ver", "00000002", "--eui", EUI)
+    assert "주의" in r.stderr.decode() and os.path.exists(os.path.join(out2, "gasmeter_pcb3_2-00000002-1234.ota"))
     # 다른 보드 이름의 파일 · 없는 키 · 너무 큰 bin 은 거절
     shutil.copy(fw, os.path.join(WORK, "gasmeter_pcb3_3.bin"))
-    assert pack("--bin", os.path.join(WORK, "gasmeter_pcb3_3.bin"), "--board", "2", "--out", out2, ok=False).returncode == 1
-    r = sh([sys.executable, "-B", PACK, "--key", os.path.join(WORK, "nokey.pem"), "--pubkey-out", PUBH, "--bin", fw, "--board", "2", "--out", out2], ok=False)
+    assert pack("--bin", os.path.join(WORK, "gasmeter_pcb3_3.bin"), "--board", "2", "--out", out2, "--eui", EUI, ok=False).returncode == 1
+    r = sh([sys.executable, "-B", PACK, "--key", os.path.join(WORK, "nokey.pem"), "--pubkey-out", PUBH, "--bin", fw, "--board", "2", "--out", out2,
+            "--eui", EUI], ok=False)
     assert r.returncode == 1 and not os.path.exists(os.path.join(WORK, "nokey.pem"))
     with open(os.path.join(WORK, "big.bin"), "wb") as f:
         f.write(fake_bin(ota_srv.MAX_SIZE))
-    assert pack("--bin", os.path.join(WORK, "big.bin"), "--board", "2", "--out", out2, ok=False).returncode == 1
+    assert pack("--bin", os.path.join(WORK, "big.bin"), "--board", "2", "--out", out2, "--eui", EUI, ok=False).returncode == 1
     # 가장 큰 것(448 KB 꽉 참)은 됨
     with open(os.path.join(WORK, "max.bin"), "wb") as f:
         f.write(fake_bin(ota_srv.MAX_SIZE - 80 - 40, tag=b"GMFWVER:0000BEEF"))
-    pack("--bin", os.path.join(WORK, "max.bin"), "--board", "2", "--out", out2)
-    assert os.path.getsize(os.path.join(out2, "gasmeter_pcb3_2-0000BEEF.ota")) <= ota_srv.MAX_SIZE
+    pack("--bin", os.path.join(WORK, "max.bin"), "--board", "2", "--out", out2, "--eui", EUI)
+    assert os.path.getsize(os.path.join(out2, "gasmeter_pcb3_2-0000BEEF-1234.ota")) <= ota_srv.MAX_SIZE
     # ELF 길 (도구가 있을 때만): bin 을 ELF 로 싸서 넣으면 같은 파일이 나와야 함 (ECDSA 서명은 매번 달라 서명 앞까지만 견줌)
     oc = shutil.which("arm-none-eabi-objcopy") or next(iter(sorted(glob.glob(os.path.expanduser("~/toolchains/*/bin/arm-none-eabi-objcopy")))), None)
     if oc:
         elf = os.path.join(WORK, "gasmeter_pcb3_2.elf")
         sh([oc, "-I", "binary", "-O", "elf32-littlearm", fw, elf])
         # 12/3 검수 7번: 이 bin 엔 공개 키가 없음(OTA 끈 판과 같음) → ELF 는 거절, --allow-no-ota 면 묶음
-        r = pack("--elf", elf, "--board", "2", "--out", os.path.join(WORK, "out_elf"), ok=False)
+        r = pack("--elf", elf, "--board", "2", "--out", os.path.join(WORK, "out_elf"), "--eui", EUI, ok=False)
         assert r.returncode == 1 and "공개 키가 없음" in r.stderr.decode() and not os.path.exists(os.path.join(WORK, "out_elf", name))
-        pack("--elf", elf, "--board", "2", "--out", os.path.join(WORK, "out_elf"), "--allow-no-ota")
+        pack("--elf", elf, "--board", "2", "--out", os.path.join(WORK, "out_elf"), "--allow-no-ota", "--eui", EUI)
         e = open(os.path.join(WORK, "out_elf", name), "rb").read()
         assert e[:-64] == ota[:-64] and openssl_verify(e, pub)
         # 공개 키(X · Y)가 들어 있는 판은 그대로 묶음
@@ -288,11 +297,143 @@ def test_pack():
             f.write(raw[:1000] + xy + raw[1000 + len(xy):])
         elfk = os.path.join(WORK, "gasmeter_pcb3_2_k.elf")
         sh([oc, "-I", "binary", "-O", "elf32-littlearm", fwk, elfk])
-        r = pack("--elf", elfk, "--board", "2", "--out", os.path.join(WORK, "out_elfk"))
+        r = pack("--elf", elfk, "--board", "2", "--out", os.path.join(WORK, "out_elfk"), "--eui", EUI)
         assert "공개 키가 없음" not in r.stderr.decode() and os.path.exists(os.path.join(WORK, "out_elfk", name))
+        # ELF 길도 다른 기기 DevEUI 면 안 묶음 (12/17)
+        r = pack("--elf", elfk, "--board", "2", "--out", os.path.join(WORK, "out_elfn"), "--eui", EUI_NO, ok=False)
+        assert r.returncode == 1 and EUI_NO in r.stderr.decode() and not os.path.exists(os.path.join(WORK, "out_elfn"))
     else:
         print("  (arm-none-eabi-objcopy 가 없어 ELF 길은 건너뜀)")
     return name, ota
+
+
+def test_pack_eui():
+    """묶는 도구의 기기 확인 (12/17): --eui 가 꼭 있어야 하고, bin 안에 그 DevEUI 8 바이트가 없으면 안 묶음. 시험용만 --no-eui-check"""
+    fw = os.path.join(WORK, "fw.bin")                        # EUI · EUI2 · EUI3 가 든 가짜 프로그램 (test_pack 이 만듦)
+    out = os.path.join(WORK, "out_eui")
+    made = os.path.join(out, "gasmeter_pcb3_2-1A2B3C4D.ota")   # --no-eui-check 시험용 파일만 옛 이름 (기기 표시 없음)
+    made2 = os.path.join(out, "gasmeter_pcb3_2-1A2B3C4D-5678.ota")
+    base = ("--bin", fw, "--board", "2", "--out", out)
+    r = pack(*base, ok=False)                                # 둘 다 없음 → 안 묶음
+    assert r.returncode == 2 and "--eui" in r.stderr.decode() and "--no-eui-check" in r.stderr.decode() and not os.path.exists(out)
+    r = pack(*base, "--eui", EUI_NO, ok=False)               # 다른 기기용 펌웨어
+    err = r.stderr.decode()
+    assert r.returncode == 1 and f"DevEUI {EUI_NO} 8 바이트가 없음" in err and not os.path.exists(out), err
+    for bad in ("70b3d57ed006123", EUI + "00", "70b3d57ed006123g", ""):
+        assert pack(*base, "--eui", bad, ok=False).returncode == 2 and not os.path.exists(out), bad
+    assert pack(*base, "--eui", EUI, "--no-eui-check", ok=False).returncode == 2 and not os.path.exists(out)   # 둘은 하나만
+    # 거꾸로 든 것 · 글자로 든 것은 '들어 있음'이 아님 (펌웨어엔 16진 글자 차례 그대로 8 바이트로 들어감)
+    odd = os.path.join(WORK, "odd.bin")
+    with open(odd, "wb") as f:
+        f.write(fake_bin(4000, euis=()) + bytes.fromhex(EUI)[::-1] + EUI.encode() + EUI.upper().encode() + bytes.fromhex(EUI)[:7])
+    assert pack("--bin", odd, "--board", "2", "--out", out, "--eui", EUI, ok=False).returncode == 1 and not os.path.exists(out)
+    # 시험용: 확인 없이 묶음 (주의를 찍고, 무엇을 확인했는지 거짓으로 안 찍음)
+    r = pack("--bin", odd, "--board", "2", "--out", out, "--no-eui-check")
+    assert "--no-eui-check" in r.stderr.decode() and "확인 안 함" in r.stdout.decode() and "확인함" not in r.stdout.decode()
+    assert os.path.exists(made) and "<DevEUI 소문자>" in r.stdout.decode()
+    os.remove(made)
+    # 여러 번 들어 있어도 됨 · 몇 번인지 찍음
+    two = os.path.join(WORK, "two.bin")
+    with open(two, "wb") as f:
+        f.write(fake_bin(4000, euis=(EUI2,)) + bytes.fromhex(EUI2))
+    r = pack("--bin", two, "--board", "2", "--out", out, "--eui", EUI2)
+    assert f"DevEUI {EUI2} 확인함 (bin 안에 2번)" in r.stdout.decode() and os.path.exists(made2) and not os.path.exists(made)
+    assert pack("--bin", two, "--board", "2", "--out", os.path.join(WORK, "out_eui2"), "--eui", EUI, ok=False).returncode == 1
+
+
+def test_offer_eui(name, ota):
+    """수신기의 기기 확인 (12/17): 파일의 프로그램 부분에 그 기기 DevEUI 가 없으면 알리지도 줄을 주지도 않음 · (기기, 파일)마다 로그 한 줄"""
+    t = T0 + 30 * 24 * 60 * MIN
+    lora(t - MIN, EUI_NO, 9, "00")                           # 아는 기기 (LoRa 로 보고한 적 있음)
+    cmd = ota_srv.offer_line(VER, len(ota), BOARD)
+    assert bytes.fromhex(EUI) in ota and bytes.fromhex(EUI_NO) not in ota
+    set_offer({EUI: name, EUI_NO: name})                     # 같은 파일을 두 기기에 — 그 DevEUI 가 든 기기만 받음
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert lte(t, f"{EUI_NO},9,00") == (1, [])
+        assert lte(t + 1 * S, f"{EUI},9,00") == (1, [cmd])
+        assert lte(t + 2 * S, f"{EUI_NO},7,{up_req(VER, 0, 16)}") == (1, [])        # 줄을 달라고 해도 안 줌
+        for i in range(5):                                   # 보고가 이어져도 다시 안 알리고 로그도 다시 안 찍음
+            assert lte(t + (3 + i) * MIN, f"{EUI_NO},9,00") == (1, [])
+        assert lte(t + 9 * MIN, f"{EUI},9,00", f"{EUI_NO},9,00") == (2, [cmd])      # 한 POST 에 둘이어도 맞는 기기 것만
+    said = [x for x in buf.getvalue().splitlines() if "안 알림" in x]
+    assert len(said) == 1 and EUI_NO in said[0] and name in said[0] and "DevEUI" in said[0] and "--eui" in said[0], buf.getvalue()
+    assert "ota" not in lora_rx._devices[EUI_NO] and get_offer() == {EUI: name, EUI_NO: name}       # offer.json 은 그대로 (사람이 고침)
+    # offer.json 을 다시 써도(내용 같음) 로그는 그대로 한 줄 · 파일이 바뀌면(같은 이름) 다시 봄
+    t += 20 * MIN
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        set_offer({EUI_NO: name, EUI: name})
+        os.utime(os.path.join(OTA_DIR, "offer.json"), ns=(5, 5))
+        assert lte(t, f"{EUI_NO},9,00") == (1, [])
+    assert "안 알림" not in buf.getvalue(), buf.getvalue()
+    # DevEUI 가 서명 칸(꼬리)에만 있는 것은 '들어 있음'이 아님
+    t += 20 * MIN
+    raw = fake_bin(3000, tag=b"GMFWVER:0000A001", euis=())
+    sig_only = ota_srv.build(raw, 0xA001, 3, lambda h: bytes.fromhex(EUI_NO) * 8)
+    assert bytes.fromhex(EUI_NO) in sig_only and bytes.fromhex(EUI_NO) not in sig_only[:-ota_srv.TRAILER]
+    with open(os.path.join(OTA_DIR, "no.ota"), "wb") as f:
+        f.write(sig_only)
+    set_offer({EUI_NO: "no.ota"})
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert lte(t, f"{EUI_NO},9,00") == (1, [])
+        assert lte(t + 2 * MIN, f"{EUI_NO},9,00") == (1, [])
+    assert len([x for x in buf.getvalue().splitlines() if "안 알림" in x and "no.ota" in x]) == 1
+    # 그 기기용으로 다시 묶어 같은 이름으로 올리면 알림
+    good = ota_srv.build(fake_bin(3000, tag=b"GMFWVER:0000A001", euis=(EUI_NO,)), 0xA001, 3, lambda h: b"\x22" * 64)
+    with open(os.path.join(OTA_DIR, "no.ota"), "wb") as f:
+        f.write(good)
+    os.utime(os.path.join(OTA_DIR, "no.ota"), ns=(7, 7))
+    assert lte(t + 4 * MIN, f"{EUI_NO},9,00") == (1, [ota_srv.offer_line(0xA001, len(good), 3)])
+    n, rep = lte(t + 4 * MIN + S, f"{EUI_NO},7,{up_req(0xA001, 0, 2)}")
+    assert [check_f(x, good)[0] for x in rep] == [0, 1]
+    # 반대로: 알리던 파일이 다른 기기 것으로 바뀌면 그때부터 안 알리고 줄도 안 줌
+    with open(os.path.join(OTA_DIR, "no.ota"), "wb") as f:
+        f.write(sig_only)
+    os.utime(os.path.join(OTA_DIR, "no.ota"), ns=(9, 9))
+    assert lte(t + 10 * MIN, f"{EUI_NO},9,00", f"{EUI_NO},7,{up_req(0xA001, 2, 2)}") == (2, [])
+    os.remove(os.path.join(OTA_DIR, "no.ota"))
+    set_offer({})
+
+
+def test_names(name, ota):
+    """파일 이름 (12/17): 같은 판을 두 기기용으로 묶어도 서로 안 덮어씀 (이름 끝에 DevEUI 끝 4글자) · 옛 이름의 파일도 수신기가 전처럼 알리고 줄을 줌"""
+    out = os.path.join(WORK, "out_names")
+    fw, fw_b = os.path.join(WORK, "fw.bin"), os.path.join(WORK, "fw_b.bin")
+    raw_b = bytearray(open(fw, "rb").read())
+    raw_b[4000] ^= 0xFF                                      # 두 번째 기기용 빌드 — 그 기기의 키가 들어 내용이 다름
+    with open(fw_b, "wb") as f:
+        f.write(raw_b)
+    n1, n2, old = "gasmeter_pcb3_2-1A2B3C4D-1234.ota", "gasmeter_pcb3_2-1A2B3C4D-5678.ota", "gasmeter_pcb3_2-1A2B3C4D.ota"
+    r1 = pack("--bin", fw, "--board", "2", "--out", out, "--eui", EUI)
+    r2 = pack("--bin", fw_b, "--board", "2", "--out", out, "--eui", EUI2.upper())   # 대문자로 줘도 이름은 소문자
+    assert sorted(os.listdir(out)) == [n1, n2], os.listdir(out)             # 같은 판 · 두 기기 → 파일 둘
+    o1, o2 = (open(os.path.join(out, n), "rb").read() for n in (n1, n2))
+    assert o1[:5000] == open(fw, "rb").read() and o2[:5000] == bytes(raw_b) and o1[:5000] != o2[:5000]
+    assert f'{{"{EUI}": "{n1}"}}' in r1.stdout.decode() and f'{{"{EUI2}": "{n2}"}}' in r2.stdout.decode()   # offer.json 에 적을 줄
+    assert os.path.join(out, n1) in r1.stdout.decode() and os.path.join(out, n2) in r2.stdout.decode()
+    pack("--bin", fw, "--board", "2", "--out", out, "--eui", EUI)            # 다시 묶으면 제 파일만 바뀜
+    assert open(os.path.join(out, n2), "rb").read() == o2 and sorted(os.listdir(out)) == [n1, n2]
+    r3 = pack("--bin", fw, "--board", "2", "--out", out, "--no-eui-check")   # 기기 확인을 건너뛴 시험용 파일만 옛 이름
+    assert sorted(os.listdir(out)) == sorted([n1, n2, old]) and f'"{old}"' in r3.stdout.decode()
+    # 수신기: 12/17 앞에 묶어 둔 옛 이름의 파일도 offer.json 에 적힌 대로 알리고 줄을 줌 · 새 이름도
+    shutil.copy(os.path.join(OTA_DIR, name), os.path.join(OTA_DIR, old))
+    shutil.copy(os.path.join(out, n2), os.path.join(OTA_DIR, n2))
+    t = T0 + 60 * 24 * 60 * MIN
+    set_offer({EUI: old, EUI2: n2})
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert lte(t, f"{EUI},9,00") == (1, [ota_srv.offer_line(VER, len(ota), BOARD)])
+        n, rep = lte(t + 1 * S, f"{EUI},7,{up_req(VER, 0, 2)}")
+        assert n == 1 and [check_f(x, ota)[0] for x in rep] == [0, 1]
+        assert lte(t + 2 * S, f"{EUI2},9,00") == (1, [ota_srv.offer_line(VER, len(o2), BOARD)])
+        n, rep = lte(t + 3 * S, f"{EUI2},7,{up_req(VER, 100, 2)}")
+        assert n == 1 and [check_f(x, o2)[0] for x in rep] == [100, 101]
+    assert f"올려 둔 파일 {old}" in buf.getvalue() and f"올려 둔 파일 {n2}" in buf.getvalue() and "안 알림" not in buf.getvalue()
+    set_offer({})
+    for n in (old, n2):
+        os.remove(os.path.join(OTA_DIR, n))
 
 
 def test_lines(ota):
@@ -443,8 +584,8 @@ def test_flow(name, ota):
     assert lte(t + 34 * MIN, f"{EUI},9,00") == (1, [])
     # 파일을 바꿔 올리면(같은 이름 · 다른 내용) 새 내용으로 줌
     t += 60 * MIN
-    r = pack("--bin", os.path.join(WORK, "fw.bin"), "--board", "3", "--out", OTA_DIR, "--ver", "00000009")
-    name9 = "gasmeter_pcb3_3-00000009.ota"
+    r = pack("--bin", os.path.join(WORK, "fw.bin"), "--board", "3", "--out", OTA_DIR, "--ver", "00000009", "--eui", EUI)
+    name9 = "gasmeter_pcb3_3-00000009-1234.ota"
     ota9 = open(os.path.join(OTA_DIR, name9), "rb").read()
     set_offer({EUI: name9})
     assert lte(t, f"{EUI},9,00") == (1, [ota_srv.offer_line(9, len(ota9), 3)])
@@ -482,7 +623,7 @@ def test_http(name, ota):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_address[1]
     path = "/lte/" + lora_rx.TOKEN
-    eui = "70b3d57ed006abcd"
+    eui = EUI3
     try:
         # 올려 둔 것이 없을 땐 전과 같은 JSON 대답
         st, ct, cl, body = post(port, path, f"{eui},9,00\n")
@@ -547,7 +688,10 @@ def main():
         step("키 만들기 · 공개 키 머리 파일", test_keygen)
         name, ota = step("묶기 · 서명 (openssl 로 따로 검사) · info", test_pack)
         step("줄로 나눠 주기", test_lines, ota)
+        step("묶는 도구: 기기 DevEUI 확인 (--eui · --no-eui-check)", test_pack_eui)
         step("알림 → 줄 달라 → 상태 → 끝 (수신기 함수)", test_flow, name, ota)
+        step("수신기: 그 기기 DevEUI 가 든 파일만 알림", test_offer_eui, name, ota)
+        step("파일 이름: 기기마다 따로 (DevEUI 끝 4글자) · 옛 이름도 알림", test_names, name, ota)
         step("대답 본문 모양", test_reply_body)
         step("HTTP 로 처음부터 끝까지", test_http, name, ota)
         assert REPO_TOKEN_WAS or not os.path.exists(REPO_TOKEN), "저장소에 lte_token.txt 가 생김"

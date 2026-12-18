@@ -43,3 +43,9 @@ void wdg_start(void);
 void wdg_kick(void);
 void wdg_healthy(void);              /* 정상으로 오래 돌았음 → 이어진 횟수 지움 */
 void wdg_fault(uint32_t code, uint32_t info, uint32_t cfsr) __attribute__((noreturn));
+/* 다시 켜도 남는 32비트 한 칸 (12/17, TAMP BKP7R — BKP0–3 은 위 오류 기록 · BKP4–6 은 원격 갱신 ota_stm32.c 가 씀):
+ * app 이 LTE 표식 · 이어진 LTE 실패 수를 둠 (app.h app_keep_t). 리셋 핀 · 워치독 · 소프트웨어 재시작 · VDD 가 잠깐 꺼졌다 오는
+ * 순간 정전(BOR)에는 남고, 백업 도메인 전원(VBAT = VDD)이 완전히 내려가면 RTC 와 같이 0 이 됨
+ * [가정 — RM0481 백업 도메인: BOR 리셋은 백업 도메인을 지우지 않음. 보드에서 모듈 켤 때 전압을 떨어뜨려 확인할 것] */
+uint32_t wdg_keep_get(void);
+void wdg_keep_set(uint32_t v);

@@ -45,6 +45,7 @@ def _load(name):
 _load("report_decode")
 ota_srv = _load("ota_srv")
 lora_rx = _load("lora_rx")
+lora_rx._lte_known = lambda eui: True   # HTTPS 길 '아는 기기만'(12/17)은 test_admit.py 에서 — 여기 시험 기기는 다 아는 것으로
 
 EUI = "8992a03278a79d8b"
 T0 = int(time.mktime((2026, 12, 3, 18, 0, 0, 0, 0, -1)) * 1000)

@@ -41,9 +41,15 @@ static uint32_t run(uint32_t limit)
 /* ---------- 서버가 대답 본문에 실어 준 줄 (12/1 원격 갱신) ---------- */
 static char got[16][LTE_LINE_MAX];
 static int got_n, got_tag;
+static int got_signed, got_unsigned;   /* 넘어올 때 L.line_signed 가 켜진 · 꺼진 줄 수 (12/17) */
 static void on_line(void *ctx, const char *line)
 {
     got_tag = *(int *)ctx;
+    if (L.line_signed) {
+        got_signed++;
+    } else {
+        got_unsigned++;
+    }
     if (got_n < 16) {
         snprintf(got[got_n], sizeof(got[0]), "%s", line);
     }
@@ -147,6 +153,7 @@ static void test_udp(void)
     printf("UDP 길: 한 줄 보내기\n");
     lte_set_line_cb(&L, on_line, &tag);
     got_n = 0;
+    got_signed = got_unsigned = 0;
     const size_t n1 = u_line(ln, 5, 2, 21);
     ok("줄 쌓기", lte_link_put(&L, ln, n1));
     steps(1);
@@ -169,6 +176,8 @@ static void test_udp(void)
     steps(4);
     ok("A · C 줄만 넘김 (모르는 줄 · 소문자는 안 넘김) · 받는 쪽 ctx 그대로", got_n == 2 && strcmp(got[0], "A,0010,1234") == 0 &&
        strcmp(got[1], "C,090BB80C800BB8,1D0F") == 0 && got_tag == 7 && L.link_ok == 2u);
+    ok("  UDP 대답 줄은 '서명 확인됨' 표시(line_signed)가 켜진 채 넘어오고 넘긴 뒤엔 꺼짐 — 교정 명령 05 는 이때만 받음 (12/17)",
+       got_signed >= 2 && got_unsigned == 0 && !L.line_signed);
     {
         char longl[400];
         memset(longl, '7', sizeof(longl));
@@ -3862,9 +3871,11 @@ int main(int argc, char **argv)
         snprintf(body, sizeof(body), "%s\n%s\nC,0102\n%s\n", l0, l1, l2);
         srv_body = body;
         got_n = 0;
+        got_signed = got_unsigned = 0;
         post_wait(req, 4);
         ok("F 줄 3 · C 줄 1 을 온 차례대로 그대로 넘김 · 넘겨준 ctx 그대로", got_n == 4 && got_tag == 7 && strcmp(got[0], l0) == 0 &&
            strcmp(got[1], l1) == 0 && strcmp(got[2], "C,0102") == 0 && strcmp(got[3], l2) == 0);
+        ok("  HTTPS 본문 줄은 '서명 확인됨' 표시 없이 넘어옴 (12/17)", got_unsigned == 4 && got_signed == 0 && !L.line_signed);
         ok("본문이 있어도 200 은 한 번만 셈 · 칸 비움 · 다시 엶 없음", L.link_ok == 2u && L.link_http_err == 0u && L.awaiting == 0u && L.tx_len == 0u &&
            L.link_reopens == 0u);
 

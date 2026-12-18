@@ -126,6 +126,17 @@ uint32_t lp_time_ms(void)
     return lp_unix_from_civil(&c) * 1000u + sub_ms;
 }
 
+uint32_t lp_subsec_ms(void)
+{
+    RTC_TimeTypeDef t;
+    RTC_DateTypeDef d;
+    HAL_RTC_GetTime(&g_rtc, &t, RTC_FORMAT_BIN);
+    HAL_RTC_GetDate(&g_rtc, &d, RTC_FORMAT_BIN);       /* 날짜까지 읽어야 그림자 레지스터가 풀림 */
+    const uint32_t frac = t.SecondFraction + 1u;
+    const uint32_t ms = t.SubSeconds <= t.SecondFraction ? (frac - 1u - t.SubSeconds) * 1000u / frac : 0u;
+    return ms > 999u ? 999u : ms;
+}
+
 HAL_StatusTypeDef lp_set_time_unix(uint32_t ts)
 {
     lp_civil_t c;

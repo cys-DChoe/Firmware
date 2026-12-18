@@ -233,8 +233,8 @@ def test_batt_missing():
     lte(T1 + 1600 * S, f"{EUI},9,{ev(5, 2002, BSTART, 1200, NONE, NONE)}")
     dev = latest_dev()
     assert dev["batt_missing"] is False and dev["batt_missing_ms"] == T1 + 600 * S and batt_rows()[0]["dur_s"] == 1200, dev["batt_gone"]
-    # 모르는 종류(9)는 전처럼 '모름' 으로 받고 배터리 상태는 안 건드림 · 추적 사건에 섬 · 풀림이 한 번씩
-    lora(T1 + 1700 * S, 9, ev(9, 2004, BSTART + 1700, 1, 1, 1))
+    # 모르는 종류(200 — 9 는 12/17 부터 '차압 센서 둘 다 나쁨')는 전처럼 '모름' 으로 받고 배터리 상태는 안 건드림 · 추적 사건에 섬 · 풀림이 한 번씩
+    lora(T1 + 1700 * S, 9, ev(200, 2004, BSTART + 1700, 1, 1, 1))
     dev = latest_dev()
     assert dev["events"][-1]["kind_name"] == "모름" and dev["batt_missing"] is False
     kinds = [e["kind"] for e in dev["track"]["events"]]

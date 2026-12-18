@@ -19,7 +19,25 @@ int main(void)
 {
     printf("깨는 주기 (설계서 결정 ①)\n");
     ok("흐름 있으면 1 s", lp_tick_ms(true) == 1000u);
-    ok("평소 10 s", lp_tick_ms(false) == 10000u);
+    ok("평소에도 1 s (12/17 — 전엔 10 s)", lp_tick_ms(false) == 1000u);
+    printf("1 s 주기를 RTC 초 경계에 맞추기 (12/17)\n");
+    ok("일하는 데 60 ms 썼으면(초 아래 72 ms) 940 ms 만 잠 → 다음 초 + 12 ms", lp_align_1s(72u) == 940u && LP_ALIGN_LEAD_MS == 12u);
+    ok("경계 바로 뒤(12 ms)면 1 s", lp_align_1s(12u) == 1000u);
+    ok("경계에 딱 있으면 1012 ms (다음 초 + 12 ms)", lp_align_1s(0u) == 1012u);
+    ok("일이 길어 초 끝(995 ms)이면 17 ms 만 자고 다음 초에", lp_align_1s(995u) == 17u);
+    {
+        bool in = true, wut = true;
+        uint32_t rr = 0;
+        for (uint32_t sub = 0; sub < 1200u; sub++) {
+            const uint32_t ms = lp_align_1s(sub);
+            in = in && ms > LP_ALIGN_LEAD_MS && ms <= 1000u + LP_ALIGN_LEAD_MS;
+            wut = wut && lp_wut_reload(ms, &rr);
+            if (sub < 1000u) {
+                in = in && (sub + ms) % 1000u == LP_ALIGN_LEAD_MS;     /* 깨는 때 = 초 경계 + 12 ms */
+            }
+        }
+        ok("어떤 값이 와도 13–1012 ms · 깨우기 타이머에 들어가는 값 · 깨는 때는 늘 초 경계 + 12 ms", in && wut);
+    }
 
     printf("RTC 깨우기 타이머 (LSE ÷ 16 = 2048 Hz)\n");
     uint32_t r = 0;

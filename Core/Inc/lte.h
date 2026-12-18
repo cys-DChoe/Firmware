@@ -276,6 +276,7 @@ typedef struct {
     uint8_t udp_parts_n;            /* 그 대답의 전체 조각 수 (첫 조각에서 읽음, 0 = 아직 못 받음) */
     uint8_t udp_st;                 /* 그 대답의 상태 (첫 조각에서 읽음, 0 = 받음) */
     uint32_t udp_t_part;            /* 첫 조각을 받은 초 — LTE_UDP_PART_WAIT_S 를 잼 */
+    bool line_signed;               /* 지금 on_line 으로 넘기는 줄이 서명 확인된 UDP 대답에서 옴 (HTTPS 본문 줄이면 false) — 교정 명령 05 는 이때만 받음 (12/17) */
     bool udp_heard;                 /* 이번 연결(lte_link_start 뒤)에서 서명 맞는 대답을 한 번이라도 받음 — 못 받고 끝나면 link_err 3 */
     uint32_t udp_bad;               /* 버린 패킷 수 (머리 서명 틀림 · 서명 틀림 · 다른 패킷의 대답 · 기다리는 것 없음) */
     uint32_t udp_opens;             /* 서명 확인(풀기)까지 간 패킷 수 — 머리 서명에서 걸러지면 안 셈 (로그 · 시험용) */

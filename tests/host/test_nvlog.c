@@ -167,6 +167,7 @@ int main(void)
     w.batt_cal_mv = -23;
     w.sdp_off = true;
     w.zero_auto = true;
+    w.zero_src = 3u;
     ok("설정 저장", settings_save(&ls, &w) == NVLOG_OK);
     nvlog_t ls2;
     nvlog_mount(&ls2, &OPS, PERSIST_SETTINGS_BASE);
@@ -175,6 +176,16 @@ int main(void)
                                             r.vent_p_pa == w.vent_p_pa && r.band == 7 && r.zero_set && r.keys_set &&
                                             memcmp(r.dev_eui, w.dev_eui, 8) == 0 && memcmp(r.app_key, w.app_key, 16) == 0 &&
                                             r.batt_cal_mv == -23 && r.sdp_off && r.zero_set && r.keys_set && r.zero_auto);
+    {
+        /* 12/17: 영점 출처(0–7)는 17번 바이트 비트 5–7 — 옛 기록은 0(모름) */
+        uint8_t pb[PERSIST_SETTINGS_LEN];
+        settings_pack(&w, pb);
+        ok("영점 출처 3 이 17번 바이트 비트 5–7 에 · 읽으면 같은 값", (pb[17] >> 5) == 3u && (pb[17] & 0x1Bu) == 0x1Bu && r.zero_src == 3u);
+        pb[17] &= 0x1Fu;
+        settings_t o2;
+        settings_unpack(pb, &o2);
+        ok("옛 기록(비트 5–7 = 0)은 출처 모름 · 다른 비트 그대로", o2.zero_src == 0u && o2.zero_set && o2.zero_auto && o2.sdp_off && o2.keys_set);
+    }
     printf("옛 판(50 B, 배터리 보정 없음) 설정도 읽힘\n");
     {
         uint8_t old[50];
@@ -222,7 +233,7 @@ int main(void)
         ok("53 B 는 한 칸(54 B)에 들어감", PERSIST_COUNTER_LEN <= NVLOG_MAX_DATA);
     }
 
-    printf("교정값 칸 (11/24) — 40 B(12/3 셀 문턱 +6 B) · 형식 1 · 외부 플래시 자리\n");
+    printf("교정값 칸 (11/24) — 40 B(12/3 셀 문턱 +6 B) · 형식 1 · 외부 플래시 자리 · 12/17 새 칸이 있으면 형식 2 (54 B)\n");
     {
         ok("교정값 자리가 계수 자리 뒤 (겹치지 않음)", PERSIST_CAL_BASE >= PERSIST_COUNTER_BASE + 2u * W25Q_SECTOR);
         cal_t w = {0};
@@ -246,9 +257,42 @@ int main(void)
                nvlog_mount(&lold, &OPS, PERSIST_CAL_BASE) == NVLOG_OK && nvlog_save(&lold, old34, 34) == NVLOG_OK &&
                    cal_load(&lold, &r) == NVLOG_OK && r.has == 0x09u && r.thr_mv[0] == 0u && r.thr_mv[2] == 0u);
         }
-        b[0] = 2u;
+        b[0] = 3u;
         cal_unpack(b, &r);
         ok("모르는 형식이면 넣은 칸 없음(기본값)", r.has == 0u);
+        {
+            /* 12/17 형식 2: 칸 9–14 가 하나라도 있으면 54 B — 한 칸(NVLOG_MAX_DATA)에 꼭 맞음 */
+            cal_t w2 = w;
+            w2.has = 0x3F09u;
+            w2.v[CAL_SDP_C_RE_A] = 0.93f;
+            w2.v[CAL_SDP_C_RE_B] = -130.5f;
+            w2.v[CAL_SDP_C_RE_MIN] = 1774.0f;
+            w2.v[CAL_Q_START] = 0.2f;
+            w2.v[CAL_FLOW_SRC] = 2.0f;
+            w2.v[CAL_ZERO_MODE] = 13.0f;
+            uint8_t b2[PERSIST_CAL_LEN];
+            memset(b2, 0xEE, sizeof(b2));
+            ok("새 칸이 있으면 형식 2 · 54 B · 한 칸에 들어감", cal_pack(&w2, b2) == 54u && PERSIST_CAL_LEN == 54u && PERSIST_CAL_LEN <= NVLOG_MAX_DATA &&
+                                                              b2[0] == 2u && b2[1] == 0x09u && b2[2] == 0x3Fu);
+            ok("형식 2 배치: 셀 문턱 35 · Re 최소 49 (1774 = EE 06) · 문턱 51 (2000 = D0 07) · 53 = 센서 2 + 영점 방식 13",
+               b2[35] == 0xB8u && b2[36] == 0x0Bu && b2[49] == 0xEEu && b2[50] == 0x06u && b2[51] == 0xD0u && b2[52] == 0x07u && b2[53] == 0xD2u);
+            cal_t r2;
+            cal_unpack(b2, &r2);
+            ok("풀면 같은 값 (옛 칸 · 셀 문턱 · 새 칸)", r2.has == 0x3F09u && r2.v[CAL_C_RE_A] == 0.95f && r2.v[CAL_THROAT_MM] == 4.1f &&
+                                                       r2.thr_mv[0] == 3000u && r2.thr_mv[2] == 3100u && r2.v[CAL_SDP_C_RE_A] == 0.93f &&
+                                                       r2.v[CAL_SDP_C_RE_B] == -130.5f && r2.v[CAL_SDP_C_RE_MIN] == 1774.0f &&
+                                                       r2.v[CAL_Q_START] == 0.2f && r2.v[CAL_FLOW_SRC] == 2.0f && r2.v[CAL_ZERO_MODE] == 13.0f);
+            ok("저장 눈금: Re 최소 정수 · 문턱 0.0001 · 센서 0–3 · 영점 방식 0–15 · 다른 칸 그대로",
+               cal_quant(CAL_SDP_C_RE_MIN, 1774.4f) == 1774.0f && cal_quant(CAL_Q_START, 0.20004f) == 0.2f && cal_quant(CAL_Q_START, -1.0f) == 0.0f &&
+                   cal_quant(CAL_FLOW_SRC, 1.2f) == 1.0f && cal_quant(CAL_ZERO_MODE, 99.0f) == 15.0f && cal_quant(CAL_C_RE_A, 0.951f) == 0.951f &&
+                   cal_quant(CAL_SDP_C_RE_A, 0.931f) == 0.931f);
+            nvlog_t l2;
+            ok("형식 2 저장 · 다시 읽기", nvlog_mount(&l2, &OPS, PERSIST_CAL_BASE) == NVLOG_OK && cal_save(&l2, &w2) == NVLOG_OK &&
+                                         cal_load(&l2, &r2) == NVLOG_OK && r2.has == 0x3F09u && r2.v[CAL_Q_START] == 0.2f &&
+                                         r2.thr_mv[0] == 3000u);
+            w2.has = 0x0009u;
+            ok("새 칸을 다 빼면 다시 형식 1 (40 B) — 앞 펌웨어도 읽음", cal_pack(&w2, b2) == 40u && b2[0] == 1u && b2[1] == 0x09u);
+        }
         nvlog_t lcal;
         ok("저장 · 다시 읽기", nvlog_mount(&lcal, &OPS, PERSIST_CAL_BASE) == NVLOG_OK && cal_save(&lcal, &w) == NVLOG_OK);
         nvlog_t lcal2;
